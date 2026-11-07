@@ -377,6 +377,12 @@ impl Run {
     pub fn succeeded(&self) -> bool {
         self.exit == Some(0) && self.spawn_error.is_none()
     }
+
+    /// A run praxis recorded to say "I refused to start this" (no approval, replay, wrong digest...):
+    /// a fact for the record, not an execution, so it is never reported to the asker as a failed run.
+    pub fn is_refusal(&self) -> bool {
+        self.exit.is_none() && self.signal.is_none() && self.spawn_error.is_none() && self.summary.starts_with("refused:")
+    }
 }
 
 #[cfg(test)]

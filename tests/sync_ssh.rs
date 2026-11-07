@@ -69,7 +69,14 @@ fn a_job_placed_on_orthrus_runs_there_under_its_own_approval_and_the_result_come
     let back = praxis(&home, &phobos, "phobos", &[], &["show", &id, "--json"]);
     let v: serde_json::Value = serde_json::from_slice(&back.stdout).unwrap();
     assert_eq!(v["state"], "done", "{v}");
-    assert_eq!(v["runs"].as_array().unwrap().len(), 1);
+    // Two runs on the record, each exactly once: orthrus's refusal of the unsigned attempt above, and the real
+    // execution. (Not a double pull: the ids differ, and the third sync below adds nothing.)
+    let runs = v["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2, "{v}");
+    assert_ne!(runs[0]["id"], runs[1]["id"]);
+    assert!(runs[0]["summary"].as_str().unwrap().starts_with("refused: NOT-APPROVED"), "{}", runs[0]["summary"]);
+    assert_eq!(runs[1]["exit"], 0);
+    assert_eq!(runs.iter().filter(|r| r["exit"] == 0).count(), 1, "exactly one execution");
     let log = praxis(&home, &phobos, "phobos", &[], &["log", &id]);
     assert!(text(&log).contains("hello-orthrus"), "the log came back with the run: {}", text(&log));
     let reports = praxis(&home, &phobos, "phobos", &[], &["query", "job-reports", &id]);

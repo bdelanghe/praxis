@@ -198,7 +198,7 @@ pub struct PullOutcome {
 impl PullOutcome {
     /// Runs this pull brought in, for reporting to the asker.
     pub fn finished_runs(&self) -> Vec<&Run> {
-        self.added.iter().filter_map(|e| if let Event::RunRecorded { run, .. } = e { Some(run) } else { None }).collect()
+        self.added.iter().filter_map(|e| if let Event::RunRecorded { run, .. } = e { Some(run) } else { None }).filter(|r| !r.is_refusal()).collect()
     }
 }
 
@@ -568,6 +568,29 @@ mod tests {
         std::fs::remove_file(w.phobos.dir().join("sync").join("orthrus.cursor")).unwrap();
         let replay = sync_node(&w.phobos, "orthrus", &local(&w, true, false)).unwrap();
         assert!(replay.pulled.added.is_empty() && replay.pulled.duplicate > 0, "a lost cursor re-pulls everything and changes nothing");
+    }
+
+    #[test]
+    fn a_refusal_recorded_on_the_node_comes_home_as_a_fact_but_is_never_reported_as_a_run() {
+        let w = world();
+        let job = queue(&w.phobos, spec("job", "echo", Some("orthrus"))).unwrap();
+        sync_node(&w.phobos, "orthrus", &local(&w, true, false)).unwrap();
+        let now = "2026-11-07T10:00:00Z".to_string();
+        let refusal = Run { id: "111111111111".into(), job: job.id.clone(), started_at: now.clone(), ended_at: now.clone(), exit: None, signal: None, spawn_error: None, boundary_used: Boundary::Session, env_digest: String::new(), output_digest: crate::digest::sha256_hex(b""), output_bytes: 0, approval: None, summary: "refused: NOT-APPROVED: nothing signed for this job; approve it first".into() };
+        assert!(refusal.is_refusal());
+        w.orthrus.append(&Event::RunRecorded { at: now, run: refusal }).unwrap();
+        orthrus_ran(&w, &job.id, true);
+        let rep = sync_node(&w.phobos, "orthrus", &local(&w, true, false)).unwrap();
+        let snap = Snapshot::from_events(&w.phobos.load().unwrap());
+        let runs = snap.q_job_runs(&job.id, crate::fold::Page::first());
+        assert_eq!(runs.len(), 2, "the refusal and the real run are both on the record, once each");
+        assert_ne!(runs[0].id, runs[1].id);
+        let reported: Vec<&str> = rep.pulled.finished_runs().iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(reported, vec!["abcdefabcdef"], "only the execution is reported to the asker");
+        // pulling again adds nothing: no run is recorded twice
+        let again = sync_node(&w.phobos, "orthrus", &local(&w, true, false)).unwrap();
+        assert!(again.pulled.added.is_empty());
+        assert_eq!(Snapshot::from_events(&w.phobos.load().unwrap()).q_job_runs(&job.id, crate::fold::Page::first()).len(), 2);
     }
 
     #[test]
