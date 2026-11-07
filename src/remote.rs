@@ -35,6 +35,13 @@ pub struct Launch {
     pub env: BTreeMap<String, String>,
 }
 
+/// Debug that never prints the stdin payload (the script and secrets) or the launcher env.
+impl std::fmt::Debug for Launch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Launch").field("program", &self.program).field("args", &self.args).field("stdin", &format_args!("<{} bytes redacted>", self.stdin.len())).field("env", &format_args!("<{} vars redacted>", self.env.len())).finish()
+    }
+}
+
 /// POSIX single-quote quoting: safe for any bytes except NUL.
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -112,6 +119,15 @@ mod tests {
     }
     fn fake(t: &str, _home: &str) -> Option<PathBuf> {
         Some(PathBuf::from(format!("/fake/bin/{t}")))
+    }
+
+    #[test]
+    fn debug_output_never_shows_the_script_or_secrets() {
+        let secrets: BTreeMap<String, String> = [("op-item".to_string(), "hunter2-value".to_string())].into();
+        let l = plan(Boundary::Remote, "h", "/bin/sh", &env(), &secrets, b"echo the-script-body\n", &caller(), &fake).unwrap();
+        let d = format!("{l:?}");
+        assert!(!d.contains("hunter2") && !d.contains("the-script-body") && !d.contains("agent.sock"), "{d}");
+        assert!(d.contains("redacted"));
     }
 
     #[test]
