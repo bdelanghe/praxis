@@ -1,0 +1,27 @@
+//! praxis: runs the jobs agents prepare for Bobby. Replaces fleet-run.
+//!
+//! The pieces, bottom up:
+//! - `digest`: sha256 and canonical JSON (what a signature binds).
+//! - `clock`: ISO-8601 UTC without a date crate.
+//! - `model`: Job, Manifest, Boundary, State, Run (data only).
+//! - `journal`: the local write-ahead record (events, content-addressed scripts and logs).
+//! - `fold`: current state and the named queries, derived on read from the journal.
+//! - `env`: the explicit environment a job gets (never the caller's PATH).
+//! - `run`: spawn a job, capture everything, never return an empty failure.
+//! - `approval`: bind a chitin-approved intent to a job by its digest.
+//! - `chitin`: argv for queueing an intent and reporting back (no shell strings).
+//! - `facto`: the graph projection and its HTTP sync.
+//! - `import`: the one-time read of fleet-run's pending jobs.
+
+pub mod approval;
+pub mod chitin;
+pub mod clock;
+pub mod digest;
+pub mod env;
+pub mod facto;
+pub mod fold;
+pub mod import;
+pub mod journal;
+pub mod model;
+pub mod ops;
+pub mod run;

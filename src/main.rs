@@ -1,0 +1,308 @@
+//! praxis: list | show <id> | run <id> | log <id> | queue | sitting | retire | resume | query | sync | import-fleet-run
+//! Every command takes --json where it prints data. Nothing here reads the caller's PATH.
+use anyhow::{anyhow, bail, Context, Result};
+use praxis::fold::{Page, Snapshot};
+use praxis::journal::Journal;
+use praxis::model::{Boundary, InputKind, InputSpec, Mount, SittingRef};
+use praxis::ops::{self, QueueSpec, RunCtx};
+use praxis::{chitin, facto, import};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::PathBuf;
+
+const USAGE: &str = "usage:
+  praxis list [--json]                         what is waiting (and what needs you)
+  praxis show <id> [--json]                    the review: script, boundary, effect, undo, state
+  praxis run <id> [--input NAME=value]... [--no-report]
+  praxis log <id>                              the last run's output
+  praxis queue --title T --why W --asker SEAT --kind K --effect E (--undo T | --undo-script FILE)
+        [--boundary session|none|sandbox|vm|remote] [--reason R] [--flake REF] [--path DIR]... [--var K=V]...
+        [--network] [--mount ro:/p|rw:/p]... [--secret ITEM]... [--input NAME:word|digits|text]...
+        [--timeout SECS] [--sitting ID --ord N] [--hands TEXT] [--no-chitin] (<script-file> | -)
+  praxis sitting new --title T --asker SEAT
+  praxis retire <id> --reason R [--by WHO]
+  praxis resume <id>                           Bobby did what a hands step asked
+  praxis query <waiting|awaiting-you|sitting-steps|job-runs|recent-done> [--param V] [--skip N] [--json]
+  praxis sync [--facto URL]                    project the journal into facto (graph praxis)
+  praxis import-fleet-run [DIR]                one-time read of fleet-run's pending jobs
+env: PRAXIS_STATE (default ~/.local/state/praxis), PRAXIS_CHITIN_JOBS (default ~/.local/state/chitin/jobs), FACTO_URL, PRAXIS_CHITIN";
+
+fn opt(a: &mut Vec<String>, name: &str) -> Result<Option<String>> {
+    match a.iter().position(|x| x == name) {
+        None => Ok(None),
+        Some(i) => {
+            if i + 1 >= a.len() {
+                bail!("{name} needs a value");
+            }
+            let v = a.remove(i + 1);
+            a.remove(i);
+            Ok(Some(v))
+        }
+    }
+}
+fn opts(a: &mut Vec<String>, name: &str) -> Result<Vec<String>> {
+    let mut v = vec![];
+    while let Some(x) = opt(a, name)? {
+        v.push(x);
+    }
+    Ok(v)
+}
+fn flag(a: &mut Vec<String>, name: &str) -> bool {
+    match a.iter().position(|x| x == name) {
+        Some(i) => {
+            a.remove(i);
+            true
+        }
+        None => false,
+    }
+}
+
+fn home() -> Result<String> {
+    std::env::var("HOME").map_err(|_| anyhow!("HOME is not set"))
+}
+fn journal() -> Result<Journal> {
+    let dir = std::env::var("PRAXIS_STATE").map(PathBuf::from).or_else(|_| home().map(|h| PathBuf::from(h).join(".local/state/praxis")))?;
+    Journal::open(dir)
+}
+fn caller_env() -> BTreeMap<String, String> {
+    std::env::vars().collect()
+}
+fn ctx(inputs: BTreeMap<String, String>, report: bool) -> Result<RunCtx> {
+    let home = home()?;
+    Ok(RunCtx {
+        chitin_jobs_dir: std::env::var("PRAXIS_CHITIN_JOBS").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(&home).join(".local/state/chitin/jobs")),
+        home,
+        caller_env: caller_env(),
+        inputs,
+        interpreter: praxis::run::DEFAULT_INTERPRETER.into(),
+        report,
+    })
+}
+
+fn kv(s: &str) -> Result<(String, String)> {
+    s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).ok_or_else(|| anyhow!("expected NAME=value, got {s:?}"))
+}
+
+fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
+    println!("{}", serde_json::to_string(v)?);
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = real_main() {
+        eprintln!("praxis: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn real_main() -> Result<()> {
+    let mut a: Vec<String> = std::env::args().skip(1).collect();
+    if a.is_empty() || matches!(a[0].as_str(), "-h" | "help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let cmd = a.remove(0);
+    let json = flag(&mut a, "--json");
+    match cmd.as_str() {
+        "list" => {
+            let j = journal()?;
+            let snap = Snapshot::from_events(&j.load()?);
+            let rows = snap.q_waiting(Page::first());
+            if json {
+                return print_json(&rows);
+            }
+            if rows.is_empty() {
+                println!("Nothing waiting.");
+            }
+            for r in &rows {
+                println!("{}  {}  [{}, {}]  from {}\n    {}", r.id, r.title, r.state.as_str(), r.boundary.as_str(), r.asker, r.link);
+            }
+            for s in snap.q_awaiting_you(Page::first()) {
+                println!("NEEDS YOU  {}  {}", s.job, s.title);
+            }
+        }
+        "show" => {
+            let id = a.first().ok_or_else(|| anyhow!("show <id>"))?.clone();
+            let j = journal()?;
+            let snap = Snapshot::from_events(&j.load()?);
+            let Some(job) = snap.job(&id) else {
+                println!("{}", ops::describe(&snap, &id));
+                if let Some(s) = snap.sitting(&id) {
+                    for st in snap.q_sitting_steps(&s.id, Page::first()) {
+                        println!("  {}. {} [{}] {}", st.ord, st.title, st.state.as_str(), if st.hands { "(hands)" } else { "" });
+                    }
+                    return Ok(());
+                }
+                bail!("nothing to show");
+            };
+            if json {
+                return print_json(&serde_json::json!({ "job": job, "state": snap.state_of(&id), "note": snap.state_note(&id), "digest": job.digest(), "runs": snap.q_job_runs(&id, Page::first()) }));
+            }
+            let m = &job.manifest;
+            println!("{}\n", ops::describe(&snap, &id));
+            println!("from:      {}\nwhy:       {}\nkind:      {}\nboundary:  {}{}\nnetwork:   {}\npath:      {}\nsecrets:   {}\ninputs:    {}\neffect:    {}\nundo:      {}\ndigest:    sha256:{}\n",
+                job.asker, job.why, job.kind, m.boundary.as_str(), m.reason.as_ref().map(|r| format!("  (why: {r})")).unwrap_or_default(), if m.network { "yes" } else { "no" },
+                if m.path.is_empty() { "(the fixed session PATH)".into() } else { m.path.join(":") }, if m.secrets.is_empty() { "none".into() } else { m.secrets.join(", ") },
+                if m.inputs.is_empty() { "none".into() } else { m.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>().join(", ") }, m.effect, m.undo.as_deref().unwrap_or("(an undo script)"), job.digest());
+            if let Some(h) = &job.hands {
+                println!("hands step: {h}");
+            } else if let Some(sha) = &job.script_sha256 {
+                let bytes = j.get_blob(sha)?;
+                for (n, l) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+                    println!("{:>4}  {l}", n + 1);
+                }
+            }
+        }
+        "run" => {
+            let id = a.first().ok_or_else(|| anyhow!("run <id>"))?.clone();
+            let mut inputs = BTreeMap::new();
+            for s in opts(&mut a, "--input")? {
+                let (k, v) = kv(&s)?;
+                inputs.insert(k, v);
+            }
+            let report = !flag(&mut a, "--no-report");
+            let j = journal()?;
+            let r = ops::run_job(&j, &id, &ctx(inputs, report)?, &mut |stream, line| if stream == "err" { eprintln!("{line}") } else { println!("{line}") })?;
+            eprintln!("== {}", r.run.summary);
+            match &r.report {
+                Ok(_) => eprintln!("reported to the asker over chitin"),
+                Err(e) => eprintln!("could not report over chitin ({e}); tell the asker: {}", chitin::report_text(Snapshot::from_events(&j.load()?).job(&id).expect("just ran"), &r.run)),
+            }
+            if !r.run.succeeded() {
+                std::process::exit(r.run.exit.filter(|c| *c != 0).unwrap_or(1));
+            }
+        }
+        "log" => {
+            let id = a.first().ok_or_else(|| anyhow!("log <id>"))?.clone();
+            let j = journal()?;
+            let snap = Snapshot::from_events(&j.load()?);
+            let runs = snap.q_job_runs(&id, Page::first());
+            let r = runs.last().ok_or_else(|| anyhow!("{}", ops::describe(&snap, &id)))?;
+            println!("== run {}  {} -> {}  {}", r.id, r.started_at, r.ended_at, r.summary);
+            if r.output_bytes > 0 {
+                for l in String::from_utf8_lossy(&j.get_blob(&r.output_digest)?).lines() {
+                    let v: serde_json::Value = serde_json::from_str(l)?;
+                    println!("{}  {}", if v["stream"] == "err" { "E" } else { "O" }, v["line"].as_str().unwrap_or(""));
+                }
+            }
+        }
+        "queue" => {
+            let mut s = QueueSpec::default();
+            let need = |v: Option<String>, n: &str| v.ok_or_else(|| anyhow!("--{n} is required"));
+            s.title = need(opt(&mut a, "--title")?, "title")?;
+            s.why = need(opt(&mut a, "--why")?, "why")?;
+            s.asker = need(opt(&mut a, "--asker")?, "asker")?;
+            s.kind = need(opt(&mut a, "--kind")?, "kind")?;
+            s.effect = need(opt(&mut a, "--effect")?, "effect")?;
+            s.undo = opt(&mut a, "--undo")?;
+            if let Some(f) = opt(&mut a, "--undo-script")? {
+                s.undo_script = Some(std::fs::read(&f).with_context(|| format!("read {f}"))?);
+            }
+            s.boundary = opt(&mut a, "--boundary")?.map(|b| Boundary::parse(&b).ok_or_else(|| anyhow!("unknown boundary {b}"))).transpose()?;
+            s.reason = opt(&mut a, "--reason")?;
+            s.flake = opt(&mut a, "--flake")?;
+            s.path = opts(&mut a, "--path")?;
+            for v in opts(&mut a, "--var")? {
+                let (k, v) = kv(&v)?;
+                s.vars.insert(k, v);
+            }
+            s.network = flag(&mut a, "--network");
+            for m in opts(&mut a, "--mount")? {
+                let (mode, p) = m.split_once(':').ok_or_else(|| anyhow!("--mount ro:/path or rw:/path"))?;
+                s.mounts.push(Mount { path: p.to_string(), rw: match mode { "rw" => true, "ro" => false, _ => bail!("--mount ro:/path or rw:/path") } });
+            }
+            s.secrets = opts(&mut a, "--secret")?;
+            for i in opts(&mut a, "--input")? {
+                let (name, kind) = i.split_once(':').ok_or_else(|| anyhow!("--input NAME:word|digits|text"))?;
+                s.inputs.push(InputSpec { name: name.into(), kind: match kind { "word" => InputKind::Word, "digits" => InputKind::Digits, "text" => InputKind::Text, _ => bail!("--input kind is word|digits|text") } });
+            }
+            s.timeout_secs = opt(&mut a, "--timeout")?.map(|t| t.parse::<u64>()).transpose()?;
+            let sitting = opt(&mut a, "--sitting")?;
+            let ord = opt(&mut a, "--ord")?;
+            s.sitting = match (sitting, ord) {
+                (Some(id), Some(o)) => Some(SittingRef { id, ord: o.parse()? }),
+                (None, None) => None,
+                _ => bail!("--sitting and --ord go together"),
+            };
+            s.hands = opt(&mut a, "--hands")?;
+            let no_chitin = flag(&mut a, "--no-chitin");
+            match (s.hands.is_some(), a.as_slice()) {
+                (true, []) => {}
+                (false, [f]) if f == "-" => {
+                    let mut b = vec![];
+                    std::io::stdin().read_to_end(&mut b)?;
+                    s.script = Some(b);
+                }
+                (false, [f]) => s.script = Some(std::fs::read(f).with_context(|| format!("read {f}"))?),
+                _ => bail!("give the script file (or - for stdin), or --hands TEXT with no script"),
+            }
+            let j = journal()?;
+            let job = ops::queue(&j, s)?;
+            // The job is journaled first; asking chitin for Bobby's signature may fail without losing it.
+            let signing = if no_chitin { "not asked for a signature (--no-chitin)".to_string() } else {
+                match chitin::queue_intent(&home()?, &job) { Ok(o) => format!("signature requested over chitin ({o})"), Err(e) => format!("queued, but chitin did not take the signature request: {e}") }
+            };
+            if json {
+                return print_json(&serde_json::json!({ "id": job.id, "link": praxis::fold::job_link(&job.id), "digest": job.digest(), "signing": signing }));
+            }
+            println!("queued {}  {}\n{signing}", job.id, praxis::fold::job_link(&job.id));
+        }
+        "sitting" => {
+            if a.first().map(String::as_str) != Some("new") {
+                bail!("sitting new --title T --asker SEAT");
+            }
+            let title = opt(&mut a, "--title")?.ok_or_else(|| anyhow!("--title"))?;
+            let asker = opt(&mut a, "--asker")?.ok_or_else(|| anyhow!("--asker"))?;
+            let s = ops::new_sitting(&journal()?, &title, &asker)?;
+            println!("{}", s.id);
+        }
+        "retire" => {
+            let reason = opt(&mut a, "--reason")?.ok_or_else(|| anyhow!("--reason is required"))?;
+            let by = opt(&mut a, "--by")?.unwrap_or_else(|| std::env::var("CHITIN_TITLE").unwrap_or_else(|_| "bobby".into()));
+            let id = a.first().ok_or_else(|| anyhow!("retire <id> --reason R"))?;
+            ops::retire(&journal()?, id, &by, &reason)?;
+            println!("retired {id}");
+        }
+        "resume" => {
+            let id = a.first().ok_or_else(|| anyhow!("resume <id>"))?;
+            ops::resume(&journal()?, id, &ctx(BTreeMap::new(), false)?)?;
+            println!("resumed {id}");
+        }
+        "query" => {
+            let name = a.first().ok_or_else(|| anyhow!("query <name>"))?.clone();
+            let skip = opt(&mut a, "--skip")?.map(|s| s.parse::<usize>()).transpose()?.unwrap_or(0);
+            let param = a.get(1).cloned();
+            let page = Page { skip, limit: 100 };
+            let snap = Snapshot::from_events(&journal()?.load()?);
+            let need = || param.clone().ok_or_else(|| anyhow!("{name} needs a parameter"));
+            match name.as_str() {
+                "waiting" => print_json(&snap.q_waiting(page))?,
+                "awaiting-you" => print_json(&snap.q_awaiting_you(page))?,
+                "sitting-steps" => print_json(&snap.q_sitting_steps(&need()?, page))?,
+                "job-runs" => print_json(&snap.q_job_runs(&need()?, page))?,
+                "recent-done" => print_json(&snap.q_recent_done(&need()?, page))?,
+                _ => bail!("unknown query {name}"),
+            }
+        }
+        "sync" => {
+            let url = opt(&mut a, "--facto")?.or_else(|| std::env::var("FACTO_URL").ok()).unwrap_or_else(|| facto::DEFAULT_URL.into());
+            let j = journal()?;
+            let ev = j.load()?;
+            let (v, e) = facto::sync(&url, &ev)?;
+            println!("graph {}: {v} vertices, {e} edges at {url}", facto::GRAPH);
+        }
+        "import-fleet-run" => {
+            let dir = a.first().map(PathBuf::from).unwrap_or_else(|| PathBuf::from(home().unwrap_or_default()).join(".local/state/fleet-run/pending"));
+            let (jobs, skipped) = import::import_dir(&journal()?, &dir)?;
+            for j in &jobs {
+                println!("imported {}  {}  (asker {})", j.id, j.title, j.asker);
+            }
+            for s in skipped {
+                println!("skipped {s}");
+            }
+            println!("{} imported. They are unclassified (boundary session) and need a signature before they run.", jobs.len());
+        }
+        other => bail!("unknown command {other}\n{USAGE}"),
+    }
+    Ok(())
+}

@@ -1,0 +1,105 @@
+//! The one-time read of fleet-run's pending jobs (`~/.local/state/fleet-run/pending/*.sh`).
+//! The `# title:` / `# from:` headers are read tolerantly, once, and kept as data: they are never
+//! trusted for anything but display, and nothing about a job is derived from parsing them later.
+use crate::ops::{self, QueueSpec};
+use crate::journal::Journal;
+use crate::model::{Boundary, Job};
+use anyhow::{Context, Result};
+use std::path::Path;
+
+pub const FALLBACK_ASKER: &str = "claude-break-glass";
+
+fn header<'a>(script: &'a str, key: &str) -> Option<&'a str> {
+    script.lines().take(12).find_map(|l| l.strip_prefix(&format!("# {key}: ")))
+}
+
+/// A seat name from the front of a `# from:` value, which may carry free text like "(from x)".
+pub fn asker_of(from: Option<&str>) -> String {
+    let word: String = from.unwrap_or("").trim().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    if word.is_empty() { FALLBACK_ASKER.into() } else { word }
+}
+
+pub fn spec_of(name: &str, script: &str) -> QueueSpec {
+    let title = header(script, "title").map(str::trim).filter(|t| !t.is_empty()).unwrap_or(name).to_string();
+    let from = header(script, "from");
+    // An "Undo:" note in the script's comments, if the author wrote one.
+    let undo = script.lines().take(30).filter(|l| l.starts_with('#')).find_map(|l| l.split_once("Undo:").map(|(_, u)| u.trim().to_string())).filter(|u| !u.is_empty());
+    QueueSpec {
+        title,
+        why: format!("Imported from fleet-run (job {name}); asked by {}.", from.unwrap_or("an unknown seat").trim()),
+        asker: asker_of(from),
+        kind: "legacy-script".into(),
+        boundary: Some(Boundary::Session),
+        reason: Some("imported from fleet-run and not yet classified: it ran in Bobby's session before, so it still does".into()),
+        effect: "Unclassified: runs the imported script exactly as written, in Bobby's session. Read the script.".into(),
+        undo: Some(undo.unwrap_or_else(|| "not declared by the script; read it before running".into())),
+        script: Some(script.as_bytes().to_vec()),
+        timeout_secs: Some(1800),
+        network: true,
+        ..Default::default()
+    }
+}
+
+/// Queues every `*.sh` in `dir` that is not already imported (matched by script hash). Returns (imported, skipped).
+pub fn import_dir(j: &Journal, dir: &Path) -> Result<(Vec<Job>, Vec<String>)> {
+    let mut names: Vec<_> = std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))?.filter_map(|e| e.ok()).filter(|e| e.path().extension().map_or(false, |x| x == "sh") && e.file_type().map_or(false, |t| t.is_file())).collect();
+    names.sort_by_key(|e| e.file_name());
+    let snap = crate::fold::Snapshot::from_events(&j.load()?);
+    let (mut done, mut skipped) = (vec![], vec![]);
+    for e in names {
+        let name = e.path().file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let bytes = std::fs::read(e.path())?;
+        let sha = crate::digest::sha256_hex(&bytes);
+        if snap.jobs.iter().any(|x| x.script_sha256.as_deref() == Some(&sha) && x.kind == "legacy-script") {
+            skipped.push(format!("{name}: already imported"));
+            continue;
+        }
+        done.push(ops::queue(j, spec_of(&name, &String::from_utf8_lossy(&bytes)))?);
+    }
+    Ok((done, skipped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_parenthetical_in_the_from_header_does_not_break_the_import() {
+        let s = spec_of("x", "# title: do the thing (carefully)\n# from: personal-off-phobos-host-stint (the one that made this)\n# Undo: `ssh h sudo tailscale logout`\nset -e\n");
+        assert_eq!(s.title, "do the thing (carefully)");
+        assert_eq!(s.asker, "personal-off-phobos-host-stint");
+        assert!(s.why.contains("(the one that made this)"), "the original text is kept as data: {}", s.why);
+        assert_eq!(s.undo.as_deref(), Some("`ssh h sudo tailscale logout`"));
+    }
+
+    #[test]
+    fn missing_or_hostile_headers_fall_back_safely() {
+        let s = spec_of("fleet-node-start", "echo hi\n");
+        assert_eq!((s.title.as_str(), s.asker.as_str()), ("fleet-node-start", FALLBACK_ASKER));
+        assert!(s.undo.unwrap().contains("not declared"));
+        assert_eq!(asker_of(Some("$(rm -rf ~)")), FALLBACK_ASKER);
+        assert_eq!(asker_of(Some("seat_a b")), "seat_a");
+    }
+
+    #[test]
+    fn import_is_once_and_unclassified_means_session() {
+        let d = tempfile::tempdir().unwrap();
+        let pending = d.path().join("pending");
+        fs::create_dir_all(&pending).unwrap();
+        fs::write(pending.join("exe-host-join.sh"), "# title: exe-host 2/3\n# from: personal-off-phobos-host-stint\nread -r x\n").unwrap();
+        fs::write(pending.join("notes.txt"), "not a job").unwrap();
+        fs::write(pending.join("b.sh"), "echo b\n").unwrap();
+        let j = Journal::open(d.path().join("praxis")).unwrap();
+        let (jobs, skipped) = import_dir(&j, &pending).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(skipped.is_empty());
+        for job in &jobs {
+            assert_eq!((job.kind.as_str(), job.manifest.boundary), ("legacy-script", Boundary::Session));
+            assert!(job.manifest.reason.as_deref().unwrap().contains("not yet classified"));
+        }
+        let (again, skipped) = import_dir(&j, &pending).unwrap();
+        assert!(again.is_empty() && skipped.len() == 2, "a second import adds nothing");
+        assert_eq!(fs::read_to_string(pending.join("b.sh")).unwrap(), "echo b\n", "the source is left untouched");
+    }
+}

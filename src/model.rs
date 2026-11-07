@@ -1,0 +1,425 @@
+//! The data: what an agent prepares (Job + Manifest), what happens to it (State, Run).
+//!
+//! Containment is two things, kept apart (PLAN section 4): the *environment* (a pinned nix closure on
+//! PATH; fixes "gh not found") and the *boundary* (what the job can reach). A devshell is not a boundary.
+use crate::digest::canonical_digest;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+/// Ordered loosest to tightest, so `a < b` reads "a is looser than b".
+/// `Session`: as Bobby, on phobos, unpinned environment (needs a reason). `None`: as Bobby, on phobos,
+/// pinned environment. Then sandbox-exec, a Lima VM, and off machine.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Boundary {
+    Session,
+    None,
+    Sandbox,
+    Vm,
+    Remote,
+}
+
+impl Boundary {
+    pub fn parse(s: &str) -> Option<Boundary> {
+        Some(match s {
+            "session" => Boundary::Session,
+            "none" => Boundary::None,
+            "sandbox" => Boundary::Sandbox,
+            "vm" => Boundary::Vm,
+            "remote" => Boundary::Remote,
+            _ => return None,
+        })
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Boundary::Session => "session",
+            Boundary::None => "none",
+            Boundary::Sandbox => "sandbox",
+            Boundary::Vm => "vm",
+            Boundary::Remote => "remote",
+        }
+    }
+}
+
+/// Job kinds and the default boundary each gets (PLAN section 4). Looser than the default needs a reason.
+pub const KINDS: &[(&str, Boundary)] = &[
+    ("claim", Boundary::None),
+    ("repo-op", Boundary::Sandbox),
+    ("build", Boundary::Sandbox),
+    ("untrusted", Boundary::Vm),
+    ("host-ceremony", Boundary::None),
+    ("legacy-script", Boundary::Session),
+    ("needs-session", Boundary::Session),
+];
+
+pub fn default_boundary(kind: &str) -> Option<Boundary> {
+    KINDS.iter().find(|(k, _)| *k == kind).map(|(_, b)| *b)
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Mount {
+    pub path: String,
+    pub rw: bool,
+}
+
+/// A typed value the app/CLI collects from Bobby at run time (replaces a script's `read`).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum InputKind {
+    /// letters, digits, `-` and `_`
+    Word,
+    Digits,
+    /// printable, no control characters, at most 500 chars
+    Text,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct InputSpec {
+    pub name: String,
+    pub kind: InputKind,
+}
+
+impl InputSpec {
+    pub fn check(&self, v: &str) -> Result<(), String> {
+        let ok = match self.kind {
+            InputKind::Word => !v.is_empty() && v.len() <= 200 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            InputKind::Digits => !v.is_empty() && v.len() <= 40 && v.chars().all(|c| c.is_ascii_digit()),
+            InputKind::Text => !v.is_empty() && v.chars().count() <= 500 && !v.chars().any(|c| c.is_control()),
+        };
+        if ok { Ok(()) } else { Err(format!("input {} is not a valid {:?}", self.name, self.kind).to_lowercase()) }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Manifest {
+    pub boundary: Boundary,
+    /// Why this boundary, when it is `session` or looser than the kind's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The pinned flake the PATH dirs were resolved from (recorded, shown in review).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flake: Option<String>,
+    /// PATH, in order. Absolute `/nix/store/...` dirs unless the boundary is `session`.
+    #[serde(default)]
+    pub path: Vec<String>,
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub network: bool,
+    #[serde(default)]
+    pub mounts: Vec<Mount>,
+    /// 1Password item names this job may read. Never values.
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    #[serde(default)]
+    pub inputs: Vec<InputSpec>,
+    pub effect: String,
+    /// Manual undo text, or what the undo script does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_script_sha256: Option<String>,
+    pub timeout_secs: u64,
+}
+
+fn var_name_ok(s: &str) -> bool {
+    let mut c = s.chars();
+    matches!(c.next(), Some(f) if f.is_ascii_uppercase() || f == '_') && c.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') && s.len() <= 64
+}
+fn word_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+fn abs_clean(p: &str) -> bool {
+    p.starts_with('/') && !p.split('/').any(|s| s == "..") && !p.contains('\0') && !p.contains(':')
+}
+
+impl Manifest {
+    pub fn validate(&self, kind: &str) -> Result<(), String> {
+        let def = default_boundary(kind).ok_or_else(|| format!("unknown kind {kind}; one of {}", KINDS.iter().map(|k| k.0).collect::<Vec<_>>().join(", ")))?;
+        if self.effect.trim().is_empty() {
+            return Err("a job declares its effect".into());
+        }
+        if self.undo.as_deref().map_or(true, |u| u.trim().is_empty()) && self.undo_script_sha256.is_none() {
+            return Err("a job declares its undo (text, or an undo script)".into());
+        }
+        if self.timeout_secs == 0 || self.timeout_secs > 86_400 {
+            return Err("timeout_secs is 1..86400".into());
+        }
+        let reason_ok = self.reason.as_deref().map_or(false, |r| !r.trim().is_empty());
+        if self.boundary == Boundary::Session && !reason_ok {
+            return Err("boundary session needs a reason (why this must run uncontained in Bobby's session)".into());
+        }
+        if self.boundary < def && !reason_ok {
+            return Err(format!("kind {kind} defaults to boundary {}; {} is looser and needs a reason", def.as_str(), self.boundary.as_str()));
+        }
+        for d in &self.path {
+            if !abs_clean(d) {
+                return Err(format!("path dir {d:?} is not an absolute clean path"));
+            }
+            if self.boundary != Boundary::Session && !d.starts_with("/nix/store/") {
+                return Err(format!("path dir {d} is not in /nix/store: a pinned environment lists store paths only (boundary {})", self.boundary.as_str()));
+            }
+        }
+        if self.boundary != Boundary::Session && self.path.is_empty() {
+            return Err("a pinned environment needs at least one /nix/store PATH dir".into());
+        }
+        for (k, _) in &self.vars {
+            if !var_name_ok(k) || k == "PATH" || k.starts_with("PRAXIS_") || k == "BASH_ENV" || k == "ENV" || k.starts_with("LD_") || k.starts_with("DYLD_") {
+                return Err(format!("var {k} is not allowed"));
+            }
+        }
+        if let Some(s) = self.secrets.iter().find(|s| !word_ok(s)) {
+            return Err(format!("secret item name {s:?} is not a plain name"));
+        }
+        if let Some(i) = self.inputs.iter().find(|i| !var_name_ok(&i.name)) {
+            return Err(format!("input name {:?} must be UPPER_SNAKE", i.name));
+        }
+        if let Some(m) = self.mounts.iter().find(|m| !abs_clean(&m.path)) {
+            return Err(format!("mount {:?} is not an absolute clean path", m.path));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct SittingRef {
+    pub id: String,
+    pub ord: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Job {
+    pub id: String,
+    pub title: String,
+    pub why: String,
+    pub asker: String,
+    pub kind: String,
+    pub created_at: String,
+    /// sha256 of the script bytes (a blob in the journal). None for a `hands` step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_sha256: Option<String>,
+    /// For a step that waits on Bobby's hands: what he is to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hands: Option<String>,
+    pub manifest: Manifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sitting: Option<SittingRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+}
+
+fn id_ok(s: &str) -> bool {
+    s.len() == 12 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+pub fn valid_id(s: &str) -> bool {
+    id_ok(s)
+}
+
+impl Job {
+    pub fn validate(&self) -> Result<(), String> {
+        if !id_ok(&self.id) {
+            return Err("job id is 12 lowercase hex".into());
+        }
+        if self.title.trim().is_empty() || self.why.trim().is_empty() || self.asker.trim().is_empty() {
+            return Err("a job has a title, a why and an asker".into());
+        }
+        if self.asker.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
+            return Err("asker is a seat name (letters, digits, - and _)".into());
+        }
+        match (&self.script_sha256, &self.hands) {
+            (Some(_), None) | (None, Some(_)) => {}
+            _ => return Err("a job has exactly one of a script or a hands instruction".into()),
+        }
+        self.manifest.validate(&self.kind)
+    }
+
+    /// What the signature binds: everything the review shows. Not the id, time or sitting.
+    pub fn digest(&self) -> String {
+        canonical_digest(&json!({
+            "v": 1,
+            "kind": self.kind,
+            "title": self.title,
+            "why": self.why,
+            "asker": self.asker,
+            "script_sha256": self.script_sha256,
+            "hands": self.hands,
+            "manifest": self.manifest,
+        }))
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Sitting {
+    pub id: String,
+    pub title: String,
+    pub asker: String,
+    pub created_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum State {
+    Waiting,
+    AwaitingHands,
+    Running,
+    Done,
+    Failed,
+    Retired,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Waiting => "waiting",
+            State::AwaitingHands => "awaiting-hands",
+            State::Running => "running",
+            State::Done => "done",
+            State::Failed => "failed",
+            State::Retired => "retired",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Run {
+    pub id: String,
+    pub job: String,
+    pub started_at: String,
+    pub ended_at: String,
+    pub exit: Option<i32>,
+    pub signal: Option<i32>,
+    pub spawn_error: Option<String>,
+    pub boundary_used: Boundary,
+    pub env_digest: String,
+    /// sha256 of the log blob (NDJSON lines of {stream,line}).
+    pub output_digest: String,
+    pub output_bytes: u64,
+    pub approval: Option<String>,
+    /// Never empty: says what happened even when the job printed nothing.
+    pub summary: String,
+}
+
+impl Run {
+    pub fn succeeded(&self) -> bool {
+        self.exit == Some(0) && self.spawn_error.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub fn manifest() -> Manifest {
+        Manifest {
+            boundary: Boundary::None,
+            reason: None,
+            flake: None,
+            path: vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-tools/bin".into()],
+            vars: BTreeMap::new(),
+            network: true,
+            mounts: vec![],
+            secrets: vec![],
+            inputs: vec![],
+            effect: "claims the issue".into(),
+            undo: Some("release the claim".into()),
+            undo_script_sha256: None,
+            timeout_secs: 60,
+        }
+    }
+
+    #[test]
+    fn boundary_order_is_loosest_first() {
+        assert!(Boundary::Session < Boundary::None && Boundary::None < Boundary::Sandbox && Boundary::Sandbox < Boundary::Vm && Boundary::Vm < Boundary::Remote);
+    }
+
+    #[test]
+    fn looser_than_default_needs_a_reason() {
+        let mut m = manifest();
+        assert!(m.validate("claim").is_ok());
+        assert!(m.validate("repo-op").unwrap_err().contains("looser"), "none is looser than sandbox");
+        m.reason = Some("needs the real ssh agent".into());
+        assert!(m.validate("repo-op").is_ok());
+        m.boundary = Boundary::Vm;
+        m.reason = None;
+        assert!(m.validate("repo-op").is_ok(), "tighter than default needs no reason");
+    }
+
+    #[test]
+    fn session_needs_a_reason_and_may_have_no_pinned_path() {
+        let mut m = manifest();
+        m.boundary = Boundary::Session;
+        m.path.clear();
+        assert!(m.validate("legacy-script").unwrap_err().contains("reason"));
+        m.reason = Some("imported".into());
+        assert!(m.validate("legacy-script").is_ok());
+    }
+
+    #[test]
+    fn pinned_boundaries_list_store_paths_only() {
+        let mut m = manifest();
+        m.path = vec!["/usr/bin".into()];
+        assert!(m.validate("claim").unwrap_err().contains("/nix/store"));
+        m.path = vec!["/nix/store/x/../../usr/bin".into()];
+        assert!(m.validate("claim").is_err());
+        m.path.clear();
+        assert!(m.validate("claim").is_err());
+    }
+
+    #[test]
+    fn effect_and_undo_are_required_and_vars_are_closed() {
+        let mut m = manifest();
+        m.undo = None;
+        assert!(m.validate("claim").unwrap_err().contains("undo"));
+        let mut m = manifest();
+        m.effect = " ".into();
+        assert!(m.validate("claim").is_err());
+        for bad in ["PATH", "PRAXIS_X", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "lower", "BASH_ENV"] {
+            let mut m = manifest();
+            m.vars.insert(bad.into(), "x".into());
+            assert!(m.validate("claim").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn digest_binds_script_and_containment_but_not_id() {
+        let j = Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "seat-a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: Some("aa".into()), hands: None, manifest: manifest(), sitting: None, supersedes: None };
+        assert!(j.validate().is_ok());
+        let d = j.digest();
+        let mut other_id = j.clone();
+        other_id.id = "ba9876543210".into();
+        other_id.created_at = "y".into();
+        assert_eq!(other_id.digest(), d);
+        let mut script = j.clone();
+        script.script_sha256 = Some("bb".into());
+        assert_ne!(script.digest(), d);
+        let mut looser = j.clone();
+        looser.manifest.boundary = Boundary::Session;
+        assert_ne!(looser.digest(), d);
+        let mut net = j.clone();
+        net.manifest.network = false;
+        assert_ne!(net.digest(), d);
+    }
+
+    #[test]
+    fn a_job_is_a_script_xor_hands() {
+        let mut j = Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: None, hands: None, manifest: manifest(), sitting: None, supersedes: None };
+        assert!(j.validate().is_err());
+        j.hands = Some("approve on keeper".into());
+        assert!(j.validate().is_ok());
+        j.script_sha256 = Some("aa".into());
+        assert!(j.validate().is_err());
+    }
+
+    #[test]
+    fn inputs_are_typed() {
+        let w = InputSpec { name: "CLIENT_ID".into(), kind: InputKind::Word };
+        assert!(w.check("abc-DEF_12").is_ok());
+        assert!(w.check("a b").is_err());
+        assert!(w.check("a;rm -rf /").is_err());
+        assert!(w.check("").is_err());
+        let t = InputSpec { name: "T".into(), kind: InputKind::Text };
+        assert!(t.check("fine (really)").is_ok());
+        assert!(t.check("line\nbreak").is_err());
+    }
+}

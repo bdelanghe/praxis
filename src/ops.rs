@@ -1,0 +1,423 @@
+//! The verbs: queue, run, retire, resume. Each appends facts to the journal; none edits one.
+use crate::approval::{self, Refusal};
+use crate::chitin;
+use crate::clock;
+use crate::digest::sha256_hex;
+use crate::fold::Snapshot;
+use crate::journal::{Event, Journal};
+use crate::model::{default_boundary, Boundary, InputSpec, Job, Manifest, Mount, Run, Sitting, SittingRef, State};
+use crate::run::{self, RunRequest};
+use anyhow::{anyhow, bail, Result};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+pub fn new_id(seed: &str) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    sha256_hex(format!("{seed}|{nanos}|{}", std::process::id()).as_bytes())[..12].to_string()
+}
+
+#[derive(Default, Clone)]
+pub struct QueueSpec {
+    pub title: String,
+    pub why: String,
+    pub asker: String,
+    pub kind: String,
+    pub boundary: Option<Boundary>,
+    pub reason: Option<String>,
+    pub flake: Option<String>,
+    pub path: Vec<String>,
+    pub vars: BTreeMap<String, String>,
+    pub network: bool,
+    pub mounts: Vec<Mount>,
+    pub secrets: Vec<String>,
+    pub inputs: Vec<InputSpec>,
+    pub effect: String,
+    pub undo: Option<String>,
+    pub undo_script: Option<Vec<u8>>,
+    pub timeout_secs: Option<u64>,
+    pub script: Option<Vec<u8>>,
+    pub hands: Option<String>,
+    pub sitting: Option<SittingRef>,
+}
+
+pub fn new_sitting(j: &Journal, title: &str, asker: &str) -> Result<Sitting> {
+    if title.trim().is_empty() || asker.trim().is_empty() {
+        bail!("a sitting has a title and an asker");
+    }
+    let s = Sitting { id: new_id(&format!("sitting|{title}")), title: title.into(), asker: asker.into(), created_at: clock::now_iso() };
+    j.append(&Event::SittingQueued { at: clock::now_iso(), sitting: s.clone() })?;
+    Ok(s)
+}
+
+/// Validates, stores the script, and records the job as waiting. Nothing is signed or run.
+pub fn queue(j: &Journal, spec: QueueSpec) -> Result<Job> {
+    let boundary = match spec.boundary {
+        Some(b) => b,
+        None => default_boundary(&spec.kind).ok_or_else(|| anyhow!("unknown kind {:?}", spec.kind))?,
+    };
+    let script_sha256 = match &spec.script {
+        Some(s) if !s.is_empty() => Some(j.put_blob(s)?),
+        Some(_) => bail!("the script is empty"),
+        None => None,
+    };
+    let undo_script_sha256 = match &spec.undo_script {
+        Some(s) => Some(j.put_blob(s)?),
+        None => None,
+    };
+    let snap = Snapshot::from_events(&j.load()?);
+    if let Some(r) = &spec.sitting {
+        if snap.sitting(&r.id).is_none() {
+            bail!("no sitting {}", r.id);
+        }
+    }
+    let job = Job {
+        id: new_id(&format!("{}|{}", spec.title, script_sha256.as_deref().unwrap_or("hands"))),
+        title: spec.title,
+        why: spec.why,
+        asker: spec.asker,
+        kind: spec.kind,
+        created_at: clock::now_iso(),
+        script_sha256,
+        hands: spec.hands,
+        manifest: Manifest {
+            boundary,
+            reason: spec.reason,
+            flake: spec.flake,
+            path: spec.path,
+            vars: spec.vars,
+            network: spec.network,
+            mounts: spec.mounts,
+            secrets: spec.secrets,
+            inputs: spec.inputs,
+            effect: spec.effect,
+            undo: spec.undo,
+            undo_script_sha256,
+            timeout_secs: spec.timeout_secs.unwrap_or(600),
+        },
+        sitting: spec.sitting,
+        supersedes: None,
+    };
+    job.validate().map_err(|e| anyhow!(e))?;
+    let at = clock::now_iso();
+    j.append(&Event::JobQueued { at: at.clone(), job: job.clone() })?;
+    j.append(&Event::StateSet { at, target: job.id.clone(), state: State::Waiting, by: job.asker.clone(), reason: "queued".into() })?;
+    advance_sitting(j, &job)?;
+    Ok(job)
+}
+
+/// If this job is a hands step and every earlier step of its sitting is done, it is Bobby's turn.
+fn advance_sitting(j: &Journal, just_changed: &Job) -> Result<()> {
+    let Some(r) = &just_changed.sitting else { return Ok(()) };
+    let snap = Snapshot::from_events(&j.load()?);
+    let steps = snap.steps(&r.id);
+    for (i, s) in steps.iter().enumerate() {
+        if snap.state_of(&s.id) != State::Waiting || s.hands.is_none() {
+            continue;
+        }
+        if steps[..i].iter().all(|p| matches!(snap.state_of(&p.id), State::Done | State::Retired)) {
+            j.append(&Event::StateSet { at: clock::now_iso(), target: s.id.clone(), state: State::AwaitingHands, by: "praxis".into(), reason: "waiting for Bobby".into() })?;
+        }
+    }
+    Ok(())
+}
+
+pub fn retire(j: &Journal, id: &str, by: &str, reason: &str) -> Result<()> {
+    if reason.trim().is_empty() {
+        bail!("retiring says why");
+    }
+    let snap = Snapshot::from_events(&j.load()?);
+    if snap.job(id).is_none() && snap.sitting(id).is_none() {
+        bail!("no job or sitting {id}");
+    }
+    if snap.job(id).map_or(false, |_| snap.state_of(id) == State::Retired) {
+        bail!("{id} is already retired");
+    }
+    j.append(&Event::StateSet { at: clock::now_iso(), target: id.into(), state: State::Retired, by: by.into(), reason: reason.into() })
+}
+
+/// What `show` says about an id, always something: a job, a sitting, a tombstone, or "no such".
+pub fn describe(snap: &Snapshot, id: &str) -> String {
+    if let Some(j) = snap.job(id) {
+        let st = snap.state_of(id);
+        let note = snap.state_note(id).map(|(at, by, why)| format!(" ({at} by {by}: {why})")).unwrap_or_default();
+        return format!("job {id} \"{}\": {}{note}", j.title, st.as_str());
+    }
+    if let Some(s) = snap.sitting(id) {
+        return format!("sitting {id} \"{}\": {}", s.title, snap.sitting_state(id).as_str());
+    }
+    format!("no job or sitting {id}")
+}
+
+pub struct RunCtx {
+    pub home: String,
+    pub caller_env: BTreeMap<String, String>,
+    pub inputs: BTreeMap<String, String>,
+    pub chitin_jobs_dir: PathBuf,
+    pub interpreter: String,
+    pub report: bool,
+}
+
+#[derive(Debug)]
+pub struct RunResult {
+    pub run: Run,
+    pub report: Result<String, String>,
+}
+
+fn refused_run(job: &Job, why: &str) -> Run {
+    let now = clock::now_iso();
+    Run { id: new_id(&format!("refused|{}", job.id)), job: job.id.clone(), started_at: now.clone(), ended_at: now, exit: None, signal: None, spawn_error: None, boundary_used: job.manifest.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary: format!("refused: {why}") }
+}
+
+fn set(j: &Journal, id: &str, st: State, by: &str, reason: &str) -> Result<()> {
+    j.append(&Event::StateSet { at: clock::now_iso(), target: id.into(), state: st, by: by.into(), reason: reason.into() })
+}
+
+/// Common gate for `run` and `resume`: the job exists, is not retired or finished, is next in its sitting, and is signed.
+fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool) -> Result<(Job, approval::Intent)> {
+    let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {id}"))?;
+    match snap.state_of(id) {
+        State::Retired => bail!("{}", describe(snap, id)),
+        State::Done => bail!("job {id} is already done"),
+        State::Running => bail!("job {id} is already running"),
+        State::Waiting | State::Failed | State::AwaitingHands => {}
+    }
+    if job.hands.is_some() != want_hands {
+        let how = if want_hands { "has a script: use run, not resume" } else { "is a hands step: use resume, not run" };
+        bail!("job {id} {how}");
+    }
+    if let Some(r) = &job.sitting {
+        if let Some(prior) = snap.steps(&r.id).into_iter().find(|s| s.sitting.as_ref().map_or(false, |x| x.ord < r.ord) && !matches!(snap.state_of(&s.id), State::Done | State::Retired)) {
+            bail!("step {} of the sitting waits for earlier step {} ({})", r.ord, prior.sitting.as_ref().map_or(0, |x| x.ord), prior.title);
+        }
+    }
+    let intents = approval::find_intents(&ctx.chitin_jobs_dir, id);
+    let intent = approval::authorize(&job, &intents, j, clock::now_secs()).map_err(|e: Refusal| anyhow!("{e}"))?;
+    Ok((job, intent))
+}
+
+pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str, &str)) -> Result<RunResult> {
+    let snap = Snapshot::from_events(&j.load()?);
+    let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {id}"))?;
+    let script = j.get_blob(job.script_sha256.as_deref().ok_or_else(|| anyhow!("job {id} is a hands step: use resume"))?)?;
+    let work = j.dir().join("run");
+    if !work.exists() {
+        std::fs::create_dir_all(&work)?;
+    }
+    // Nothing is consumed or recorded as running unless the run can start.
+    run::preflight(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: None })?;
+    let (job, intent) = match gate(j, &snap, id, ctx, false) {
+        Ok(x) => x,
+        Err(e) => {
+            // A refusal is a fact too, so "why did nothing happen" has an answer in the record.
+            j.append(&Event::RunRecorded { at: clock::now_iso(), run: refused_run(&job, &e.to_string()) })?;
+            return Err(e);
+        }
+    };
+    j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: intent.id.clone(), job: id.into() })?;
+    set(j, id, State::Running, "praxis", "run started")?;
+    let outcome = run::execute(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()) }, on_line);
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(e) => {
+            set(j, id, State::Failed, "praxis", &format!("could not run: {e}"))?;
+            return Err(e);
+        }
+    };
+    j.put_blob(&outcome.log)?;
+    j.append(&Event::RunRecorded { at: clock::now_iso(), run: outcome.run.clone() })?;
+    set(j, id, if outcome.run.succeeded() { State::Done } else { State::Failed }, "praxis", &outcome.run.summary)?;
+    advance_sitting(j, &job)?;
+    let report = if ctx.report { chitin::report(&ctx.home, &job, &outcome.run).map_err(|e| e.to_string()) } else { Err("not reported (--no-report)".into()) };
+    Ok(RunResult { run: outcome.run, report })
+}
+
+/// Bobby has done the thing a hands step asked for. Needs his signature on the step, like a run does.
+pub fn resume(j: &Journal, id: &str, ctx: &RunCtx) -> Result<()> {
+    let snap = Snapshot::from_events(&j.load()?);
+    let (job, intent) = gate(j, &snap, id, ctx, true)?;
+    if snap.state_of(id) != State::AwaitingHands {
+        bail!("step {id} is not waiting for hands yet (it is {})", snap.state_of(id).as_str());
+    }
+    j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: intent.id.clone(), job: id.into() })?;
+    set(j, id, State::Done, "bobby", "hands done")?;
+    advance_sitting(j, &job)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct World {
+        _t: tempfile::TempDir,
+        j: Journal,
+        ctx: RunCtx,
+        chitin: PathBuf,
+        bin: String,
+    }
+
+    fn world() -> World {
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let gh = bin.join("gh");
+        fs::write(&gh, "#!/bin/sh\necho \"gh $*\"\n").unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let chitin = t.path().join("chitin-jobs");
+        fs::create_dir_all(&chitin).unwrap();
+        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false };
+        let j = Journal::open(t.path().join("praxis")).unwrap();
+        World { bin: bin.to_string_lossy().into(), _t: t, j, ctx, chitin }
+    }
+
+    fn spec(w: &World, title: &str, script: &str) -> QueueSpec {
+        QueueSpec { title: title.into(), why: "because".into(), asker: "seat-a".into(), kind: "legacy-script".into(), boundary: Some(Boundary::Session), reason: Some("test".into()), path: vec![w.bin.clone()], effect: "prints".into(), undo: Some("nothing to undo".into()), script: Some(script.as_bytes().to_vec()), timeout_secs: Some(10), ..Default::default() }
+    }
+
+    /// What chitin keeps after Bobby signs the queued intent.
+    fn sign(w: &World, job: &Job, id: &str) {
+        let v = serde_json::json!({"id": id, "as":"bobby", "to": job.asker, "text": approval::intent_text(job), "signed": {"at": clock::iso(clock::now_secs()), "verifier": "touchid"}, "delivery": {"outcome":"written"}, "closed": null});
+        fs::write(w.chitin.join(format!("{id}.json")), v.to_string()).unwrap();
+    }
+
+    #[test]
+    fn queue_then_sign_then_run_records_the_whole_story() {
+        let w = world();
+        let job = queue(&w.j, spec(&w, "claim it (really)", "gh issue claim 7")).unwrap();
+        assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).q_waiting(crate::fold::Page::first()).len(), 1);
+        // unsigned: refused, and the refusal is a recorded fact
+        let err = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(err.starts_with("NOT-APPROVED"), "{err}");
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert!(snap.q_job_runs(&job.id, crate::fold::Page::first())[0].summary.starts_with("refused: NOT-APPROVED"));
+        assert_eq!(snap.state_of(&job.id), State::Waiting, "a refusal does not move the job");
+
+        sign(&w, &job, "aabbccddeeff");
+        let mut lines = vec![];
+        let r = run_job(&w.j, &job.id, &w.ctx, &mut |s, l| lines.push(format!("{s}:{l}"))).unwrap();
+        assert!(r.run.succeeded(), "{}", r.run.summary);
+        assert_eq!(lines, vec!["out:gh issue claim 7"]);
+        assert_eq!(r.run.approval.as_deref(), Some("aabbccddeeff"));
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert_eq!(snap.state_of(&job.id), State::Done);
+        assert!(snap.q_waiting(crate::fold::Page::first()).is_empty());
+        assert!(w.j.get_blob(&r.run.output_digest).unwrap().len() > 0, "the log is a blob addressed by the run's output_digest");
+
+        // the same signature cannot run it again
+        let again = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(again.contains("already done"), "{again}");
+    }
+
+    #[test]
+    fn replay_and_tamper_are_refused_with_codes() {
+        let w = world();
+        let job = queue(&w.j, spec(&w, "a", "echo hi")).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
+        // a failed job may be retried only with a fresh signature
+        let job2 = queue(&w.j, spec(&w, "b", "exit 1")).unwrap();
+        sign(&w, &job2, "112233445566");
+        assert!(!run_job(&w.j, &job2.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
+        let e = run_job(&w.j, &job2.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.starts_with("REPLAY"), "{e}");
+        // sign a different job's digest onto this id: BIND
+        let job3 = queue(&w.j, spec(&w, "c", "echo c")).unwrap();
+        let other = queue(&w.j, spec(&w, "d", "echo d")).unwrap();
+        let mut forged = other.clone();
+        forged.id = job3.id.clone();
+        sign(&w, &forged, "99aabbccddee");
+        let e = run_job(&w.j, &job3.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.starts_with("BIND-DIGEST"), "{e}");
+    }
+
+    #[test]
+    fn a_script_edited_on_disk_after_review_does_not_run() {
+        let w = world();
+        let job = queue(&w.j, spec(&w, "a", "echo reviewed")).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        fs::write(w.j.dir().join("blobs").join(job.script_sha256.as_ref().unwrap()), "echo swapped").unwrap();
+        let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.contains("changed on disk"), "{e}");
+    }
+
+    #[test]
+    fn a_preflight_failure_does_not_burn_the_signature() {
+        let w = world();
+        let mut s = spec(&w, "a", "echo hi");
+        s.boundary = Some(Boundary::Vm);
+        s.path = vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()];
+        let job = queue(&w.j, s).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("not built yet"));
+        assert!(!w.j.is_consumed("aabbccddeeff"));
+    }
+
+    #[test]
+    fn retired_jobs_vanish_from_lists_and_explain_themselves() {
+        let w = world();
+        let job = queue(&w.j, spec(&w, "old", "echo")).unwrap();
+        retire(&w.j, &job.id, "claude-break-glass", "superseded by praxis").unwrap();
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert!(snap.q_waiting(crate::fold::Page::first()).is_empty());
+        let d = describe(&snap, &job.id);
+        assert!(d.contains("retired") && d.contains("superseded by praxis") && d.contains("claude-break-glass"), "{d}");
+        assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("retired"));
+        assert_eq!(describe(&snap, "ffffffffffff"), "no job or sitting ffffffffffff");
+        assert!(retire(&w.j, &job.id, "x", "again").is_err());
+    }
+
+    #[test]
+    fn a_sitting_runs_in_order_pauses_for_hands_and_resumes() {
+        // The claim: start (script) -> approve on keeper (hands) -> finish (script).
+        let w = world();
+        let s = new_sitting(&w.j, "claim bounded-systems/x#7", "seat-a").unwrap();
+        let step = |ord: u32, title: &str, script: Option<&str>, hands: Option<&str>| {
+            let mut q = spec(&w, title, script.unwrap_or(""));
+            q.script = script.map(|s| s.as_bytes().to_vec());
+            q.hands = hands.map(String::from);
+            q.sitting = Some(SittingRef { id: s.id.clone(), ord });
+            queue(&w.j, q).unwrap()
+        };
+        let start = step(0, "start", Some("echo started"), None);
+        let approve = step(1, "approve on keeper", None, Some("Approve the passkey on the keeper page"));
+        let finish = step(2, "finish", Some("echo finished"), None);
+        let snap = |w: &World| Snapshot::from_events(&w.j.load().unwrap());
+        assert_eq!(snap(&w).sitting_state(&s.id), State::Waiting);
+
+        // out of order is refused
+        sign(&w, &finish, "f00000000001");
+        assert!(run_job(&w.j, &finish.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("waits for earlier step"));
+
+        sign(&w, &start, "a00000000001");
+        assert!(run_job(&w.j, &start.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
+        let sn = snap(&w);
+        assert_eq!(sn.state_of(&approve.id), State::AwaitingHands, "step 1 finishing hands the sitting to Bobby, it does not clear the row");
+        assert_eq!(sn.q_awaiting_you(crate::fold::Page::first()).len(), 1);
+        assert_eq!(sn.q_waiting(crate::fold::Page::first()).len(), 1, "the sitting is still on the list");
+
+        sign(&w, &approve, "b00000000001");
+        resume(&w.j, &approve.id, &w.ctx).unwrap();
+        assert!(snap(&w).q_awaiting_you(crate::fold::Page::first()).is_empty());
+        // `finish` was signed earlier and its window may be fine; its signature is still unused
+        assert!(run_job(&w.j, &finish.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
+        assert_eq!(snap(&w).sitting_state(&s.id), State::Done);
+        assert!(snap(&w).q_waiting(crate::fold::Page::first()).is_empty());
+    }
+
+    #[test]
+    fn queue_refuses_what_validation_refuses_and_stores_nothing_runnable() {
+        let w = world();
+        let mut s = spec(&w, "x", "echo");
+        s.undo = None;
+        assert!(queue(&w.j, s).unwrap_err().to_string().contains("undo"));
+        let mut s = spec(&w, "x", "echo");
+        s.kind = "nonsense".into();
+        s.boundary = None;
+        assert!(queue(&w.j, s).is_err());
+        let mut s = spec(&w, "x", "echo");
+        s.asker = "seat a (x)".into();
+        assert!(queue(&w.j, s).is_err(), "an asker is a seat name, not free text");
+        assert!(Snapshot::from_events(&w.j.load().unwrap()).jobs.is_empty());
+    }
+}

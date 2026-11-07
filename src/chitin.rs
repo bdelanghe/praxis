@@ -1,0 +1,144 @@
+//! Talking to chitin: queue an intent for Bobby's Touch ID, and report a result to the asker.
+//! Arguments are built as argv vectors from fields. No shell string and no header parsing exist anywhere
+//! on this path, so a parenthesis, quote or newline in a title is just data (the 2026-11-07 failure:
+//! a parenthetical in the `# from:` header broke the report).
+use crate::approval::intent_text;
+use crate::env::tool_dirs;
+use crate::model::{Job, Run};
+use anyhow::{anyhow, bail, Result};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+/// chitin's own text limit for a say is generous; stay well under it.
+pub const REPORT_MAX: usize = 600;
+
+fn flat(s: &str, max: usize) -> String {
+    let t: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.chars().count() <= max { t } else { format!("{}…", t.chars().take(max - 1).collect::<String>()) }
+}
+
+/// `chitin say --queue --as bobby <asker> <text> --ask .. --why .. --effect .. --undo ..`
+/// The queuer's identity is CHITIN_TITLE, set by the caller (see `queue_env`).
+pub fn queue_argv(job: &Job) -> Vec<String> {
+    let m = &job.manifest;
+    let mut a: Vec<String> = ["say", "--queue", "--as", "bobby"].iter().map(|s| s.to_string()).collect();
+    a.extend(["--ask".into(), flat(&format!("Run: {}", job.title), 200)]);
+    a.extend(["--why".into(), flat(&job.why, 400)]);
+    a.extend(["--effect".into(), flat(&format!("{} (runs at boundary {})", m.effect, m.boundary.as_str()), 400)]);
+    a.extend(["--undo".into(), flat(m.undo.as_deref().unwrap_or("see the undo script in the review"), 400)]);
+    a.push(job.asker.clone());
+    a.push(intent_text(job));
+    a
+}
+
+pub fn queue_env(job: &Job) -> Vec<(String, String)> {
+    vec![("CHITIN_TITLE".into(), job.asker.clone())]
+}
+
+/// The report back to the asker, built from fields.
+pub fn report_text(job: &Job, run: &Run) -> String {
+    let verdict = if run.succeeded() { "done" } else { "failed" };
+    flat(&format!("{verdict}: {} [job {}] {}", job.title, job.id, run.summary), REPORT_MAX)
+}
+
+/// `chitin say --as bobby <asker> <text>`
+pub fn report_argv(job: &Job, run: &Run) -> Vec<String> {
+    vec!["say".into(), "--as".into(), "bobby".into(), job.asker.clone(), report_text(job, run)]
+}
+
+/// Finds a tool by searching praxis's own fixed dirs, never the caller's PATH.
+pub fn resolve_tool(name: &str, home: &str) -> Option<PathBuf> {
+    if let Ok(v) = std::env::var(format!("PRAXIS_{}", name.to_uppercase().replace('-', "_"))) {
+        let p = PathBuf::from(v);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    tool_dirs(home).into_iter().map(|d| PathBuf::from(d).join(name)).find(|p| p.is_file())
+}
+
+fn run_chitin(home: &str, argv: &[String], env: &[(String, String)]) -> Result<String> {
+    let bin = resolve_tool("chitin", home).ok_or_else(|| anyhow!("chitin not found in {:?}; set PRAXIS_CHITIN", tool_dirs(home)))?;
+    let out = Command::new(&bin).args(argv).envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).output().map_err(|e| anyhow!("could not start {}: {e}", bin.display()))?;
+    let (so, se) = (String::from_utf8_lossy(&out.stdout).trim().to_string(), String::from_utf8_lossy(&out.stderr).trim().to_string());
+    if !out.status.success() {
+        bail!("chitin {} failed ({}): {}", argv.first().map_or("", String::as_str), out.status, if se.is_empty() { if so.is_empty() { "no output".to_string() } else { so } } else { se });
+    }
+    Ok(so)
+}
+
+pub fn queue_intent(home: &str, job: &Job) -> Result<String> {
+    run_chitin(home, &queue_argv(job), &queue_env(job))
+}
+
+pub fn report(home: &str, job: &Job, run: &Run) -> Result<String> {
+    run_chitin(home, &report_argv(job, run), &[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fold::tests::job;
+    use crate::model::Boundary;
+
+    const NASTY: &[&str] = &["plain", "(parenthetical) here", "it's \"quoted\"", "a; b && c | d", "$(whoami) `id` $HOME", "line1\nline2\r\n# from: evil", "emoji 🦉 and ünïcode", "<tag> & {brace} [x] *?", "--flag-looking", "-", ""];
+
+    fn run(ok: bool) -> Run {
+        Run { id: "r".into(), job: "0123456789ab".into(), started_at: "a".into(), ended_at: "b".into(), exit: Some(if ok { 0 } else { 2 }), signal: None, spawn_error: None, boundary_used: Boundary::None, env_digest: "e".into(), output_digest: "o".into(), output_bytes: 0, approval: None, summary: "exit 0; 3 lines of output".into() }
+    }
+
+    #[test]
+    fn titles_with_punctuation_are_data_in_a_single_argv_element_each() {
+        for t in NASTY {
+            let mut j = job("0123456789ab", "t", None, false);
+            j.title = if t.is_empty() { "x".into() } else { t.to_string() };
+            let argv = report_argv(&j, &run(true));
+            assert_eq!(argv.len(), 5, "{t:?}");
+            assert_eq!(&argv[..4], ["say", "--as", "bobby", "seat-a"]);
+            assert!(argv[4].starts_with("done: "), "{t:?} -> {:?}", argv[4]);
+            assert!(!argv[4].contains('\n') && !argv[4].contains('\r'), "one line: {t:?}");
+            assert!(argv[4].contains("[job 0123456789ab]") && argv[4].contains("exit 0; 3 lines of output"), "the parts after the title survive: {:?}", argv[4]);
+            let q = queue_argv(&j);
+            assert_eq!(q[..4], ["say", "--queue", "--as", "bobby"]);
+            assert_eq!(q[q.len() - 2], "seat-a", "positional recipient is the asker, last two args are recipient + text");
+            assert!(q[q.len() - 1].contains("praxis-digest: sha256:"));
+        }
+    }
+
+    #[test]
+    fn a_parenthetical_survives_in_the_report() {
+        let mut j = job("0123456789ab", "t", None, false);
+        j.title = "exe-host 2/3: paste the Client ID (not a secret)".into();
+        assert!(report_text(&j, &run(true)).contains("(not a secret)"));
+    }
+
+    #[test]
+    fn failures_say_failed_and_long_titles_are_cut_not_dropped() {
+        let mut j = job("0123456789ab", "t", None, false);
+        j.title = "t".repeat(5000);
+        let r = report_text(&j, &run(false));
+        assert!(r.starts_with("failed: ") && r.chars().count() <= REPORT_MAX);
+    }
+
+    #[test]
+    fn queue_carries_effect_and_undo_and_runs_as_the_asker() {
+        let j = job("0123456789ab", "t", None, false);
+        let q = queue_argv(&j);
+        let at = |flag: &str| q[q.iter().position(|a| a == flag).unwrap() + 1].clone();
+        assert_eq!(at("--ask"), "Run: job 0123456789ab");
+        assert!(at("--effect").starts_with("e (runs at boundary none)"));
+        assert_eq!(at("--undo"), "u");
+        assert_eq!(queue_env(&j), vec![("CHITIN_TITLE".to_string(), "seat-a".to_string())]);
+    }
+
+    #[test]
+    fn tools_are_found_in_fixed_dirs_not_the_callers_path() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join(".local/bin")).unwrap();
+        std::fs::write(d.path().join(".local/bin/chitin"), "#!/bin/sh\n").unwrap();
+        let home = d.path().to_str().unwrap();
+        assert!(resolve_tool("chitin", home).unwrap().ends_with(".local/bin/chitin"));
+        assert!(resolve_tool("definitely-not-a-tool", home).is_none());
+    }
+}

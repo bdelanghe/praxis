@@ -1,0 +1,15 @@
+# praxis
+
+Runs the jobs agents prepare for Bobby. Replaces fleet-run, FleetRun.app, `fleet-run://` and the
+claim-on-basis start/finish wrappers. Plan: `~/.lobby/ops/decisions/PLAN-2026-11-07-praxis.md`.
+
+- A job is a script plus a manifest (boundary, pinned PATH, network, mounts, secret *names*, typed inputs,
+  effect, undo). Its digest is what Bobby signs through chitin; `praxis run` refuses any change since.
+- The journal (`~/.local/state/praxis/events.jsonl`) is the write-ahead record; `praxis sync` projects it
+  into facto graph `praxis`. Current state and every named query are derived on read.
+- A job never inherits the caller's environment. Boundaries other than `none`/`session` are refused until
+  their backends exist (slices e, f).
+
+Status: slices a-d of step 2. `nix develop -c cargo test`: 64 passed (run by claude-break-glass,
+2026-11-07). Not built yet: sandbox/vm/remote backends, secret injection, browser sessions, the app.
+The cypher in `queries/` has not been run against a live facto.

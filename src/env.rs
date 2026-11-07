@@ -1,0 +1,91 @@
+//! The environment a job gets. Built from the manifest alone: the caller's PATH is never read, so a job
+//! launched from Basis, Ghostty, a LaunchAgent or a seat sees the same thing (the 2026-11-07 failure:
+//! `gh` and `chitin` not found because the launcher had no login PATH).
+use crate::digest::canonical_digest;
+use crate::model::{Boundary, Manifest};
+use std::collections::BTreeMap;
+
+/// The only caller variables a job inherits, by name.
+pub const BASE_VARS: [&str; 4] = ["HOME", "USER", "LOGNAME", "TMPDIR"];
+
+/// For a `session` job (legacy scripts, things that truly need Bobby's session) there is no pinned closure;
+/// it gets this fixed login-style PATH, the same one fleet-run had to be patched with.
+pub fn session_path(home: &str) -> String {
+    format!("{home}/.local/bin:{home}/.nix-profile/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+}
+
+/// Candidate dirs praxis itself searches for the tools it calls (chitin, op, nix, limactl): also fixed.
+pub fn tool_dirs(home: &str) -> Vec<String> {
+    session_path(home).split(':').map(String::from).collect()
+}
+
+pub fn build_env(m: &Manifest, caller: &BTreeMap<String, String>, inputs: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut e = BTreeMap::new();
+    for k in BASE_VARS {
+        if let Some(v) = caller.get(k) {
+            e.insert(k.to_string(), v.clone());
+        }
+    }
+    let home = caller.get("HOME").cloned().unwrap_or_default();
+    let path = if m.boundary == Boundary::Session && m.path.is_empty() { session_path(&home) } else { m.path.join(":") };
+    e.insert("PATH".into(), path);
+    for (k, v) in &m.vars {
+        e.insert(k.clone(), v.clone());
+    }
+    for (k, v) in inputs {
+        e.insert(format!("PRAXIS_INPUT_{k}"), v.clone());
+    }
+    e
+}
+
+/// A digest of the environment with input values blanked, so a Run records which environment it had
+/// without storing what Bobby typed.
+pub fn env_digest(env: &BTreeMap<String, String>) -> String {
+    let shown: BTreeMap<&String, &str> = env.iter().map(|(k, v)| (k, if k.starts_with("PRAXIS_INPUT_") { "<input>" } else { v.as_str() })).collect();
+    canonical_digest(&serde_json::to_value(shown).expect("map of strings"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(b: Boundary, path: &[&str]) -> Manifest {
+        Manifest { boundary: b, reason: Some("r".into()), flake: None, path: path.iter().map(|s| s.to_string()).collect(), vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 5 }
+    }
+    fn caller(path: &str) -> BTreeMap<String, String> {
+        [("PATH", path), ("HOME", "/Users/x"), ("USER", "x"), ("SSH_AUTH_SOCK", "/tmp/agent"), ("OP_SERVICE_ACCOUNT_TOKEN", "secret"), ("AWS_SECRET_ACCESS_KEY", "s")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn the_callers_path_never_reaches_a_job() {
+        let man = m(Boundary::None, &["/nix/store/a-t/bin", "/nix/store/b-u/bin"]);
+        for p in ["", "/evil/bin", "/usr/bin:/bin"] {
+            let e = build_env(&man, &caller(p), &BTreeMap::new());
+            assert_eq!(e["PATH"], "/nix/store/a-t/bin:/nix/store/b-u/bin", "caller PATH={p:?}");
+        }
+    }
+
+    #[test]
+    fn only_named_caller_vars_are_inherited() {
+        let e = build_env(&m(Boundary::None, &["/nix/store/a/bin"]), &caller("/x"), &BTreeMap::new());
+        assert_eq!(e.keys().cloned().collect::<Vec<_>>(), vec!["HOME", "PATH", "USER"]);
+        assert!(!e.contains_key("OP_SERVICE_ACCOUNT_TOKEN") && !e.contains_key("SSH_AUTH_SOCK"));
+    }
+
+    #[test]
+    fn a_session_job_gets_the_fixed_login_path_whatever_the_caller_had() {
+        let e = build_env(&m(Boundary::Session, &[]), &caller(""), &BTreeMap::new());
+        assert!(e["PATH"].starts_with("/Users/x/.local/bin:/Users/x/.nix-profile/bin:"));
+        assert!(e["PATH"].ends_with(":/usr/sbin:/sbin"));
+    }
+
+    #[test]
+    fn inputs_become_prefixed_vars_and_stay_out_of_the_digest() {
+        let man = m(Boundary::None, &["/nix/store/a/bin"]);
+        let a = build_env(&man, &caller("/x"), &[("CLIENT_ID".to_string(), "abc".to_string())].into());
+        let b = build_env(&man, &caller("/x"), &[("CLIENT_ID".to_string(), "different".to_string())].into());
+        assert_eq!(a["PRAXIS_INPUT_CLIENT_ID"], "abc");
+        assert_eq!(env_digest(&a), env_digest(&b));
+        assert_ne!(env_digest(&a), env_digest(&build_env(&m(Boundary::None, &["/nix/store/z/bin"]), &caller("/x"), &BTreeMap::new())));
+    }
+}
