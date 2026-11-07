@@ -55,7 +55,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn m(network: bool, mounts: Vec<Mount>) -> Manifest {
-        Manifest { boundary: Boundary::Sandbox, reason: None, flake: None, path: vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()], vars: BTreeMap::new(), network, mounts, secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 5, target: None, requires: None, data: None }
+        Manifest { boundary: Boundary::Sandbox, reason: None, flake: None, path: vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()], vars: BTreeMap::new(), network, mounts, secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 5, target: None, requires: None, data: None, runs_on: None }
     }
 
     #[test]

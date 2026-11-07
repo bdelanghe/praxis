@@ -36,6 +36,8 @@ pub fn spec_of(name: &str, script: &str) -> QueueSpec {
         script: Some(script.as_bytes().to_vec()),
         timeout_secs: Some(1800),
         network: true,
+        // fleet-run's `# runs-on: anywhere` line; any other job stays on the node it was imported on.
+        runs_on: (header(script, "runs-on").map(str::trim) == Some("anywhere")).then(|| "anywhere".to_string()),
         ..Default::default()
     }
 }
@@ -71,6 +73,13 @@ mod tests {
         assert_eq!(s.asker, "personal-off-phobos-host-stint");
         assert!(s.why.contains("(the one that made this)"), "the original text is kept as data: {}", s.why);
         assert_eq!(s.undo.as_deref(), Some("`ssh h sudo tailscale logout`"));
+    }
+
+    #[test]
+    fn the_runs_on_anywhere_header_maps_to_the_signed_placement() {
+        assert_eq!(spec_of("a", "# title: t\n# runs-on: anywhere\necho\n").runs_on.as_deref(), Some("anywhere"));
+        assert_eq!(spec_of("a", "# title: t\n# runs-on: phobos\necho\n").runs_on, None, "only `anywhere` is honoured");
+        assert_eq!(spec_of("a", "echo\n").runs_on, None);
     }
 
     #[test]

@@ -37,6 +37,7 @@ pub struct QueueSpec {
     pub undo_script: Option<Vec<u8>>,
     pub timeout_secs: Option<u64>,
     pub target: Option<String>,
+    pub runs_on: Option<String>,
     pub requires: Option<crate::model::Requires>,
     pub data: Option<crate::model::DataEstimate>,
     pub script: Option<Vec<u8>>,
@@ -100,6 +101,7 @@ pub fn queue(j: &Journal, spec: QueueSpec) -> Result<Job> {
             target: spec.target,
             requires: spec.requires,
             data: spec.data,
+            runs_on: spec.runs_on,
         },
         sitting: spec.sitting,
         supersedes: None,
@@ -234,9 +236,19 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
     Ok((job, intent))
 }
 
+/// A job placed on a node runs only there (`anywhere` runs wherever it is; None never leaves its node).
+pub fn check_placement(job: &Job, node_id: &str) -> Result<()> {
+    match job.manifest.runs_on.as_deref() {
+        None | Some("anywhere") => Ok(()),
+        Some(n) if n == node_id => Ok(()),
+        Some(n) => bail!("job {} is placed on {n} and this node is {node_id}; it runs there (praxis sync-node pushes it)", job.id),
+    }
+}
+
 pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str, &str)) -> Result<RunResult> {
     let snap = Snapshot::from_events(&j.load()?);
     let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {id}"))?;
+    check_placement(&job, &ctx.node_id)?;
     let script = j.get_blob(job.script_sha256.as_deref().ok_or_else(|| anyhow!("job {id} is a hands step: use resume"))?)?;
     let work = j.dir().join("run");
     if !work.exists() {
@@ -457,6 +469,25 @@ mod tests {
         assert!(run_job(&w.j, &finish.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
         assert_eq!(snap(&w).sitting_state(&s.id), State::Done);
         assert!(snap(&w).q_waiting(crate::fold::Page::first()).is_empty());
+    }
+
+    #[test]
+    fn a_job_placed_on_another_node_does_not_run_here_and_nothing_is_consumed() {
+        let w = world();
+        let mut s = spec(&w, "elsewhere", "echo hi");
+        s.runs_on = Some("orthrus".into());
+        let job = queue(&w.j, s).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.contains("placed on orthrus") && e.contains("test-node"), "{e}");
+        assert!(!w.j.is_consumed("aabbccddeeff"));
+        assert!(Snapshot::from_events(&w.j.load().unwrap()).q_job_runs(&job.id, crate::fold::Page::first()).is_empty(), "not even a refusal run: it was never this node's job");
+        for ok in [Some("test-node"), Some("anywhere"), None] {
+            let mut s = spec(&w, "here", "echo hi");
+            s.runs_on = ok.map(String::from);
+            let j2 = queue(&w.j, s).unwrap();
+            assert!(check_placement(&j2, "test-node").is_ok(), "{ok:?}");
+        }
     }
 
     #[test]

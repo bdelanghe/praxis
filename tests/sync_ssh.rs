@@ -1,0 +1,83 @@
+//! End to end through the real binary: phobos queues a job placed on orthrus, `sync-node` pushes it over a
+//! fake `ssh` (which just runs `praxis node-serve` against orthrus's own state dir), orthrus runs it under an
+//! approval that sits in orthrus's own chitin jobs dir, and the next `sync-node` brings the result home.
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_praxis");
+
+fn praxis(home: &Path, state: &Path, node: &str, extra: &[(&str, &str)], args: &[&str]) -> Output {
+    let mut c = Command::new(BIN);
+    c.args(args).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home).env("PRAXIS_STATE", state).env("PRAXIS_NODE", node);
+    for (k, v) in extra {
+        c.env(k, v);
+    }
+    c.output().unwrap()
+}
+
+fn text(o: &Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+#[test]
+fn a_job_placed_on_orthrus_runs_there_under_its_own_approval_and_the_result_comes_home() {
+    let t = tempfile::tempdir().unwrap();
+    let (home, phobos, orthrus, chitin) = (t.path().join("home"), t.path().join("phobos"), t.path().join("orthrus"), t.path().join("chitin-jobs"));
+    for d in [&home, &chitin] {
+        fs::create_dir_all(d).unwrap();
+    }
+    // the far side of ssh: runs the forced command with the node's own environment
+    let ssh = t.path().join("ssh");
+    fs::write(&ssh, format!("#!/bin/sh\nexec env -i PATH=/usr/bin:/bin HOME='{}' PRAXIS_STATE='{}' PRAXIS_NODE=orthrus PRAXIS_NO_SECRETS=1 '{}' node-serve\n", home.display(), orthrus.display(), BIN)).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let ssh_s = ssh.to_string_lossy().to_string();
+    let script = t.path().join("job.sh");
+    fs::write(&script, "echo hello-orthrus\n").unwrap();
+
+    // 1. queue on phobos, placed on orthrus
+    let q = praxis(&home, &phobos, "phobos", &[], &["queue", "--json", "--title", "ship it (really)", "--why", "because", "--asker", "seat-a", "--kind", "legacy-script", "--boundary", "session", "--reason", "test", "--effect", "prints a line", "--undo", "nothing to undo", "--runs-on", "orthrus", "--no-chitin", script.to_str().unwrap()]);
+    assert!(q.status.success(), "{}", text(&q));
+    let id = serde_json::from_slice::<serde_json::Value>(&q.stdout).unwrap()["id"].as_str().unwrap().to_string();
+
+    // it must not run on phobos
+    let wrong = praxis(&home, &phobos, "phobos", &[], &["run", &id, "--no-report"]);
+    assert!(!wrong.status.success() && text(&wrong).contains("placed on orthrus"), "{}", text(&wrong));
+
+    // 2. push
+    let s1 = praxis(&home, &phobos, "phobos", &[("PRAXIS_SSH", &ssh_s)], &["sync-node", "orthrus", "--no-report"]);
+    assert!(s1.status.success(), "{}", text(&s1));
+    assert!(text(&s1).contains("pushed 2 events (2 accepted, 0 rejected)"), "{}", text(&s1));
+
+    // 3. orthrus has it, shows the digest, and runs only once an approval bound to that digest is in its own chitin
+    let shown = praxis(&home, &orthrus, "orthrus", &[], &["show", &id, "--json"]);
+    assert!(shown.status.success(), "{}", text(&shown));
+    let digest = serde_json::from_slice::<serde_json::Value>(&shown.stdout).unwrap()["digest"].as_str().unwrap().to_string();
+    let run_env = [("PRAXIS_CHITIN_JOBS", chitin.to_str().unwrap()), ("PRAXIS_INTERPRETER", "/bin/sh"), ("PRAXIS_NO_SECRETS", "1")];
+    let unsigned = praxis(&home, &orthrus, "orthrus", &run_env, &["run", &id, "--no-report"]);
+    assert!(!unsigned.status.success() && text(&unsigned).contains("NOT-APPROVED"), "{}", text(&unsigned));
+    let approval = serde_json::json!({ "id": "aabbccddeeff", "as": "bobby", "to": "seat-a", "text": format!("praxis-job: {id}\npraxis-digest: sha256:{digest}\n"), "signed": { "at": praxis::clock::iso(praxis::clock::now_secs()), "verifier": "webauthn" }, "delivery": { "outcome": "written" }, "closed": null });
+    fs::write(chitin.join("aabbccddeeff.json"), approval.to_string()).unwrap();
+    let ran = praxis(&home, &orthrus, "orthrus", &run_env, &["run", &id, "--no-report"]);
+    assert!(ran.status.success(), "{}", text(&ran));
+    assert!(text(&ran).contains("hello-orthrus"), "{}", text(&ran));
+
+    // 4. the result comes home
+    let s2 = praxis(&home, &phobos, "phobos", &[("PRAXIS_SSH", &ssh_s)], &["sync-node", "orthrus", "--no-report"]);
+    assert!(s2.status.success(), "{}", text(&s2));
+    let back = praxis(&home, &phobos, "phobos", &[], &["show", &id, "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&back.stdout).unwrap();
+    assert_eq!(v["state"], "done", "{v}");
+    assert_eq!(v["runs"].as_array().unwrap().len(), 1);
+    let log = praxis(&home, &phobos, "phobos", &[], &["log", &id]);
+    assert!(text(&log).contains("hello-orthrus"), "the log came back with the run: {}", text(&log));
+    let reports = praxis(&home, &phobos, "phobos", &[], &["query", "job-reports", &id]);
+    assert!(text(&reports).contains("\"node\":\"orthrus\""), "{}", text(&reports));
+
+    // 5. nothing left to do, and a repeat changes nothing
+    let s3 = praxis(&home, &phobos, "phobos", &[("PRAXIS_SSH", &ssh_s)], &["sync-node", "orthrus", "--no-report"]);
+    assert!(text(&s3).contains("pulled 0 new"), "{}", text(&s3));
+    let list = praxis(&home, &phobos, "phobos", &[], &["list", "--json"]);
+    assert_eq!(String::from_utf8_lossy(&list.stdout).trim(), "[]");
+}

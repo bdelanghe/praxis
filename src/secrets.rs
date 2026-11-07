@@ -53,6 +53,16 @@ pub fn scrub(line: &str, secrets: &BTreeMap<String, String>) -> String {
     s
 }
 
+/// A node with no secret source (orthrus until a per-job service account exists): every item is refused
+/// with the reason, so a job that names a secret fails clearly and never reaches 1Password.
+pub struct Refuse(pub String);
+
+impl SecretSource for Refuse {
+    fn get(&self, _item: &str) -> Result<String> {
+        bail!("{}", self.0)
+    }
+}
+
 /// `op read op://<vault>/<item>/credential`, run with a fixed environment: HOME and the caller's
 /// `OP_*` variables (a service-account token, or the desktop-app session), nothing else, and `op`
 /// found in praxis's own tool dirs.

@@ -16,7 +16,7 @@ const USAGE: &str = "usage:
   praxis run <id> [--input NAME=value]... [--no-report]
   praxis log <id>                              the last run's output
   praxis queue --title T --why W --asker SEAT --kind K --effect E (--undo T | --undo-script FILE)
-        [--boundary session|none|sandbox|vm|remote] [--target LIMA_INSTANCE|[USER@]HOST] [--reason R] [--flake REF] [--path DIR]... [--var K=V]...
+        [--boundary session|none|sandbox|vm|remote] [--target LIMA_INSTANCE|[USER@]HOST] [--runs-on anywhere|NODE] [--reason R] [--flake REF] [--path DIR]... [--var K=V]...
         [--network] [--mount ro:/p|rw:/p]... [--secret ITEM]... [--input NAME:word|digits|text]...
         [--require-os macos|linux] [--require-arch aarch64|x86_64] [--require-mem-gb N] [--require-gui]
         [--require-capability C]... [--max-cost N] [--data-in BYTES] [--data-out BYTES]
@@ -24,6 +24,8 @@ const USAGE: &str = "usage:
   praxis sitting new --title T --asker SEAT
   praxis retire <id> --reason R [--by WHO]
   praxis resume <id>                           Bobby did what a hands step asked
+  praxis sync-node <node> [--target HOST] [--no-report]   push jobs placed on <node>, pull its results (ssh out only)
+  praxis node-serve                            the forced command on a node (PRAXIS_NODE, PRAXIS_NO_SECRETS)
   praxis node announce --id NAME [--tag T]... [--capability C]... [--gui]   record what this machine is
   praxis node list [--json]
   praxis query <waiting|awaiting-you|sitting-steps|job-runs|recent-done|nodes|job-reports|misfits> [PARAM] [--skip N]
@@ -74,15 +76,20 @@ fn caller_env() -> BTreeMap<String, String> {
 }
 fn ctx(inputs: BTreeMap<String, String>, report: bool) -> Result<RunCtx> {
     let home = home()?;
-    let secret_source = praxis::secrets::OpCli { home: home.clone(), vault: std::env::var("PRAXIS_OP_VAULT").unwrap_or_else(|_| "Praxis".into()), caller_env: caller_env() };
+    // A node with PRAXIS_NO_SECRETS (orthrus, until a per-job service account exists) refuses every secret item.
+    let secret_source: Box<dyn praxis::secrets::SecretSource> = if std::env::var("PRAXIS_NO_SECRETS").is_ok() {
+        Box::new(praxis::secrets::Refuse("this node has no secret source (PRAXIS_NO_SECRETS); run the job where a per-job 1Password service account exists".into()))
+    } else {
+        Box::new(praxis::secrets::OpCli { home: home.clone(), vault: std::env::var("PRAXIS_OP_VAULT").unwrap_or_else(|_| "Praxis".into()), caller_env: caller_env() })
+    };
     Ok(RunCtx {
-        secret_source: Box::new(secret_source),
+        secret_source,
         node_id: std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into()),
         chitin_jobs_dir: std::env::var("PRAXIS_CHITIN_JOBS").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(&home).join(".local/state/chitin/jobs")),
         home,
         caller_env: caller_env(),
         inputs,
-        interpreter: praxis::run::DEFAULT_INTERPRETER.into(),
+        interpreter: std::env::var("PRAXIS_INTERPRETER").unwrap_or_else(|_| praxis::run::DEFAULT_INTERPRETER.into()),
         report,
     })
 }
@@ -209,6 +216,7 @@ fn real_main() -> Result<()> {
             s.boundary = opt(&mut a, "--boundary")?.map(|b| Boundary::parse(&b).ok_or_else(|| anyhow!("unknown boundary {b}"))).transpose()?;
             s.reason = opt(&mut a, "--reason")?;
             s.target = opt(&mut a, "--target")?;
+            s.runs_on = opt(&mut a, "--runs-on")?;
             let req = praxis::model::Requires {
                 os: opt(&mut a, "--require-os")?,
                 arch: opt(&mut a, "--require-arch")?,
@@ -296,6 +304,53 @@ fn real_main() -> Result<()> {
                     }
                 }
                 _ => bail!("node announce|list"),
+            }
+        }
+        "node-serve" => {
+            // The forced command on a node: `command="praxis node-serve",restrict` in authorized_keys.
+            let node = std::env::var("PRAXIS_NODE").map_err(|_| anyhow!("PRAXIS_NODE must name this node"))?;
+            let cfg = praxis::nodesync::ServeCfg { node, allow_secrets: std::env::var("PRAXIS_NO_SECRETS").is_err() };
+            let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
+            praxis::nodesync::serve(&journal()?, &cfg, &mut stdin.lock(), &mut stdout.lock())?;
+        }
+        "sync-node" => {
+            let target = opt(&mut a, "--target")?;
+            let no_report = flag(&mut a, "--no-report");
+            let node = a.first().ok_or_else(|| anyhow!("sync-node <node> [--target HOST] [--no-report]"))?.clone();
+            let home = home()?;
+            let ssh = chitin::resolve_tool("ssh", &home).ok_or_else(|| anyhow!("ssh was not found in the fixed tool dirs (set PRAXIS_SSH)"))?;
+            let caller = caller_env();
+            let mut env = BTreeMap::new();
+            for k in ["HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK"] {
+                if let Some(v) = caller.get(k) {
+                    env.insert(k.to_string(), v.clone());
+                }
+            }
+            env.insert("PATH".into(), praxis::env::session_path(&home));
+            let t = praxis::nodesync::SshTransport { program: ssh, target: target.unwrap_or_else(|| node.clone()), env };
+            let j = journal()?;
+            let rep = praxis::nodesync::sync_node(&j, &node, &t)?;
+            let snap = Snapshot::from_events(&j.load()?);
+            for run in rep.pulled.finished_runs() {
+                let key = format!("report-{}", run.id);
+                if no_report || j.is_consumed(&key) {
+                    continue;
+                }
+                if let Some(job) = snap.job(&run.job) {
+                    match chitin::report(&home, job, run) {
+                        Ok(_) => {
+                            j.consume(&key)?;
+                        }
+                        Err(e) => eprintln!("could not report run {} to {} over chitin ({e}); it will be retried next pass", run.id, job.asker),
+                    }
+                }
+            }
+            if json {
+                return print_json(&serde_json::json!({ "pushed_events": rep.pushed_events, "push_accepted": rep.push_accepted, "push_rejected": rep.push_rejected, "pulled": rep.pulled.added.len(), "pull_duplicate": rep.pulled.duplicate, "pull_rejected": rep.pulled.rejected }));
+            }
+            println!("{node}: pushed {} events ({} accepted, {} rejected); pulled {} new ({} already had, {} rejected)", rep.pushed_events, rep.push_accepted, rep.push_rejected.len(), rep.pulled.added.len(), rep.pulled.duplicate, rep.pulled.rejected.len());
+            for r in rep.push_rejected.iter().chain(rep.pulled.rejected.iter()) {
+                eprintln!("  rejected: {r}");
             }
         }
         "sitting" => {

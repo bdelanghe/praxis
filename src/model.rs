@@ -159,9 +159,14 @@ pub struct Manifest {
     pub requires: Option<Requires>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<DataEstimate>,
+    /// Which node may run the job: `anywhere`, or a node id. Signed: moving a job to another node needs a new
+    /// signature. None = it runs where it was queued and is never pushed anywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_on: Option<String>,
 }
 
-fn target_ok(s: &str) -> bool {
+/// A plain instance, host or node name: no leading dash, no shell or option syntax.
+pub fn target_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= 100 && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
 }
 
@@ -194,6 +199,11 @@ impl Manifest {
         }
         if self.boundary < def && !reason_ok {
             return Err(format!("kind {kind} defaults to boundary {}; {} is looser and needs a reason", def.as_str(), self.boundary.as_str()));
+        }
+        if let Some(r) = &self.runs_on {
+            if r != "anywhere" && !target_ok(r) {
+                return Err(format!("runs_on {r:?} is `anywhere` or a plain node id"));
+            }
         }
         if let Some(r) = &self.requires {
             if r.os.as_deref().map_or(false, |o| o != "macos" && o != "linux") {
@@ -391,7 +401,28 @@ mod tests {
             target: None,
             requires: None,
             data: None,
+            runs_on: None,
         }
+    }
+
+    #[test]
+    fn runs_on_is_signed_and_must_be_a_plain_node() {
+        let mk = |m: Manifest| Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: Some("aa".into()), hands: None, manifest: m, sitting: None, supersedes: None };
+        let base = mk(manifest()).digest();
+        let mut on = manifest();
+        on.runs_on = Some("orthrus".into());
+        assert!(on.validate("claim").is_ok());
+        assert_ne!(mk(on.clone()).digest(), base, "placing a job is part of what is signed");
+        let mut anywhere = on.clone();
+        anywhere.runs_on = Some("anywhere".into());
+        assert!(anywhere.validate("claim").is_ok());
+        assert_ne!(mk(anywhere).digest(), mk(on.clone()).digest(), "orthrus -> anywhere is a looser placement and a new signature");
+        for bad in ["-oProxyCommand=x", "a b", "", "x;y", "$(x)"] {
+            let mut m = manifest();
+            m.runs_on = Some(bad.into());
+            assert!(m.validate("claim").is_err(), "{bad:?}");
+        }
+        assert_eq!(mk(manifest()).digest(), base);
     }
 
     #[test]
