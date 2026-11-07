@@ -377,6 +377,7 @@ mod tests {
         assert!(m.validate("repo-op").is_ok());
         m.boundary = Boundary::Vm;
         m.reason = None;
+        m.target = Some("praxis-sandbox".into()); // vm needs a target since slice f; the ordering is unchanged
         assert!(m.validate("repo-op").is_ok(), "tighter than default needs no reason");
     }
 
