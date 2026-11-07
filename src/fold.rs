@@ -2,6 +2,7 @@
 //! a sitting's state is computed from its steps, so finishing one step can never clear the whole row.
 use crate::journal::Event;
 use crate::model::{Boundary, Job, Run, Sitting, State};
+use crate::report::{Assessment, ExecutionReport, Node};
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -55,6 +56,20 @@ pub struct Snapshot {
     state: HashMap<String, (State, String, String, String)>,
     pub runs: Vec<Run>,
     pub consumed: Vec<(String, String)>,
+    /// Latest fact per node id.
+    pub nodes: Vec<Node>,
+    /// (recorded at, report)
+    pub reports: Vec<(String, ExecutionReport)>,
+}
+
+#[derive(Serialize, Clone, PartialEq, Eq, Debug)]
+pub struct Misfit {
+    pub job_kind: String,
+    pub node: String,
+    pub reports: usize,
+    pub non_fit: usize,
+    /// assessment -> count, misfits only
+    pub by_assessment: std::collections::BTreeMap<String, usize>,
 }
 
 pub fn job_link(id: &str) -> String {
@@ -84,6 +99,11 @@ impl Snapshot {
                 }
                 Event::RunRecorded { run, .. } => s.runs.push(run.clone()),
                 Event::ApprovalConsumed { approval, job, .. } => s.consumed.push((approval.clone(), job.clone())),
+                Event::NodeSeen { node, .. } => {
+                    s.nodes.retain(|n| n.id != node.id);
+                    s.nodes.push(node.clone());
+                }
+                Event::ReportRecorded { at, report } => s.reports.push((at.clone(), report.clone())),
             }
         }
         s
@@ -191,6 +211,36 @@ impl Snapshot {
         page.apply(self.runs.iter().filter(|r| r.job == job).cloned().collect())
     }
 
+    /// praxis.nodes: the latest fact per node, by id.
+    pub fn q_nodes(&self, page: Page) -> Vec<Node> {
+        let mut v = self.nodes.clone();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        page.apply(v)
+    }
+
+    /// praxis.job-reports: execution reports of one job's runs, oldest first.
+    pub fn q_job_reports(&self, job: &str, page: Page) -> Vec<ExecutionReport> {
+        page.apply(self.reports.iter().filter(|(_, r)| self.runs.iter().any(|x| x.id == r.run && x.job == job)).map(|(_, r)| r.clone()).collect())
+    }
+
+    /// placement.misfits: since `since`, per (job kind, node) the reports that were not `fit` (unknown is
+    /// "not measured", not a misfit). Derived on read; groups with no misfit are left out.
+    pub fn q_misfits(&self, since: &str, page: Page) -> Vec<Misfit> {
+        let mut groups: std::collections::BTreeMap<(String, String), Misfit> = Default::default();
+        for (_, r) in self.reports.iter().filter(|(at, _)| at.as_str() >= since) {
+            let Some(job) = self.runs.iter().find(|x| x.id == r.run).and_then(|x| self.job(&x.job)) else { continue };
+            let g = groups.entry((job.kind.clone(), r.node.clone())).or_insert_with(|| Misfit { job_kind: job.kind.clone(), node: r.node.clone(), reports: 0, non_fit: 0, by_assessment: Default::default() });
+            g.reports += 1;
+            if !matches!(r.assessment, Assessment::Fit | Assessment::Unknown) {
+                g.non_fit += 1;
+                *g.by_assessment.entry(r.assessment.as_str().to_string()).or_insert(0) += 1;
+            }
+        }
+        let mut v: Vec<Misfit> = groups.into_values().filter(|g| g.non_fit > 0).collect();
+        v.sort_by(|a, b| b.non_fit.cmp(&a.non_fit).then(a.job_kind.cmp(&b.job_kind)).then(a.node.cmp(&b.node)));
+        page.apply(v)
+    }
+
     /// praxis.recent-done: done or failed since `since` (ISO strings compare in time order).
     pub fn q_recent_done(&self, since: &str, page: Page) -> Vec<Row> {
         let mut v: Vec<Row> = self
@@ -215,7 +265,7 @@ pub mod tests {
     use std::collections::BTreeMap;
 
     pub fn manifest(b: Boundary) -> Manifest {
-        Manifest { boundary: b, reason: Some("test".into()), flake: None, path: vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None }
+        Manifest { boundary: b, reason: Some("test".into()), flake: None, path: vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None }
     }
     pub fn job(id: &str, at: &str, sitting: Option<(&str, u32)>, hands: bool) -> Job {
         Job { id: id.into(), title: format!("job {id}"), why: "w".into(), asker: "seat-a".into(), kind: "claim".into(), created_at: at.into(), script_sha256: (!hands).then(|| "aa".repeat(32)), hands: hands.then(|| "approve on keeper".into()), manifest: manifest(Boundary::None), sitting: sitting.map(|(i, o)| SittingRef { id: i.into(), ord: o }), supersedes: None }
@@ -313,6 +363,46 @@ pub mod tests {
         b.manifest.boundary = Boundary::Session;
         let ev = vec![sitting("s00000000001"), queued(a), queued(b)];
         assert_eq!(Snapshot::from_events(&ev).q_waiting(Page::first())[0].boundary, Boundary::Session);
+    }
+
+    fn run_of(id: &str, job: &str) -> Run {
+        Run { id: id.into(), job: job.into(), started_at: "t".into(), ended_at: "t".into(), exit: Some(0), signal: None, spawn_error: None, boundary_used: Boundary::None, env_digest: "e".into(), output_digest: "o".into(), output_bytes: 0, approval: None, summary: "s".into() }
+    }
+    fn report_of(run: &str, node: &str, a: Assessment) -> ExecutionReport {
+        ExecutionReport { run: run.into(), node: node.into(), placement_reason: "t".into(), queue_wait_s: None, start_to_first_output_s: None, wall_s: 1.0, cpu_s: None, peak_rss_mb: None, mem_limit_mb: None, mem_pressure_max: None, swap_out_mb: None, disk_free_min_gb: None, thermal_throttled: None, on_battery: None, events_per_s: None, longest_silent_gap_s: 0.0, bytes_in: None, bytes_out: None, transfer_s: None, rtt_ms_p50: None, loss_pct: None, sampled: true, assessment: a, assessment_reason: "r".into() }
+    }
+
+    #[test]
+    fn misfits_group_by_job_kind_and_node_and_leave_out_fit_and_unknown() {
+        let mut build = job("a00000000001", "t1", None, false);
+        build.kind = "build".into();
+        let claim1 = job("a00000000002", "t2", None, false);
+        let claim2 = job("a00000000003", "t3", None, false);
+        let mut ev = vec![queued(build), queued(claim1), queued(claim2)];
+        let reports = [("r1", "a00000000001", "mbp", Assessment::UndersizedNode), ("r2", "a00000000001", "mbp", Assessment::UndersizedNode), ("r3", "a00000000001", "mbp", Assessment::Fit), ("r4", "a00000000002", "mbp", Assessment::Fit), ("r5", "a00000000003", "mbp", Assessment::Unknown), ("r6", "a00000000003", "mini", Assessment::IoBound)];
+        for (run, job_id, node, a) in reports {
+            ev.push(Event::RunRecorded { at: "2026-11-07T10:00:00Z".into(), run: run_of(run, job_id) });
+            ev.push(Event::ReportRecorded { at: "2026-11-07T10:00:01Z".into(), report: report_of(run, node, a) });
+        }
+        ev.push(Event::ReportRecorded { at: "2026-10-01T00:00:00Z".into(), report: report_of("r1", "mbp", Assessment::NetworkBound) });
+        let s = Snapshot::from_events(&ev);
+        let m = s.q_misfits("2026-11-01T00:00:00Z", Page::first());
+        assert_eq!(m.len(), 2, "{m:?}: (build, mbp) and (claim, mini); (claim, mbp) is all fit/unknown");
+        assert_eq!((m[0].job_kind.as_str(), m[0].node.as_str(), m[0].reports, m[0].non_fit), ("build", "mbp", 3, 2));
+        assert_eq!(m[0].by_assessment.get("undersized-node"), Some(&2));
+        assert_eq!((m[1].job_kind.as_str(), m[1].node.as_str(), m[1].non_fit), ("claim", "mini", 1));
+        assert_eq!(s.q_misfits("2026-09-01T00:00:00Z", Page::first())[0].non_fit, 3, "the older report counts when the window reaches it");
+    }
+
+    #[test]
+    fn a_node_fact_replaces_the_previous_one_and_reports_belong_to_their_job() {
+        let node = |seen: &str, online: bool| Node { id: "mbp".into(), os: "macos".into(), os_version: "13".into(), arch: "x86_64".into(), mem_gb: 16, tags: vec![], has_gui_session: false, capabilities: vec![], last_seen: seen.into(), online };
+        let ev = vec![Event::NodeSeen { at: "a".into(), node: node("a", true) }, Event::NodeSeen { at: "b".into(), node: node("b", false) }, queued(job("a00000000001", "t", None, false)), Event::RunRecorded { at: "t".into(), run: run_of("r1", "a00000000001") }, Event::ReportRecorded { at: "t".into(), report: report_of("r1", "mbp", Assessment::Fit) }];
+        let s = Snapshot::from_events(&ev);
+        assert_eq!(s.q_nodes(Page::first()).len(), 1);
+        assert_eq!((s.q_nodes(Page::first())[0].last_seen.as_str(), s.q_nodes(Page::first())[0].online), ("b", false));
+        assert_eq!(s.q_job_reports("a00000000001", Page::first()).len(), 1);
+        assert!(s.q_job_reports("a00000000002", Page::first()).is_empty());
     }
 
     #[test]

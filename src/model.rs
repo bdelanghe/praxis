@@ -91,6 +91,36 @@ impl InputSpec {
     }
 }
 
+/// What a node must have to run the job (RECOMMEND-2026-11-07-fleet-design-oxide.md section 3). Inside the
+/// signed digest: loosening it is a new signature, like loosening the boundary. Nothing schedules on it yet.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+pub struct Requires {
+    /// "macos" or "linux"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// "aarch64" or "x86_64"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_mem_gb: Option<u32>,
+    #[serde(default)]
+    pub gui_session: bool,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Money the job may cost, in whole currency units; 0 = must be free.
+    #[serde(default)]
+    pub max_cost: u32,
+}
+
+/// Estimates, for locality and transfer decisions later. Not enforced.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+pub struct DataEstimate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs_bytes: Option<u64>,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct Manifest {
     pub boundary: Boundary,
@@ -125,6 +155,10 @@ pub struct Manifest {
     /// signed digest, so moving a job to another machine needs a new signature. None for local boundaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires: Option<Requires>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<DataEstimate>,
 }
 
 fn target_ok(s: &str) -> bool {
@@ -160,6 +194,20 @@ impl Manifest {
         }
         if self.boundary < def && !reason_ok {
             return Err(format!("kind {kind} defaults to boundary {}; {} is looser and needs a reason", def.as_str(), self.boundary.as_str()));
+        }
+        if let Some(r) = &self.requires {
+            if r.os.as_deref().map_or(false, |o| o != "macos" && o != "linux") {
+                return Err("requires.os is macos or linux".into());
+            }
+            if r.arch.as_deref().map_or(false, |a| a != "aarch64" && a != "x86_64") {
+                return Err("requires.arch is aarch64 or x86_64".into());
+            }
+            if r.min_mem_gb.map_or(false, |m| m == 0 || m > 4096) {
+                return Err("requires.min_mem_gb is 1..4096".into());
+            }
+            if let Some(c) = r.capabilities.iter().find(|c| !word_ok(c)) {
+                return Err(format!("capability {c:?} is not a plain name"));
+            }
         }
         match (self.boundary, &self.target) {
             (Boundary::Vm | Boundary::Remote, None) => return Err(format!("boundary {} needs a target (a Lima instance, or a host for ssh)", self.boundary.as_str())),
@@ -341,6 +389,30 @@ mod tests {
             undo_script_sha256: None,
             timeout_secs: 60,
             target: None,
+            requires: None,
+            data: None,
+        }
+    }
+
+    #[test]
+    fn requires_and_data_are_inside_the_digest_and_validated() {
+        let mk = |m: Manifest| Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: Some("aa".into()), hands: None, manifest: m, sitting: None, supersedes: None };
+        let base = mk(manifest());
+        let mut with = manifest();
+        with.requires = Some(Requires { os: Some("macos".into()), arch: Some("aarch64".into()), min_mem_gb: Some(16), gui_session: true, capabilities: vec!["signing".into()], max_cost: 0 });
+        assert!(with.validate("claim").is_ok());
+        assert_ne!(mk(with.clone()).digest(), base.digest(), "adding a requirement changes what is signed");
+        let mut looser = with.clone();
+        looser.requires.as_mut().unwrap().gui_session = false;
+        assert_ne!(mk(looser).digest(), mk(with.clone()).digest(), "dropping one does too");
+        let mut data = manifest();
+        data.data = Some(DataEstimate { inputs_bytes: Some(10), outputs_bytes: None });
+        assert_ne!(mk(data).digest(), base.digest());
+        assert_eq!(mk(manifest()).digest(), base.digest(), "a manifest without them hashes as before");
+        for bad in [Requires { os: Some("windows".into()), ..Default::default() }, Requires { arch: Some("arm".into()), ..Default::default() }, Requires { min_mem_gb: Some(0), ..Default::default() }, Requires { capabilities: vec!["a b".into()], ..Default::default() }] {
+            let mut m = manifest();
+            m.requires = Some(bad.clone());
+            assert!(m.validate("claim").is_err(), "{bad:?}");
         }
     }
 

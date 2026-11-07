@@ -18,14 +18,19 @@ const USAGE: &str = "usage:
   praxis queue --title T --why W --asker SEAT --kind K --effect E (--undo T | --undo-script FILE)
         [--boundary session|none|sandbox|vm|remote] [--target LIMA_INSTANCE|[USER@]HOST] [--reason R] [--flake REF] [--path DIR]... [--var K=V]...
         [--network] [--mount ro:/p|rw:/p]... [--secret ITEM]... [--input NAME:word|digits|text]...
+        [--require-os macos|linux] [--require-arch aarch64|x86_64] [--require-mem-gb N] [--require-gui]
+        [--require-capability C]... [--max-cost N] [--data-in BYTES] [--data-out BYTES]
         [--timeout SECS] [--sitting ID --ord N] [--hands TEXT] [--no-chitin] (<script-file> | -)
   praxis sitting new --title T --asker SEAT
   praxis retire <id> --reason R [--by WHO]
   praxis resume <id>                           Bobby did what a hands step asked
-  praxis query <waiting|awaiting-you|sitting-steps|job-runs|recent-done> [--param V] [--skip N] [--json]
+  praxis node announce --id NAME [--tag T]... [--capability C]... [--gui]   record what this machine is
+  praxis node list [--json]
+  praxis query <waiting|awaiting-you|sitting-steps|job-runs|recent-done|nodes|job-reports|misfits> [PARAM] [--skip N]
+        (PARAM: sitting id, job id, or an ISO time for recent-done and misfits)
   praxis sync [--facto URL]                    project the journal into facto (graph praxis)
   praxis import-fleet-run [DIR]                one-time read of fleet-run's pending jobs
-env: PRAXIS_STATE (default ~/.local/state/praxis), PRAXIS_CHITIN_JOBS (default ~/.local/state/chitin/jobs), FACTO_URL, PRAXIS_CHITIN";
+env: PRAXIS_NODE (this machine's node id, recorded on reports), PRAXIS_STATE (default ~/.local/state/praxis), PRAXIS_CHITIN_JOBS (default ~/.local/state/chitin/jobs), FACTO_URL, PRAXIS_CHITIN";
 
 fn opt(a: &mut Vec<String>, name: &str) -> Result<Option<String>> {
     match a.iter().position(|x| x == name) {
@@ -72,6 +77,7 @@ fn ctx(inputs: BTreeMap<String, String>, report: bool) -> Result<RunCtx> {
     let secret_source = praxis::secrets::OpCli { home: home.clone(), vault: std::env::var("PRAXIS_OP_VAULT").unwrap_or_else(|_| "Praxis".into()), caller_env: caller_env() };
     Ok(RunCtx {
         secret_source: Box::new(secret_source),
+        node_id: std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into()),
         chitin_jobs_dir: std::env::var("PRAXIS_CHITIN_JOBS").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(&home).join(".local/state/chitin/jobs")),
         home,
         caller_env: caller_env(),
@@ -203,6 +209,21 @@ fn real_main() -> Result<()> {
             s.boundary = opt(&mut a, "--boundary")?.map(|b| Boundary::parse(&b).ok_or_else(|| anyhow!("unknown boundary {b}"))).transpose()?;
             s.reason = opt(&mut a, "--reason")?;
             s.target = opt(&mut a, "--target")?;
+            let req = praxis::model::Requires {
+                os: opt(&mut a, "--require-os")?,
+                arch: opt(&mut a, "--require-arch")?,
+                min_mem_gb: opt(&mut a, "--require-mem-gb")?.map(|v| v.parse::<u32>()).transpose()?,
+                gui_session: flag(&mut a, "--require-gui"),
+                capabilities: opts(&mut a, "--require-capability")?,
+                max_cost: opt(&mut a, "--max-cost")?.map(|v| v.parse::<u32>()).transpose()?.unwrap_or(0),
+            };
+            if req != praxis::model::Requires::default() {
+                s.requires = Some(req);
+            }
+            let (data_in, data_out) = (opt(&mut a, "--data-in")?.map(|v| v.parse::<u64>()).transpose()?, opt(&mut a, "--data-out")?.map(|v| v.parse::<u64>()).transpose()?);
+            if data_in.is_some() || data_out.is_some() {
+                s.data = Some(praxis::model::DataEstimate { inputs_bytes: data_in, outputs_bytes: data_out });
+            }
             s.flake = opt(&mut a, "--flake")?;
             s.path = opts(&mut a, "--path")?;
             for v in opts(&mut a, "--var")? {
@@ -250,6 +271,33 @@ fn real_main() -> Result<()> {
             }
             println!("queued {}  {}\n{signing}", job.id, praxis::fold::job_link(&job.id));
         }
+        "node" => {
+            match a.first().map(String::as_str) {
+                Some("announce") => {
+                    a.remove(0);
+                    let id = opt(&mut a, "--id")?.ok_or_else(|| anyhow!("node announce --id NAME [--tag T]... [--capability C]... [--gui]"))?;
+                    let tags = opts(&mut a, "--tag")?;
+                    let caps = opts(&mut a, "--capability")?;
+                    let gui = flag(&mut a, "--gui");
+                    let n = ops::announce_node(&journal()?, &id, tags, caps, gui)?;
+                    if json {
+                        return print_json(&n);
+                    }
+                    println!("node {}: {} {} {}, {} GB, gui={}, tags {:?}, capabilities {:?}", n.id, n.os, n.os_version, n.arch, n.mem_gb, n.has_gui_session, n.tags, n.capabilities);
+                }
+                Some("list") => {
+                    let snap = Snapshot::from_events(&journal()?.load()?);
+                    let nodes = snap.q_nodes(Page::first());
+                    if json {
+                        return print_json(&nodes);
+                    }
+                    for n in nodes {
+                        println!("{}  {} {} {}  {} GB  seen {}{}", n.id, n.os, n.os_version, n.arch, n.mem_gb, n.last_seen, if n.online { "" } else { "  OFFLINE" });
+                    }
+                }
+                _ => bail!("node announce|list"),
+            }
+        }
         "sitting" => {
             if a.first().map(String::as_str) != Some("new") {
                 bail!("sitting new --title T --asker SEAT");
@@ -284,6 +332,9 @@ fn real_main() -> Result<()> {
                 "sitting-steps" => print_json(&snap.q_sitting_steps(&need()?, page))?,
                 "job-runs" => print_json(&snap.q_job_runs(&need()?, page))?,
                 "recent-done" => print_json(&snap.q_recent_done(&need()?, page))?,
+                "nodes" => print_json(&snap.q_nodes(page))?,
+                "job-reports" => print_json(&snap.q_job_reports(&need()?, page))?,
+                "misfits" => print_json(&snap.q_misfits(&need()?, page))?,
                 _ => bail!("unknown query {name}"),
             }
         }

@@ -37,6 +37,8 @@ pub struct QueueSpec {
     pub undo_script: Option<Vec<u8>>,
     pub timeout_secs: Option<u64>,
     pub target: Option<String>,
+    pub requires: Option<crate::model::Requires>,
+    pub data: Option<crate::model::DataEstimate>,
     pub script: Option<Vec<u8>>,
     pub hands: Option<String>,
     pub sitting: Option<SittingRef>,
@@ -96,6 +98,8 @@ pub fn queue(j: &Journal, spec: QueueSpec) -> Result<Job> {
             undo_script_sha256,
             timeout_secs: spec.timeout_secs.unwrap_or(600),
             target: spec.target,
+            requires: spec.requires,
+            data: spec.data,
         },
         sitting: spec.sitting,
         supersedes: None,
@@ -160,6 +164,34 @@ pub struct RunCtx {
     pub report: bool,
     /// Where named secret items come from (1Password in production). Asked only after a job is approved.
     pub secret_source: Box<dyn SecretSource>,
+    /// This machine's node id, recorded on every execution report.
+    pub node_id: String,
+}
+
+fn os_version() -> String {
+    let v = if cfg!(target_os = "macos") {
+        std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").env_clear().output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    } else {
+        std::fs::read_to_string("/etc/os-release").ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("VERSION_ID=").map(|v| v.trim_matches('"').to_string())))
+    };
+    v.filter(|s| !s.is_empty()).unwrap_or_else(|| "unknown".into())
+}
+
+/// Records what this machine is (a `Node` fact). The id is the stable name other things refer to
+/// (the tailnet name); tags and capabilities are declared by hand, because a node cannot vouch for itself.
+pub fn announce_node(j: &Journal, id: &str, tags: Vec<String>, capabilities: Vec<String>, has_gui_session: bool) -> Result<crate::report::Node> {
+    let plain = |s: &str| !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'));
+    if !plain(id) {
+        bail!("node id {id:?} is not a plain name");
+    }
+    if let Some(bad) = tags.iter().chain(capabilities.iter()).find(|s| !plain(s)) {
+        bail!("{bad:?} is not a plain tag or capability name");
+    }
+    // 0 means "could not read it" (a sandboxed build, say); a requirement of min_mem_gb then fails closed.
+    let mb = crate::report::mem_total_mb().unwrap_or(0);
+    let node = crate::report::Node { id: id.into(), os: std::env::consts::OS.into(), os_version: os_version(), arch: std::env::consts::ARCH.into(), mem_gb: ((mb + 512) / 1024) as u32, tags, has_gui_session, capabilities, last_seen: clock::now_iso(), online: true };
+    j.append(&Event::NodeSeen { at: clock::now_iso(), node: node.clone() })?;
+    Ok(node)
 }
 
 #[derive(Debug)]
@@ -243,6 +275,10 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     };
     j.put_blob(&outcome.log)?;
     j.append(&Event::RunRecorded { at: clock::now_iso(), run: outcome.run.clone() })?;
+    let mut rep = outcome.report.clone();
+    rep.node = ctx.node_id.clone();
+    rep.placement_reason = format!("manual: the manifest names boundary {}{} (no scheduler yet)", job.manifest.boundary.as_str(), job.manifest.target.as_ref().map(|t| format!(" target {t}")).unwrap_or_default());
+    j.append(&Event::ReportRecorded { at: clock::now_iso(), report: rep })?;
     set(j, id, if outcome.run.succeeded() { State::Done } else { State::Failed }, "praxis", &outcome.run.summary)?;
     advance_sitting(j, &job)?;
     let report = if ctx.report { chitin::report(&ctx.home, &job, &outcome.run).map_err(|e| e.to_string()) } else { Err("not reported (--no-report)".into()) };
@@ -284,7 +320,7 @@ mod tests {
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
         let chitin = t.path().join("chitin-jobs");
         fs::create_dir_all(&chitin).unwrap();
-        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())) };
+        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())) };
         let j = Journal::open(t.path().join("praxis")).unwrap();
         World { bin: bin.to_string_lossy().into(), _t: t, j, ctx, chitin }
     }
@@ -421,6 +457,37 @@ mod tests {
         assert!(run_job(&w.j, &finish.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
         assert_eq!(snap(&w).sitting_state(&s.id), State::Done);
         assert!(snap(&w).q_waiting(crate::fold::Page::first()).is_empty());
+    }
+
+    #[test]
+    fn a_run_records_one_execution_report_on_this_node() {
+        let w = world();
+        let job = queue(&w.j, spec(&w, "reported", "echo hi")).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap();
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        let reps = snap.q_job_reports(&job.id, crate::fold::Page::first());
+        assert_eq!(reps.len(), 1);
+        assert_eq!((reps[0].run.as_str(), reps[0].node.as_str()), (r.run.id.as_str(), "test-node"));
+        assert!(reps[0].placement_reason.starts_with("manual: the manifest names boundary session"), "{}", reps[0].placement_reason);
+        // a refused run has no execution to report
+        let job2 = queue(&w.j, spec(&w, "unsigned", "echo hi")).unwrap();
+        assert!(run_job(&w.j, &job2.id, &w.ctx, &mut |_, _| {}).is_err());
+        assert!(Snapshot::from_events(&w.j.load().unwrap()).q_job_reports(&job2.id, crate::fold::Page::first()).is_empty());
+    }
+
+    #[test]
+    fn announcing_a_node_records_what_this_machine_is_and_validates_names() {
+        let w = world();
+        let n = announce_node(&w.j, "test.node-1", vec!["tag:mac-node".into()], vec!["signing".into()], true).unwrap();
+        assert_eq!((n.os.as_str(), n.arch.as_str()), (std::env::consts::OS, std::env::consts::ARCH));
+        assert!(n.online && n.has_gui_session && !n.os_version.is_empty());
+        announce_node(&w.j, "test.node-1", vec![], vec![], false).unwrap();
+        let nodes = Snapshot::from_events(&w.j.load().unwrap()).q_nodes(crate::fold::Page::first());
+        assert_eq!(nodes.len(), 1, "a second announcement replaces the first");
+        assert!(!nodes[0].has_gui_session);
+        assert!(announce_node(&w.j, "bad name", vec![], vec![], false).is_err());
+        assert!(announce_node(&w.j, "ok", vec!["a b".into()], vec![], false).is_err());
     }
 
     struct Counting(std::rc::Rc<std::cell::Cell<u32>>);

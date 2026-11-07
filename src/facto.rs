@@ -29,6 +29,8 @@ pub const EDGE_TYPES: &[(&str, &str)] = &[
     ("approved_job", "approved_by"),
     ("supersedes", "superseded_by"),
     ("undo_script", "undo_script_of"),
+    ("report_of", "has_report_fact"),
+    ("on_node", "ran_report"),
 ];
 
 fn time_ms(iso: &str) -> u64 {
@@ -47,6 +49,13 @@ impl Batch {
     fn edge(&mut self, src: &str, label: &str, dst: &str, at: &str) {
         let id = format!("{src}>{label}>{dst}");
         self.e.insert(id.clone(), json!({ "id": id, "src_id": src, "dst_id": dst, "label": label, "time_ms": time_ms(at), "props": {} }));
+    }
+}
+
+fn without_nulls(v: Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Object(m.into_iter().filter(|(_, v)| !v.is_null()).collect()),
+        other => other,
     }
 }
 
@@ -124,6 +133,17 @@ pub fn payload(events: &[Event]) -> Value {
                 if let Some(a) = &run.approval {
                     b.edge(&rid, "used_approval", &format!("approval:{a}"), at);
                 }
+            }
+            Event::NodeSeen { at: _, node } => {
+                // Later facts for the same node overwrite earlier ones (same id).
+                let v = serde_json::to_value(node).expect("node serializes");
+                b.vertex(&format!("node:{}", node.id), "Node", without_nulls(v));
+            }
+            Event::ReportRecorded { at, report } => {
+                let rid = format!("report:{}", report.run);
+                b.vertex(&rid, "ExecutionReport", without_nulls(serde_json::to_value(report).expect("report serializes")));
+                b.edge(&rid, "report_of", &format!("run:{}", report.run), at);
+                b.edge(&rid, "on_node", &format!("node:{}", report.node), at);
             }
             Event::ApprovalConsumed { at, approval, job } => {
                 let aid = format!("approval:{approval}");
@@ -243,6 +263,28 @@ mod tests {
         for want in ["job:a00000000001>in_sitting>sitting:s00000000001", "job:a00000000002>in_sitting>sitting:s00000000001", "job:a00000000001>has_state>state:a00000000001:2", "job:a00000000001>has_run>run:r00000000001", "run:r00000000001>used_approval>approval:ap1", "approval:ap1>approved_job>job:a00000000001"] {
             assert!(edges.contains(&want), "{want} in {edges:?}");
         }
+    }
+
+    #[test]
+    fn nodes_and_execution_reports_are_their_own_vertices_linked_to_the_run() {
+        use crate::report::{Assessment, ExecutionReport, Node};
+        let mut ev = sample();
+        ev.push(Event::NodeSeen { at: "2026-11-07T10:00:00Z".into(), node: Node { id: "mbp".into(), os: "macos".into(), os_version: "13".into(), arch: "x86_64".into(), mem_gb: 16, tags: vec!["tag:mac-node".into()], has_gui_session: false, capabilities: vec![], last_seen: "t".into(), online: true } });
+        let rep = |node: &str| ExecutionReport { run: "r00000000001".into(), node: node.into(), placement_reason: "manual".into(), queue_wait_s: None, start_to_first_output_s: Some(0.1), wall_s: 4.0, cpu_s: None, peak_rss_mb: None, mem_limit_mb: None, mem_pressure_max: None, swap_out_mb: None, disk_free_min_gb: None, thermal_throttled: None, on_battery: None, events_per_s: None, longest_silent_gap_s: 1.0, bytes_in: None, bytes_out: None, transfer_s: None, rtt_ms_p50: None, loss_pct: None, sampled: true, assessment: Assessment::Unknown, assessment_reason: "r".into() };
+        ev.push(Event::ReportRecorded { at: "2026-11-07T10:01:06Z".into(), report: rep("mbp") });
+        let p = payload(&ev);
+        let by = |id: &str| p["vertices"].as_array().unwrap().iter().find(|v| v["id"] == id).cloned();
+        assert_eq!(by("node:mbp").unwrap()["props"]["os"], "macos");
+        let r = by("report:r00000000001").unwrap();
+        assert_eq!((r["props"]["assessment"].clone(), r["props"]["wall_s"].clone()), (serde_json::json!("unknown"), serde_json::json!(4.0)));
+        assert!(r["props"].get("cpu_s").is_none(), "unmeasured fields are absent, not null");
+        let edges: Vec<&str> = p["edges"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
+        assert!(edges.contains(&"report:r00000000001>report_of>run:r00000000001") && edges.contains(&"report:r00000000001>on_node>node:mbp"));
+        // a report naming a node nobody announced keeps its vertex but gets no dangling edge
+        let mut ev2 = sample();
+        ev2.push(Event::ReportRecorded { at: "t".into(), report: rep("unannounced") });
+        let p2 = payload(&ev2);
+        assert!(!p2["edges"].as_array().unwrap().iter().any(|e| e["label"] == "on_node"));
     }
 
     #[test]

@@ -44,6 +44,22 @@ RETURN r.started_at AS started_at, r.ended_at AS ended_at, r.exit AS exit, r.ok 
 ORDER BY started_at
 ```
 
+## praxis.nodes
+```
+MATCH (n:Node) RETURN n.id AS id, n.os AS os, n.os_version AS os_version, n.arch AS arch, n.mem_gb AS mem_gb, n.has_gui_session AS gui, n.last_seen AS last_seen, n.online AS online ORDER BY id
+```
+
+## placement.misfits (param: since) — unverified, and the grouping below is the part most likely to need the journal query instead
+Journal version: `praxis query misfits <since>` (grouped by job kind and node, derived on read). In cypher,
+list the non-fit reports and group in the reader (this seat could not confirm facto's aggregation support):
+```
+MATCH (r:ExecutionReport)-[:report_of]->(run:Run)<-[:has_run]-(j:Job)
+WHERE r.assessment IN ['oversized-node','undersized-node','network-bound','io-bound']
+RETURN j.kind AS job_kind, r.node AS node, r.assessment AS assessment, r.run AS run
+ORDER BY job_kind, node, run
+```
+(`since` is not applied here: the report vertex has no recorded-at yet; use the journal query for windows.)
+
 ## praxis.recent-done (param: since)
 ```
 MATCH (j:Job) WHERE j.state IN ['done','failed'] AND j.created_at >= $since

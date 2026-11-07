@@ -4,6 +4,7 @@ use crate::clock;
 use crate::digest::sha256_hex;
 use crate::env::{build_env, env_digest};
 use crate::model::{Boundary, Job, Run};
+use crate::report::{self, Accumulator, ExecutionReport, Timing};
 use anyhow::{anyhow, bail, Result};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -30,6 +31,8 @@ pub struct RunRequest<'a> {
 
 pub struct Outcome {
     pub run: Run,
+    /// Timing and resource facts for this run; `node` and `placement_reason` are filled in by the caller.
+    pub report: ExecutionReport,
     /// NDJSON: one {"stream":"out"|"err","line":"..."} per line. Its sha256 is the Run's output_digest.
     pub log: Vec<u8>,
 }
@@ -67,6 +70,11 @@ pub fn preflight(req: &RunRequest) -> Result<()> {
         bail!("input {extra} is not declared by this job");
     }
     Ok(())
+}
+
+/// Seconds between the job being queued and now, when its created_at parses.
+fn queue_wait_s(job: &Job) -> Option<f64> {
+    clock::parse_iso(&job.created_at).map(|c| clock::now_secs().saturating_sub(c) as f64)
 }
 
 /// One output line as text with secret values scrubbed out.
@@ -165,9 +173,10 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
         Ok(c) => c,
         Err(e) => {
             cleanup();
+            let spawn_fail_report = report::build_report(&rid, &Timing { wall_s: started.elapsed().as_secs_f64(), queue_wait_s: queue_wait_s(job), ..Default::default() }, None, None);
             let what = if remote { "the launcher (limactl or ssh)" } else { req.interpreter };
             let summary = format!("could not start {what} for job {}: {e} (PATH was {})", job.id, env.get("PATH").map_or("", String::as_str));
-            return Ok(Outcome { run: Run { id: rid, job: job.id.clone(), started_at, ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: Some(e.to_string()), boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: 0, approval: req.approval.clone(), summary }, log });
+            return Ok(Outcome { run: Run { id: rid, job: job.id.clone(), started_at, ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: Some(e.to_string()), boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: 0, approval: req.approval.clone(), summary }, log, report: spawn_fail_report });
         }
     };
 
@@ -193,10 +202,22 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     let mut timed_out = false;
     let mut status = None;
     let mut exited_at: Option<Instant> = None;
+    // Report facts. Resources are sampled only for local runs: a launcher's `ps` would measure ssh, not the job.
+    let mut acc = if remote { None } else { Some(Accumulator::default()) };
+    if let Some(a) = acc.as_mut() {
+        a.system(report::system_sample());
+    }
+    let mut last_proc = started.checked_sub(Duration::from_secs(1)).unwrap_or(started);
+    let mut last_sys = Instant::now();
+    let (mut first_out, mut last_event, mut max_gap) = (None::<Instant>, started, 0.0f64);
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok((stream, bytes)) => {
                 lines += 1;
+                let now = Instant::now();
+                max_gap = max_gap.max(now.duration_since(last_event).as_secs_f64());
+                last_event = now;
+                first_out.get_or_insert(now);
                 let text = clean(&bytes, req.secrets);
                 on_line(stream, &text);
                 log.extend(log_line(stream, &text));
@@ -208,9 +229,23 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
             status = child.try_wait()?;
             if status.is_some() {
                 exited_at = Some(Instant::now());
-            } else if started.elapsed() > deadline && !timed_out {
-                timed_out = true;
-                child.kill().ok();
+            } else {
+                if started.elapsed() > deadline && !timed_out {
+                    timed_out = true;
+                    child.kill().ok();
+                }
+                if let Some(a) = acc.as_mut() {
+                    if last_proc.elapsed() >= Duration::from_secs(1) {
+                        last_proc = Instant::now();
+                        if let Some((rss_kb, cpu_s)) = report::process_tree_usage(child.id()) {
+                            a.process(rss_kb, cpu_s);
+                        }
+                    }
+                    if last_sys.elapsed() >= Duration::from_secs(5) {
+                        last_sys = Instant::now();
+                        a.system(report::system_sample());
+                    }
+                }
             }
         }
         // Done when the child is gone and the pipes closed; a grandchild holding a pipe open gets 2s of grace.
@@ -223,11 +258,22 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     }
     while let Ok((stream, bytes)) = rx.try_recv() {
         lines += 1;
+        let now = Instant::now();
+        max_gap = max_gap.max(now.duration_since(last_event).as_secs_f64());
+        last_event = now;
+        first_out.get_or_insert(now);
         let text = clean(&bytes, req.secrets);
         on_line(stream, &text);
         log.extend(log_line(stream, &text));
     }
     cleanup();
+    // The silence between the last output and the end counts too.
+    max_gap = max_gap.max(exited_at.unwrap_or_else(Instant::now).saturating_duration_since(last_event).as_secs_f64());
+    if let Some(a) = acc.as_mut() {
+        a.system(report::system_sample());
+    }
+    let timing = Timing { wall_s: started.elapsed().as_secs_f64(), queue_wait_s: queue_wait_s(job), start_to_first_output_s: first_out.map(|t| t.duration_since(started).as_secs_f64()), longest_silent_gap_s: max_gap, lines };
+    let run_report = report::build_report(&rid, &timing, acc.as_ref(), if acc.is_some() { report::mem_total_mb() } else { None });
     let status = status.expect("loop exits only after the child exited");
     let (exit, signal) = (status.code(), status.signal());
     let nothing = if lines == 0 { " (no output at all)" } else { "" };
@@ -240,7 +286,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     } else {
         format!("exit {}; {lines} lines of output{nothing}", exit.unwrap_or(-1))
     };
-    Ok(Outcome { run: Run { id: rid, job: job.id.clone(), started_at, ended_at: clock::now_iso(), exit, signal, spawn_error: None, boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: log.len() as u64, approval: req.approval.clone(), summary }, log })
+    Ok(Outcome { run: Run { id: rid, job: job.id.clone(), started_at, ended_at: clock::now_iso(), exit, signal, spawn_error: None, boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: log.len() as u64, approval: req.approval.clone(), summary }, log, report: run_report })
 }
 
 #[cfg(test)]
@@ -260,7 +306,7 @@ mod tests {
             fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let m = Manifest { boundary: Boundary::Session, reason: Some("test".into()), flake: None, path: vec![bin.to_string_lossy().into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None };
+        let m = Manifest { boundary: Boundary::Session, reason: Some("test".into()), flake: None, path: vec![bin.to_string_lossy().into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None };
         let bytes = script.as_bytes().to_vec();
         let job = Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "seat-a".into(), kind: "legacy-script".into(), created_at: "x".into(), script_sha256: Some(sha256_hex(&bytes)), hands: None, manifest: m, sitting: None, supersedes: None };
         let caller: BTreeMap<String, String> = [("HOME", t.path().to_str().unwrap()), ("USER", "u"), ("PATH", "")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
@@ -295,6 +341,34 @@ mod tests {
         assert_eq!(o.run.exit, Some(127));
         assert!(!o.run.summary.is_empty() && o.run.summary.contains("exit 127"));
         assert!(String::from_utf8_lossy(&o.log).contains("nosuchtool"), "the shell's own complaint is kept");
+    }
+
+    #[test]
+    fn every_local_run_carries_a_report_with_timing_and_a_reasoned_assessment() {
+        let (t, job, bytes, caller) = setup("echo a\necho b", &[]);
+        let o = go(&t, &job, &bytes, &caller, &BTreeMap::new()).unwrap();
+        let r = &o.report;
+        assert_eq!(r.run, o.run.id);
+        assert!(r.wall_s > 0.0 && r.start_to_first_output_s.is_some() && r.events_per_s.is_some() && r.longest_silent_gap_s >= 0.0, "{r:?}");
+        assert!(r.start_to_first_output_s.unwrap() <= r.wall_s);
+        assert!(r.sampled, "a local run is measured on its own host (individual samples may still be None)");
+        assert!(!r.assessment_reason.is_empty());
+        // resource numbers, when present, are sane; none are invented when a tool is missing
+        if let Some(p) = r.mem_pressure_max {
+            assert!((0.0..=100.0).contains(&p), "{p}");
+        }
+        if let Some(c) = r.cpu_s {
+            assert!(c >= 0.0);
+        }
+    }
+
+    #[test]
+    fn a_spawn_failure_still_has_a_report() {
+        let (t, job, bytes, caller) = setup("true", &[]);
+        let work = t.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/no/such/interpreter", approval: None, secrets: &BTreeMap::new() }, &mut |_, _| {}).unwrap();
+        assert_eq!((o.report.run.as_str(), o.report.sampled), (o.run.id.as_str(), false));
     }
 
     #[test]
@@ -366,6 +440,9 @@ mod tests {
         assert!(log.contains("sec=***") && !log.contains("s3cret value"), "secret reached the job on stdin and was scrubbed from the output: {log}");
         assert!(log.contains("leak=none"), "the caller's OP token did not cross: {log}");
         assert_eq!(o.run.boundary_used, boundary);
+        assert!(!o.report.sampled && o.report.cpu_s.is_none() && o.report.peak_rss_mb.is_none() && o.report.assessment == crate::report::Assessment::Unknown, "a launcher's ps must not pass for the job's resources: {:?}", o.report);
+        assert!(o.report.wall_s > 0.0, "timing is still recorded");
+        assert!(!serde_json::to_string(&o.report).unwrap().contains("s3cret"));
         assert!(!serde_json::to_string(&o.run).unwrap().contains("s3cret"));
         assert!(!t.path().join("work").read_dir().unwrap().any(|e| fs::read_to_string(e.unwrap().path()).map_or(false, |s| s.contains("s3cret value"))), "no secret on local disk");
     }

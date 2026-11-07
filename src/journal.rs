@@ -3,6 +3,7 @@
 //! (`facto`), so a job queued while facto is down is not lost.
 use crate::digest::sha256_hex;
 use crate::model::{Job, Run, Sitting, State};
+use crate::report::{ExecutionReport, Node};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -10,9 +11,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Event {
+    NodeSeen { at: String, node: Node },
+    ReportRecorded { at: String, report: ExecutionReport },
     JobQueued { at: String, job: Job },
     SittingQueued { at: String, sitting: Sitting },
     StateSet { at: String, target: String, state: State, by: String, reason: String },
