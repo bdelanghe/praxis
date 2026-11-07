@@ -1,5 +1,5 @@
-//! Spawn a job and record what happened. Backends other than `none`/`session` are refused, never
-//! quietly run looser (PLAN slices e and f are not built yet).
+//! Spawn a job and record what happened. Backends: `session`/`none` (local), `sandbox` (sandbox-exec).
+//! `vm` and `remote` are refused, never quietly run looser (PLAN slice f is not built yet).
 use crate::clock;
 use crate::digest::sha256_hex;
 use crate::env::{build_env, env_digest};
@@ -24,6 +24,8 @@ pub struct RunRequest<'a> {
     pub work_dir: &'a Path,
     pub interpreter: &'a str,
     pub approval: Option<String>,
+    /// Resolved secrets, item name -> value, for exactly the items the manifest names (see `secrets`).
+    pub secrets: &'a BTreeMap<String, String>,
 }
 
 pub struct Outcome {
@@ -43,10 +45,20 @@ pub fn preflight(req: &RunRequest) -> Result<()> {
     }
     match job.manifest.boundary {
         Boundary::Session | Boundary::None => {}
+        Boundary::Sandbox => {
+            if !crate::sandbox::available() {
+                bail!("boundary sandbox needs {} and it cannot run here; refusing rather than run job {} uncontained", crate::sandbox::SANDBOX_EXEC, job.id);
+            }
+        }
         b => bail!("boundary {} is not built yet; refusing rather than run job {} in a looser place", b.as_str(), job.id),
     }
-    if !job.manifest.secrets.is_empty() {
-        bail!("secret injection is not built yet; refusing job {} that names secrets {:?}", job.id, job.manifest.secrets);
+    for item in &job.manifest.secrets {
+        if !req.secrets.contains_key(item) {
+            bail!("secret item {item} was not resolved for job {}", job.id);
+        }
+    }
+    if let Some(extra) = req.secrets.keys().find(|k| !job.manifest.secrets.contains(k)) {
+        bail!("secret item {extra} is not named by job {}; refusing to pass it", job.id);
     }
     for spec in &job.manifest.inputs {
         let v = req.inputs.get(&spec.name).ok_or_else(|| anyhow!("input {} is required", spec.name))?;
@@ -58,9 +70,13 @@ pub fn preflight(req: &RunRequest) -> Result<()> {
     Ok(())
 }
 
-fn log_line(stream: &str, bytes: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(bytes);
-    let mut l = serde_json::to_vec(&serde_json::json!({ "stream": stream, "line": text.trim_end_matches(['\n', '\r']) })).expect("json");
+/// One output line as text with secret values scrubbed out.
+fn clean(bytes: &[u8], secrets: &BTreeMap<String, String>) -> String {
+    crate::secrets::scrub(String::from_utf8_lossy(bytes).trim_end_matches(['\n', '\r']), secrets)
+}
+
+fn log_line(stream: &str, text: &str) -> Vec<u8> {
+    let mut l = serde_json::to_vec(&serde_json::json!({ "stream": stream, "line": text })).expect("json");
     l.push(b'\n');
     l
 }
@@ -69,8 +85,19 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     preflight(req)?;
     let job = req.job;
     let m = &job.manifest;
-    let env = build_env(m, req.caller_env, req.inputs);
+    let mut env = build_env(m, req.caller_env, req.inputs);
+    let sandboxed = m.boundary == Boundary::Sandbox;
+    // A sandboxed job gets its own tmp dir (the only writable place besides its declared mounts).
+    let tmp_dir = req.work_dir.join(format!("tmp-{}-{}", job.id, std::process::id()));
+    if sandboxed {
+        std::fs::create_dir_all(&tmp_dir)?;
+        env.insert("TMPDIR".into(), tmp_dir.to_string_lossy().to_string());
+    }
+    // The digest is taken before secrets go in, so a Run never records them.
     let digest = env_digest(&env);
+    for (item, value) in req.secrets {
+        env.insert(crate::secrets::env_name(item), value.clone());
+    }
     let started_at = clock::now_iso();
     let started = Instant::now();
     let rid = sha256_hex(format!("{}|{}|{}", job.id, started_at, std::process::id()).as_bytes())[..12].to_string();
@@ -81,15 +108,40 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
         let mut f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o700).open(&script_path)?;
         f.write_all(req.script)?;
     }
-    let cwd = env.get("HOME").filter(|h| Path::new(h).is_dir()).map(Path::new).unwrap_or(req.work_dir);
+    let cwd = if sandboxed { req.work_dir } else { env.get("HOME").filter(|h| Path::new(h).is_dir()).map(Path::new).unwrap_or(req.work_dir) };
     let mut log: Vec<u8> = vec![];
     let mut lines = 0u64;
 
-    let spawned = Command::new(req.interpreter).arg(&script_path).env_clear().envs(&env).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let profile_path = req.work_dir.join(format!("praxis-{}-{}.sb", job.id, std::process::id()));
+    let mut cmd = if sandboxed {
+        // The sandbox matches real paths, so every path in the profile is canonicalized first.
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let home = canon(Path::new(env.get("HOME").map_or("/var/empty", String::as_str)));
+        let mut sm = m.clone();
+        for mt in &mut sm.mounts {
+            mt.path = canon(Path::new(&mt.path)).to_string_lossy().to_string();
+        }
+        std::fs::write(&profile_path, crate::sandbox::profile(&sm, &home.to_string_lossy(), &canon(req.work_dir)))?;
+        let mut c = Command::new(crate::sandbox::SANDBOX_EXEC);
+        c.arg("-f").arg(&profile_path).arg(req.interpreter).arg(&script_path);
+        c
+    } else {
+        let mut c = Command::new(req.interpreter);
+        c.arg(&script_path);
+        c
+    };
+    let spawned = cmd.env_clear().envs(&env).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let cleanup = || {
+        std::fs::remove_file(&script_path).ok();
+        std::fs::remove_file(&profile_path).ok();
+        if sandboxed {
+            std::fs::remove_dir_all(&tmp_dir).ok();
+        }
+    };
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
-            std::fs::remove_file(&script_path).ok();
+            cleanup();
             let summary = format!("could not start {} for job {}: {e} (PATH was {})", req.interpreter, job.id, env.get("PATH").map_or("", String::as_str));
             return Ok(Outcome { run: Run { id: rid, job: job.id.clone(), started_at, ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: Some(e.to_string()), boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: 0, approval: req.approval.clone(), summary }, log });
         }
@@ -121,8 +173,9 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok((stream, bytes)) => {
                 lines += 1;
-                on_line(stream, String::from_utf8_lossy(&bytes).trim_end_matches(['\n', '\r']));
-                log.extend(log_line(stream, &bytes));
+                let text = clean(&bytes, req.secrets);
+                on_line(stream, &text);
+                log.extend(log_line(stream, &text));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(20)),
@@ -146,10 +199,11 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     }
     while let Ok((stream, bytes)) = rx.try_recv() {
         lines += 1;
-        on_line(stream, String::from_utf8_lossy(&bytes).trim_end_matches(['\n', '\r']));
-        log.extend(log_line(stream, &bytes));
+        let text = clean(&bytes, req.secrets);
+        on_line(stream, &text);
+        log.extend(log_line(stream, &text));
     }
-    std::fs::remove_file(&script_path).ok();
+    cleanup();
     let status = status.expect("loop exits only after the child exited");
     let (exit, signal) = (status.code(), status.signal());
     let nothing = if lines == 0 { " (no output at all)" } else { "" };
@@ -189,7 +243,12 @@ mod tests {
     fn go(t: &tempfile::TempDir, job: &Job, bytes: &[u8], caller: &BTreeMap<String, String>, inputs: &BTreeMap<String, String>) -> Result<Outcome> {
         let work = t.path().join("work");
         fs::create_dir_all(&work).unwrap();
-        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs, work_dir: &work, interpreter: "/bin/sh", approval: None }, &mut |_, _| {})
+        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs, work_dir: &work, interpreter: "/bin/sh", approval: None, secrets: &BTreeMap::new() }, &mut |_, _| {})
+    }
+    fn go_with_secrets(t: &tempfile::TempDir, job: &Job, bytes: &[u8], caller: &BTreeMap<String, String>, secrets: &BTreeMap<String, String>) -> Result<Outcome> {
+        let work = t.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, secrets }, &mut |_, _| {})
     }
 
     #[test]
@@ -226,7 +285,7 @@ mod tests {
         let (t, job, bytes, caller) = setup("true", &[]);
         let work = t.path().join("work");
         fs::create_dir_all(&work).unwrap();
-        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/no/such/interpreter", approval: None }, &mut |_, _| {}).unwrap();
+        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/no/such/interpreter", approval: None, secrets: &BTreeMap::new() }, &mut |_, _| {}).unwrap();
         assert!(o.run.spawn_error.is_some() && o.run.exit.is_none() && !o.run.succeeded());
         assert!(o.run.summary.contains("/no/such/interpreter") && o.run.summary.contains("PATH was"));
     }
@@ -241,16 +300,65 @@ mod tests {
 
     #[test]
     fn looser_places_and_unbuilt_backends_are_refused_not_downgraded() {
-        for b in [Boundary::Sandbox, Boundary::Vm, Boundary::Remote] {
+        for b in [Boundary::Vm, Boundary::Remote] {
             let (t, mut job, bytes, caller) = setup("echo hi", &[]);
             job.manifest.boundary = b;
             job.manifest.path = vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()];
             let err = go(&t, &job, &bytes, &caller, &BTreeMap::new()).err().unwrap().to_string();
             assert!(err.contains("not built yet"), "{b:?}: {err}");
         }
-        let (t, mut job, bytes, caller) = setup("echo hi", &[]);
+    }
+
+    fn secret_job(script: &str) -> (tempfile::TempDir, Job, Vec<u8>, BTreeMap<String, String>) {
+        let (t, mut job, bytes, caller) = setup(script, &[]);
         job.manifest.secrets = vec!["op-item".into()];
-        assert!(go(&t, &job, &bytes, &caller, &BTreeMap::new()).err().unwrap().to_string().contains("secret injection"));
+        (t, job, bytes, caller)
+    }
+
+    #[test]
+    fn secrets_must_be_resolved_and_must_be_exactly_the_named_ones() {
+        let (t, job, bytes, caller) = secret_job("echo hi");
+        let e = go(&t, &job, &bytes, &caller, &BTreeMap::new()).err().unwrap().to_string();
+        assert!(e.contains("op-item") && e.contains("not resolved"), "{e}");
+        let extra: BTreeMap<String, String> = [("op-item".to_string(), "s3cret-value".to_string()), ("other".to_string(), "x".to_string())].into();
+        let e = go_with_secrets(&t, &job, &bytes, &caller, &extra).err().unwrap().to_string();
+        assert!(e.contains("other") && e.contains("refusing to pass"), "{e}");
+    }
+
+    #[test]
+    fn a_secret_reaches_the_job_as_one_variable_and_is_scrubbed_from_output_and_the_run() {
+        let (t, job, bytes, caller) = secret_job("echo \"got=$PRAXIS_SECRET_OP_ITEM\"; echo \"again $PRAXIS_SECRET_OP_ITEM\" >&2; test -n \"$PRAXIS_SECRET_OP_ITEM\" && echo present");
+        let secrets: BTreeMap<String, String> = [("op-item".to_string(), "s3cret-value".to_string())].into();
+        let o = go_with_secrets(&t, &job, &bytes, &caller, &secrets).unwrap();
+        let log = String::from_utf8_lossy(&o.log).to_string();
+        assert!(log.contains("got=***") && log.contains("again ***") && log.contains("present"), "{log}");
+        assert!(!log.contains("s3cret-value"), "{log}");
+        let run = serde_json::to_string(&o.run).unwrap();
+        assert!(!run.contains("s3cret-value"), "the Run record holds no secret: {run}");
+        assert!(!t.path().join("work").read_dir().unwrap().any(|e| fs::read_to_string(e.unwrap().path()).map_or(false, |s| s.contains("s3cret-value"))), "no file under the work dir holds the secret after the run");
+    }
+
+    /// Needs a working `sandbox-exec`; skipped where it cannot run (for example inside a nix build).
+    #[test]
+    fn the_sandbox_blocks_home_reads_and_stray_writes_but_not_its_own_tmp() {
+        if !crate::sandbox::available() {
+            eprintln!("skipped: sandbox-exec cannot run here");
+            return;
+        }
+        let (t, mut job, _b, mut caller) = setup("true", &[]);
+        let home = fs::canonicalize(t.path()).unwrap();
+        fs::write(home.join("secret"), "top secret").unwrap();
+        caller.insert("HOME".into(), home.to_string_lossy().to_string());
+        let script = "read x < \"$HOME/secret\" || echo blocked-read\necho y > \"$HOME/outside\" || echo blocked-write\necho z > \"$TMPDIR/ok\" && echo wrote-tmp\n";
+        let bytes = script.as_bytes().to_vec();
+        job.script_sha256 = Some(sha256_hex(&bytes));
+        job.manifest.boundary = Boundary::Sandbox;
+        job.manifest.path = vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()];
+        let o = go(&t, &job, &bytes, &caller, &BTreeMap::new()).unwrap();
+        let log = String::from_utf8_lossy(&o.log).to_string();
+        assert!(log.contains("blocked-read") && log.contains("blocked-write") && log.contains("wrote-tmp"), "{log}");
+        assert!(!home.join("outside").exists());
+        assert_eq!(o.run.boundary_used, Boundary::Sandbox);
     }
 
     #[test]
@@ -293,7 +401,7 @@ mod tests {
         let work = t.path().join("work");
         fs::create_dir_all(&work).unwrap();
         let mut seen = vec![];
-        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: Some("ap1".into()) }, &mut |s, l| seen.push(format!("{s}:{l}"))).unwrap();
+        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: Some("ap1".into()), secrets: &BTreeMap::new() }, &mut |s, l| seen.push(format!("{s}:{l}"))).unwrap();
         seen.sort();
         assert_eq!(seen, vec!["err:two", "out:no newline", "out:one"]);
         assert_eq!(o.log.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count(), 3);

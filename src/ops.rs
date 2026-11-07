@@ -7,6 +7,7 @@ use crate::fold::Snapshot;
 use crate::journal::{Event, Journal};
 use crate::model::{default_boundary, Boundary, InputSpec, Job, Manifest, Mount, Run, Sitting, SittingRef, State};
 use crate::run::{self, RunRequest};
+use crate::secrets::{self, SecretSource};
 use anyhow::{anyhow, bail, Result};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -155,6 +156,8 @@ pub struct RunCtx {
     pub chitin_jobs_dir: PathBuf,
     pub interpreter: String,
     pub report: bool,
+    /// Where named secret items come from (1Password in production). Asked only after a job is approved.
+    pub secret_source: Box<dyn SecretSource>,
 }
 
 #[derive(Debug)]
@@ -173,7 +176,7 @@ fn set(j: &Journal, id: &str, st: State, by: &str, reason: &str) -> Result<()> {
 }
 
 /// Common gate for `run` and `resume`: the job exists, is not retired or finished, is next in its sitting, and is signed.
-fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool) -> Result<(Job, approval::Intent)> {
+fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, consume: bool) -> Result<(Job, approval::Intent)> {
     let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {id}"))?;
     match snap.state_of(id) {
         State::Retired => bail!("{}", describe(snap, id)),
@@ -191,7 +194,9 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool) 
         }
     }
     let intents = approval::find_intents(&ctx.chitin_jobs_dir, id);
-    let intent = approval::authorize(&job, &intents, j, clock::now_secs()).map_err(|e: Refusal| anyhow!("{e}"))?;
+    let now = clock::now_secs();
+    let picked = if consume { approval::authorize(&job, &intents, j, now) } else { approval::pick(&job, &intents, j, now) };
+    let intent = picked.map_err(|e: Refusal| anyhow!("{e}"))?;
     Ok((job, intent))
 }
 
@@ -204,18 +209,29 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
         std::fs::create_dir_all(&work)?;
     }
     // Nothing is consumed or recorded as running unless the run can start.
-    run::preflight(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: None })?;
-    let (job, intent) = match gate(j, &snap, id, ctx, false) {
-        Ok(x) => x,
-        Err(e) => {
-            // A refusal is a fact too, so "why did nothing happen" has an answer in the record.
-            j.append(&Event::RunRecorded { at: clock::now_iso(), run: refused_run(&job, &e.to_string()) })?;
-            return Err(e);
-        }
+    // Preflight with placeholders for the secrets: it checks the job, not the values, and must not ask 1Password yet.
+    let placeholders: BTreeMap<String, String> = job.manifest.secrets.iter().map(|s| (s.clone(), String::new())).collect();
+    run::preflight(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: None, secrets: &placeholders })?;
+    let refuse = |e: anyhow::Error| -> Result<RunResult> {
+        // A refusal is a fact too, so "why did nothing happen" has an answer in the record.
+        j.append(&Event::RunRecorded { at: clock::now_iso(), run: refused_run(&job, &e.to_string()) })?;
+        Err(e)
     };
+    // 1. signed? (not used up yet) 2. only then fetch the secrets 3. use the signature up 4. run.
+    let (job, intent) = match gate(j, &snap, id, ctx, false, false) {
+        Ok(x) => x,
+        Err(e) => return refuse(e),
+    };
+    let resolved = match secrets::resolve(&job, ctx.secret_source.as_ref()) {
+        Ok(s) => s,
+        Err(e) => return refuse(e),
+    };
+    if !j.consume(&intent.id)? {
+        return refuse(anyhow!("{}", Refusal::Replay));
+    }
     j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: intent.id.clone(), job: id.into() })?;
     set(j, id, State::Running, "praxis", "run started")?;
-    let outcome = run::execute(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()) }, on_line);
+    let outcome = run::execute(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()), secrets: &resolved }, on_line);
     let outcome = match outcome {
         Ok(o) => o,
         Err(e) => {
@@ -234,7 +250,7 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
 /// Bobby has done the thing a hands step asked for. Needs his signature on the step, like a run does.
 pub fn resume(j: &Journal, id: &str, ctx: &RunCtx) -> Result<()> {
     let snap = Snapshot::from_events(&j.load()?);
-    let (job, intent) = gate(j, &snap, id, ctx, true)?;
+    let (job, intent) = gate(j, &snap, id, ctx, true, true)?;
     if snap.state_of(id) != State::AwaitingHands {
         bail!("step {id} is not waiting for hands yet (it is {})", snap.state_of(id).as_str());
     }
@@ -266,7 +282,7 @@ mod tests {
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
         let chitin = t.path().join("chitin-jobs");
         fs::create_dir_all(&chitin).unwrap();
-        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false };
+        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())) };
         let j = Journal::open(t.path().join("praxis")).unwrap();
         World { bin: bin.to_string_lossy().into(), _t: t, j, ctx, chitin }
     }
@@ -403,6 +419,42 @@ mod tests {
         assert!(run_job(&w.j, &finish.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
         assert_eq!(snap(&w).sitting_state(&s.id), State::Done);
         assert!(snap(&w).q_waiting(crate::fold::Page::first()).is_empty());
+    }
+
+    struct Counting(std::rc::Rc<std::cell::Cell<u32>>);
+    impl SecretSource for Counting {
+        fn get(&self, _item: &str) -> Result<String> {
+            self.0.set(self.0.get() + 1);
+            Ok("s3cret-value".into())
+        }
+    }
+
+    #[test]
+    fn secrets_are_fetched_only_after_approval_and_never_burn_a_signature_when_missing() {
+        let mut w = world();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        w.ctx.secret_source = Box::new(Counting(calls.clone()));
+        let mut s = spec(&w, "needs a token", "echo \"tok=$PRAXIS_SECRET_OP_ITEM\"");
+        s.secrets = vec!["op-item".into()];
+        let job = queue(&w.j, s).unwrap();
+        // not signed: 1Password is not asked at all
+        assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().starts_with("NOT-APPROVED"));
+        assert_eq!(calls.get(), 0, "an unapproved job must not make 1Password prompt");
+        // signed but the item cannot be found: the signature is not used up
+        sign(&w, &job, "aabbccddeeff");
+        w.ctx.secret_source = Box::new(crate::secrets::tests::Fake(BTreeMap::new()));
+        let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.contains("op-item"), "{e}");
+        assert!(!w.j.is_consumed("aabbccddeeff"));
+        // found: runs, output scrubbed, nothing secret in the journal
+        w.ctx.secret_source = Box::new(Counting(calls.clone()));
+        let mut lines = vec![];
+        let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
+        assert!(r.run.succeeded(), "{}", r.run.summary);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(lines, vec!["tok=***"]);
+        let journal_text = fs::read_to_string(w.j.dir().join("events.jsonl")).unwrap();
+        assert!(!journal_text.contains("s3cret-value"));
     }
 
     #[test]

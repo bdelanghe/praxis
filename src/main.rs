@@ -69,7 +69,9 @@ fn caller_env() -> BTreeMap<String, String> {
 }
 fn ctx(inputs: BTreeMap<String, String>, report: bool) -> Result<RunCtx> {
     let home = home()?;
+    let secret_source = praxis::secrets::OpCli { home: home.clone(), vault: std::env::var("PRAXIS_OP_VAULT").unwrap_or_else(|_| "Praxis".into()), caller_env: caller_env() };
     Ok(RunCtx {
+        secret_source: Box::new(secret_source),
         chitin_jobs_dir: std::env::var("PRAXIS_CHITIN_JOBS").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(&home).join(".local/state/chitin/jobs")),
         home,
         caller_env: caller_env(),

@@ -11,5 +11,6 @@ claim-on-basis start/finish wrappers. Plan: `~/.lobby/ops/decisions/PLAN-2026-11
   their backends exist (slices e, f).
 
 Status: slices a-d of step 2. `nix develop -c cargo test`: 64 passed (run by claude-break-glass,
-2026-11-07). Not built yet: sandbox/vm/remote backends, secret injection, browser sessions, the app.
+2026-11-07). Slice e (sandbox-exec backend, per-job 1Password secrets) is written but untested.
+Not built yet: vm/remote backends, browser sessions, the app.
 The cypher in `queries/` has not been run against a live facto.

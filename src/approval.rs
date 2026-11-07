@@ -112,6 +112,20 @@ pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
     v
 }
 
+/// The approval a run would use, without using it up. Err is the newest intent's refusal.
+pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, now: u64) -> Result<Intent, Refusal> {
+    let mut first_err = None;
+    for i in intents {
+        match verify(job, i, now, journal.is_consumed(&i.id)) {
+            Ok(()) => return Ok(i.clone()),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_err.unwrap_or(Refusal::NoApproval))
+}
+
 /// Picks the approval a run will use and consumes it. Err is the newest intent's refusal, so the message
 /// says why the most recent signing did not work.
 pub fn authorize(job: &Job, intents: &[Intent], journal: &Journal, now: u64) -> Result<Intent, Refusal> {
