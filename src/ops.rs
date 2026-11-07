@@ -36,6 +36,7 @@ pub struct QueueSpec {
     pub undo: Option<String>,
     pub undo_script: Option<Vec<u8>>,
     pub timeout_secs: Option<u64>,
+    pub target: Option<String>,
     pub script: Option<Vec<u8>>,
     pub hands: Option<String>,
     pub sitting: Option<SittingRef>,
@@ -94,6 +95,7 @@ pub fn queue(j: &Journal, spec: QueueSpec) -> Result<Job> {
             undo: spec.undo,
             undo_script_sha256,
             timeout_secs: spec.timeout_secs.unwrap_or(600),
+            target: spec.target,
         },
         sitting: spec.sitting,
         supersedes: None,
@@ -361,11 +363,11 @@ mod tests {
     fn a_preflight_failure_does_not_burn_the_signature() {
         let w = world();
         let mut s = spec(&w, "a", "echo hi");
-        s.boundary = Some(Boundary::Vm);
-        s.path = vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()];
+        s.inputs = vec![InputSpec { name: "WHO".into(), kind: crate::model::InputKind::Word }];
         let job = queue(&w.j, s).unwrap();
         sign(&w, &job, "aabbccddeeff");
-        assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("not built yet"));
+        // the run needs an input nobody gave: refused before anything is used up
+        assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("input WHO is required"));
         assert!(!w.j.is_consumed("aabbccddeeff"));
     }
 

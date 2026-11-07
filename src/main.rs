@@ -16,7 +16,7 @@ const USAGE: &str = "usage:
   praxis run <id> [--input NAME=value]... [--no-report]
   praxis log <id>                              the last run's output
   praxis queue --title T --why W --asker SEAT --kind K --effect E (--undo T | --undo-script FILE)
-        [--boundary session|none|sandbox|vm|remote] [--reason R] [--flake REF] [--path DIR]... [--var K=V]...
+        [--boundary session|none|sandbox|vm|remote] [--target LIMA_INSTANCE|[USER@]HOST] [--reason R] [--flake REF] [--path DIR]... [--var K=V]...
         [--network] [--mount ro:/p|rw:/p]... [--secret ITEM]... [--input NAME:word|digits|text]...
         [--timeout SECS] [--sitting ID --ord N] [--hands TEXT] [--no-chitin] (<script-file> | -)
   praxis sitting new --title T --asker SEAT
@@ -202,6 +202,7 @@ fn real_main() -> Result<()> {
             }
             s.boundary = opt(&mut a, "--boundary")?.map(|b| Boundary::parse(&b).ok_or_else(|| anyhow!("unknown boundary {b}"))).transpose()?;
             s.reason = opt(&mut a, "--reason")?;
+            s.target = opt(&mut a, "--target")?;
             s.flake = opt(&mut a, "--flake")?;
             s.path = opts(&mut a, "--path")?;
             for v in opts(&mut a, "--var")? {

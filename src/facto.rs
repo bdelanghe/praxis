@@ -78,7 +78,7 @@ pub fn payload(events: &[Event]) -> Value {
                 ]));
                 let mid = format!("manifest:{}", job.id);
                 b.vertex(&mid, "Manifest", obj(vec![
-                    ("boundary", json!(m.boundary.as_str())), ("reason", json!(m.reason)), ("flake", json!(m.flake)), ("path", json!(m.path)), ("network", json!(m.network)),
+                    ("boundary", json!(m.boundary.as_str())), ("reason", json!(m.reason)), ("flake", json!(m.flake)), ("target", json!(m.target)), ("path", json!(m.path)), ("network", json!(m.network)),
                     ("mounts", json!(serde_json::to_string(&m.mounts).unwrap_or_default())), ("secrets", json!(m.secrets)), ("inputs", json!(serde_json::to_string(&m.inputs).unwrap_or_default())),
                     ("vars", json!(serde_json::to_string(&m.vars).unwrap_or_default())), ("effect", json!(m.effect)), ("undo", json!(m.undo)), ("timeout_secs", json!(m.timeout_secs)),
                 ]));

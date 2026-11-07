@@ -121,6 +121,14 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_script_sha256: Option<String>,
     pub timeout_secs: u64,
+    /// Where a `vm` or `remote` job runs: a Lima instance name, or `[user@]host` for ssh. Part of the
+    /// signed digest, so moving a job to another machine needs a new signature. None for local boundaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+fn target_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 100 && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
 }
 
 fn var_name_ok(s: &str) -> bool {
@@ -152,6 +160,13 @@ impl Manifest {
         }
         if self.boundary < def && !reason_ok {
             return Err(format!("kind {kind} defaults to boundary {}; {} is looser and needs a reason", def.as_str(), self.boundary.as_str()));
+        }
+        match (self.boundary, &self.target) {
+            (Boundary::Vm | Boundary::Remote, None) => return Err(format!("boundary {} needs a target (a Lima instance, or a host for ssh)", self.boundary.as_str())),
+            (Boundary::Vm | Boundary::Remote, Some(t)) if !target_ok(t) => return Err(format!("target {t:?} is not a plain instance or host name")),
+            (Boundary::Vm | Boundary::Remote, Some(_)) => {}
+            (_, Some(_)) => return Err("a target is only for boundary vm or remote".into()),
+            (_, None) => {}
         }
         for d in &self.path {
             if !abs_clean(d) {
@@ -325,7 +340,27 @@ mod tests {
             undo: Some("release the claim".into()),
             undo_script_sha256: None,
             timeout_secs: 60,
+            target: None,
         }
+    }
+
+    #[test]
+    fn vm_and_remote_need_a_plain_target_and_local_boundaries_refuse_one() {
+        let mut m = manifest();
+        m.boundary = Boundary::Vm;
+        assert!(m.validate("untrusted").unwrap_err().contains("needs a target"));
+        for bad in ["-oProxyCommand=x", "a b", "h;rm", "$(x)", ""] {
+            m.target = Some(bad.into());
+            assert!(m.validate("untrusted").is_err(), "{bad:?}");
+        }
+        m.target = Some("praxis-sandbox".into());
+        assert!(m.validate("untrusted").is_ok());
+        m.boundary = Boundary::Remote;
+        m.target = Some("bobby@exe-host.exe.xyz".into());
+        assert!(m.validate("untrusted").is_ok());
+        let mut local = manifest();
+        local.target = Some("somewhere".into());
+        assert!(local.validate("claim").unwrap_err().contains("only for boundary vm or remote"));
     }
 
     #[test]

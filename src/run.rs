@@ -44,13 +44,12 @@ pub fn preflight(req: &RunRequest) -> Result<()> {
         bail!("script hash changed since review: reviewed {want}, have {got}");
     }
     match job.manifest.boundary {
-        Boundary::Session | Boundary::None => {}
+        Boundary::Session | Boundary::None | Boundary::Vm | Boundary::Remote => {}
         Boundary::Sandbox => {
             if !crate::sandbox::available() {
                 bail!("boundary sandbox needs {} and it cannot run here; refusing rather than run job {} uncontained", crate::sandbox::SANDBOX_EXEC, job.id);
             }
         }
-        b => bail!("boundary {} is not built yet; refusing rather than run job {} in a looser place", b.as_str(), job.id),
     }
     for item in &job.manifest.secrets {
         if !req.secrets.contains_key(item) {
@@ -87,6 +86,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     let m = &job.manifest;
     let mut env = build_env(m, req.caller_env, req.inputs);
     let sandboxed = m.boundary == Boundary::Sandbox;
+    let remote = matches!(m.boundary, Boundary::Vm | Boundary::Remote);
     // A sandboxed job gets its own tmp dir (the only writable place besides its declared mounts).
     let tmp_dir = req.work_dir.join(format!("tmp-{}-{}", job.id, std::process::id()));
     if sandboxed {
@@ -95,15 +95,19 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     }
     // The digest is taken before secrets go in, so a Run never records them.
     let digest = env_digest(&env);
-    for (item, value) in req.secrets {
-        env.insert(crate::secrets::env_name(item), value.clone());
+    // Local children get secrets as env vars. Remote ones get them on stdin (remote.rs): a launcher's
+    // environment and argv are visible, its stdin is not.
+    if !remote {
+        for (item, value) in req.secrets {
+            env.insert(crate::secrets::env_name(item), value.clone());
+        }
     }
     let started_at = clock::now_iso();
     let started = Instant::now();
     let rid = sha256_hex(format!("{}|{}|{}", job.id, started_at, std::process::id()).as_bytes())[..12].to_string();
 
     let script_path = req.work_dir.join(format!("praxis-{}-{}.sh", job.id, std::process::id()));
-    {
+    if !remote {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o700).open(&script_path)?;
         f.write_all(req.script)?;
@@ -113,7 +117,15 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     let mut lines = 0u64;
 
     let profile_path = req.work_dir.join(format!("praxis-{}-{}.sb", job.id, std::process::id()));
-    let mut cmd = if sandboxed {
+    let built: std::io::Result<(Command, Option<Vec<u8>>)> = if remote {
+        crate::remote::plan(m.boundary, m.target.as_deref().unwrap_or(""), req.interpreter, &env, req.secrets, req.script, req.caller_env, &crate::chitin::resolve_tool)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string()))
+            .map(|l| {
+                let mut c = Command::new(&l.program);
+                c.args(&l.args).env_clear().envs(&l.env);
+                (c, Some(l.stdin))
+            })
+    } else if sandboxed {
         // The sandbox matches real paths, so every path in the profile is canonicalized first.
         let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let home = canon(Path::new(env.get("HOME").map_or("/var/empty", String::as_str)));
@@ -123,14 +135,25 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
         }
         std::fs::write(&profile_path, crate::sandbox::profile(&sm, &home.to_string_lossy(), &canon(req.work_dir)))?;
         let mut c = Command::new(crate::sandbox::SANDBOX_EXEC);
-        c.arg("-f").arg(&profile_path).arg(req.interpreter).arg(&script_path);
-        c
+        c.arg("-f").arg(&profile_path).arg(req.interpreter).arg(&script_path).env_clear().envs(&env);
+        Ok((c, None))
     } else {
         let mut c = Command::new(req.interpreter);
-        c.arg(&script_path);
-        c
+        c.arg(&script_path).env_clear().envs(&env);
+        Ok((c, None))
     };
-    let spawned = cmd.env_clear().envs(&env).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let spawned = built.and_then(|(mut cmd, payload)| {
+        cmd.current_dir(cwd).stdin(if payload.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        if let (Some(p), Some(mut si)) = (payload, child.stdin.take()) {
+            // Written from its own thread so a big script cannot block on a full pipe; closing it ends `bash -s`.
+            std::thread::spawn(move || {
+                use std::io::Write;
+                si.write_all(&p).ok();
+            });
+        }
+        Ok(child)
+    });
     let cleanup = || {
         std::fs::remove_file(&script_path).ok();
         std::fs::remove_file(&profile_path).ok();
@@ -142,7 +165,8 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
         Ok(c) => c,
         Err(e) => {
             cleanup();
-            let summary = format!("could not start {} for job {}: {e} (PATH was {})", req.interpreter, job.id, env.get("PATH").map_or("", String::as_str));
+            let what = if remote { "the launcher (limactl or ssh)" } else { req.interpreter };
+            let summary = format!("could not start {what} for job {}: {e} (PATH was {})", job.id, env.get("PATH").map_or("", String::as_str));
             return Ok(Outcome { run: Run { id: rid, job: job.id.clone(), started_at, ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: Some(e.to_string()), boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: 0, approval: req.approval.clone(), summary }, log });
         }
     };
@@ -211,6 +235,8 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
         format!("timed out after {}s and was killed; {lines} lines of output{nothing}", m.timeout_secs)
     } else if let Some(s) = signal {
         format!("killed by signal {s}; {lines} lines of output{nothing}")
+    } else if remote && exit == Some(255) {
+        format!("exit 255; {lines} lines of output{nothing}. 255 usually means ssh/limactl itself failed to connect, not the job")
     } else {
         format!("exit {}; {lines} lines of output{nothing}", exit.unwrap_or(-1))
     };
@@ -234,7 +260,7 @@ mod tests {
             fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let m = Manifest { boundary: Boundary::Session, reason: Some("test".into()), flake: None, path: vec![bin.to_string_lossy().into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10 };
+        let m = Manifest { boundary: Boundary::Session, reason: Some("test".into()), flake: None, path: vec![bin.to_string_lossy().into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None };
         let bytes = script.as_bytes().to_vec();
         let job = Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "seat-a".into(), kind: "legacy-script".into(), created_at: "x".into(), script_sha256: Some(sha256_hex(&bytes)), hands: None, manifest: m, sitting: None, supersedes: None };
         let caller: BTreeMap<String, String> = [("HOME", t.path().to_str().unwrap()), ("USER", "u"), ("PATH", "")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
@@ -298,16 +324,73 @@ mod tests {
         assert!(!t.path().join("work").read_dir().map(|mut d| d.next().is_some()).unwrap_or(false), "no script file was even written");
     }
 
-    #[test]
-    fn looser_places_and_unbuilt_backends_are_refused_not_downgraded() {
-        for b in [Boundary::Vm, Boundary::Remote] {
-            let (t, mut job, bytes, caller) = setup("echo hi", &[]);
-            job.manifest.boundary = b;
-            job.manifest.path = vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()];
-            let err = go(&t, &job, &bytes, &caller, &BTreeMap::new()).err().unwrap().to_string();
-            assert!(err.contains("not built yet"), "{b:?}: {err}");
-        }
+    /// Makes `name` an executable fake launcher in `dir` that runs the command after `--` (limactl) or the
+    /// last argument through `sh -c` (ssh), locally, so quoting and stdin delivery are exercised for real.
+    fn fake_launcher(dir: &Path, name: &str) -> String {
+        let body = if name == "limactl" {
+            "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n"
+        } else {
+            "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\nexec /bin/sh -c \"$last\"\n"
+        };
+        let p = dir.join(name);
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p.to_string_lossy().to_string()
     }
+
+    fn remote_job(b: Boundary) -> (tempfile::TempDir, Job, Vec<u8>, BTreeMap<String, String>) {
+        let (t, mut job, bytes, caller) = setup("echo \"note=$NOTE\"; echo \"sec=$PRAXIS_SECRET_OP_ITEM\"; echo \"in=$PRAXIS_INPUT_WHO\"; echo \"path=$PATH\"; echo \"leak=${OP_SERVICE_ACCOUNT_TOKEN:-none}\"", &[]);
+        job.manifest.boundary = b;
+        job.manifest.target = Some("some-target".into());
+        job.manifest.path = vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()];
+        job.manifest.vars.insert("NOTE".into(), "it's \"quoted\" $(whoami) `id`; done".into());
+        job.manifest.inputs = vec![InputSpec { name: "WHO".into(), kind: InputKind::Word }];
+        job.manifest.secrets = vec!["op-item".into()];
+        (t, job, bytes, caller)
+    }
+
+    fn run_remote(t: &tempfile::TempDir, job: &Job, bytes: &[u8], caller: &BTreeMap<String, String>) -> Outcome {
+        let work = t.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let inputs: BTreeMap<String, String> = [("WHO".to_string(), "bobby".to_string())].into();
+        let secrets: BTreeMap<String, String> = [("op-item".to_string(), "s3cret value".to_string())].into();
+        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs: &inputs, work_dir: &work, interpreter: "/bin/sh", approval: None, secrets: &secrets }, &mut |_, _| {}).unwrap()
+    }
+
+    fn check_remote(o: &Outcome, t: &tempfile::TempDir, boundary: Boundary) {
+        let log = String::from_utf8_lossy(&o.log).to_string();
+        assert_eq!(o.run.exit, Some(0), "{} / {log}", o.run.summary);
+        assert!(log.contains("note=it's \\\"quoted\\\" $(whoami) `id`; done"), "the awkward var arrives literally: {log}");
+        assert!(log.contains("in=bobby"), "{log}");
+        assert!(log.contains("path=/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin"), "target PATH is the manifest's: {log}");
+        assert!(log.contains("sec=***") && !log.contains("s3cret value"), "secret reached the job on stdin and was scrubbed from the output: {log}");
+        assert!(log.contains("leak=none"), "the caller's OP token did not cross: {log}");
+        assert_eq!(o.run.boundary_used, boundary);
+        assert!(!serde_json::to_string(&o.run).unwrap().contains("s3cret"));
+        assert!(!t.path().join("work").read_dir().unwrap().any(|e| fs::read_to_string(e.unwrap().path()).map_or(false, |s| s.contains("s3cret value"))), "no secret on local disk");
+    }
+
+    // Each launcher variable is set by exactly one test and never unset, so parallel tests cannot race on it.
+    #[test]
+    fn a_vm_job_runs_through_limactl_with_env_i_stdin_secrets_and_no_leaks() {
+        let (t, job, bytes, mut caller) = remote_job(Boundary::Vm);
+        caller.insert("OP_SERVICE_ACCOUNT_TOKEN".into(), "caller-token".into());
+        let tools = t.path().join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        std::env::set_var("PRAXIS_LIMACTL", fake_launcher(&tools, "limactl"));
+        check_remote(&run_remote(&t, &job, &bytes, &caller), &t, Boundary::Vm);
+    }
+
+    #[test]
+    fn a_remote_job_runs_through_ssh_with_one_quoted_command_string() {
+        let (t, job, bytes, mut caller) = remote_job(Boundary::Remote);
+        caller.insert("OP_SERVICE_ACCOUNT_TOKEN".into(), "caller-token".into());
+        let tools = t.path().join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        std::env::set_var("PRAXIS_SSH", fake_launcher(&tools, "ssh"));
+        check_remote(&run_remote(&t, &job, &bytes, &caller), &t, Boundary::Remote);
+    }
+
 
     fn secret_job(script: &str) -> (tempfile::TempDir, Job, Vec<u8>, BTreeMap<String, String>) {
         let (t, mut job, bytes, caller) = setup(script, &[]);

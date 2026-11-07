@@ -50,7 +50,7 @@ mod tests {
     use super::*;
 
     fn m(b: Boundary, path: &[&str]) -> Manifest {
-        Manifest { boundary: b, reason: Some("r".into()), flake: None, path: path.iter().map(|s| s.to_string()).collect(), vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 5 }
+        Manifest { boundary: b, reason: Some("r".into()), flake: None, path: path.iter().map(|s| s.to_string()).collect(), vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 5, target: None }
     }
     fn caller(path: &str) -> BTreeMap<String, String> {
         [("PATH", path), ("HOME", "/Users/x"), ("USER", "x"), ("SSH_AUTH_SOCK", "/tmp/agent"), ("OP_SERVICE_ACCOUNT_TOKEN", "secret"), ("AWS_SECRET_ACCESS_KEY", "s")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
