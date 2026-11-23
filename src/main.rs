@@ -31,7 +31,8 @@ const USAGE: &str = "usage:
   praxis query <waiting|awaiting-you|sitting-steps|job-runs|recent-done|nodes|job-reports|misfits> [PARAM] [--skip N]
         (PARAM: sitting id, job id, or an ISO time for recent-done and misfits)
   praxis sync [--facto URL]                    project the journal into facto (graph praxis)
-  praxis import-fleet-run [DIR]                one-time read of fleet-run's pending jobs
+  praxis import-fleet-run [DIR]                read fleet-run's pending jobs (again is a no-op per script)
+        show, run and log also take the fleet-run name of an imported job
 env: PRAXIS_NODE (this machine's node id, recorded on reports), PRAXIS_STATE (default ~/.local/state/praxis), PRAXIS_CHITIN_JOBS (default ~/.local/state/chitin/jobs), FACTO_URL, PRAXIS_CHITIN";
 
 fn opt(a: &mut Vec<String>, name: &str) -> Result<Option<String>> {
@@ -70,6 +71,11 @@ fn home() -> Result<String> {
 fn journal() -> Result<Journal> {
     let dir = std::env::var("PRAXIS_STATE").map(PathBuf::from).or_else(|_| home().map(|h| PathBuf::from(h).join(".local/state/praxis")))?;
     Journal::open(dir)
+}
+/// A praxis job id, or a fleet-run name an import recorded (import::resolve). Anything else is passed
+/// through unchanged, so a sitting id or an unknown id gets the command's own answer.
+fn job_id(j: &Journal, arg: &str) -> Result<String> {
+    Ok(import::resolve(&Snapshot::from_events(&j.load()?), arg).unwrap_or_else(|| arg.to_string()))
 }
 fn caller_env() -> BTreeMap<String, String> {
     std::env::vars().collect()
@@ -137,8 +143,8 @@ fn real_main() -> Result<()> {
             }
         }
         "show" => {
-            let id = a.first().ok_or_else(|| anyhow!("show <id>"))?.clone();
             let j = journal()?;
+            let id = job_id(&j, a.first().ok_or_else(|| anyhow!("show <id>"))?)?;
             let snap = Snapshot::from_events(&j.load()?);
             let Some(job) = snap.job(&id) else {
                 println!("{}", ops::describe(&snap, &id));
@@ -177,6 +183,7 @@ fn real_main() -> Result<()> {
             }
             let report = !flag(&mut a, "--no-report");
             let j = journal()?;
+            let id = job_id(&j, &id)?;
             let r = ops::run_job(&j, &id, &ctx(inputs, report)?, &mut |stream, line| if stream == "err" { eprintln!("{line}") } else { println!("{line}") })?;
             eprintln!("== {}", r.run.summary);
             match &r.report {
@@ -188,8 +195,8 @@ fn real_main() -> Result<()> {
             }
         }
         "log" => {
-            let id = a.first().ok_or_else(|| anyhow!("log <id>"))?.clone();
             let j = journal()?;
+            let id = job_id(&j, a.first().ok_or_else(|| anyhow!("log <id>"))?)?;
             let snap = Snapshot::from_events(&j.load()?);
             let runs = snap.q_job_runs(&id, Page::first());
             let r = runs.last().ok_or_else(|| anyhow!("{}", ops::describe(&snap, &id)))?;

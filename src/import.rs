@@ -26,7 +26,7 @@ pub fn spec_of(name: &str, script: &str) -> QueueSpec {
     let undo = script.lines().take(30).filter(|l| l.starts_with('#')).find_map(|l| l.split_once("Undo:").map(|(_, u)| u.trim().to_string())).filter(|u| !u.is_empty());
     QueueSpec {
         title,
-        why: format!("Imported from fleet-run (job {name}); asked by {}.", from.unwrap_or("an unknown seat").trim()),
+        why: format!("{WHY_PREFIX}{name}); asked by {}.", from.unwrap_or("an unknown seat").trim()),
         asker: asker_of(from),
         kind: "legacy-script".into(),
         boundary: Some(Boundary::Session),
@@ -40,6 +40,30 @@ pub fn spec_of(name: &str, script: &str) -> QueueSpec {
         runs_on: (header(script, "runs-on").map(str::trim) == Some("anywhere")).then(|| "anywhere".to_string()),
         ..Default::default()
     }
+}
+
+const WHY_PREFIX: &str = "Imported from fleet-run (job ";
+
+/// The fleet-run file name an imported job came from. Read from the `why` praxis itself wrote at
+/// import (`spec_of`), never from the script's headers; only `legacy-script` jobs have one.
+pub fn legacy_name(job: &Job) -> Option<&str> {
+    if job.kind != "legacy-script" {
+        return None;
+    }
+    job.why.strip_prefix(WHY_PREFIX)?.split_once(')').map(|(n, _)| n).filter(|n| !n.is_empty())
+}
+
+/// A praxis job id, or a fleet-run name (`fleet-run <id>` for the shim's week). An exact job id wins.
+/// A name picks the newest import of it that is still open (waiting, awaiting hands, running), else
+/// the newest import of it at all, so `log` and `show` keep working after it ran.
+pub fn resolve(snap: &crate::fold::Snapshot, arg: &str) -> Option<String> {
+    use crate::model::State;
+    if snap.job(arg).is_some() {
+        return Some(arg.to_string());
+    }
+    let named: Vec<&Job> = snap.jobs.iter().filter(|j| legacy_name(j) == Some(arg)).collect();
+    let open = |j: &&&Job| matches!(snap.state_of(&j.id), State::Waiting | State::AwaitingHands | State::Running);
+    named.iter().rev().find(open).or(named.last()).map(|j| j.id.clone())
 }
 
 /// Queues every `*.sh` in `dir` that is not already imported (matched by script hash). Returns (imported, skipped).
@@ -76,6 +100,18 @@ mod tests {
     }
 
     #[test]
+    fn the_legacy_name_comes_from_praxis_own_why_not_from_headers() {
+        let d = tempfile::tempdir().unwrap();
+        let j = Journal::open(d.path().join("praxis")).unwrap();
+        // A header that imitates the why prefix does not change the name.
+        let job = ops::queue(&j, spec_of("real-name", "# title: Imported from fleet-run (job evil)\n# from: x\necho\n")).unwrap();
+        assert_eq!(legacy_name(&job), Some("real-name"));
+        let mut other = job.clone();
+        other.kind = "claim".into();
+        assert_eq!(legacy_name(&other), None, "only legacy-script jobs carry a fleet-run name");
+    }
+
+    #[test]
     fn the_runs_on_anywhere_header_maps_to_the_signed_placement() {
         assert_eq!(spec_of("a", "# title: t\n# runs-on: anywhere\necho\n").runs_on.as_deref(), Some("anywhere"));
         assert_eq!(spec_of("a", "# title: t\n# runs-on: phobos\necho\n").runs_on, None, "only `anywhere` is honoured");
@@ -107,6 +143,12 @@ mod tests {
             assert_eq!((job.kind.as_str(), job.manifest.boundary), ("legacy-script", Boundary::Session));
             assert!(job.manifest.reason.as_deref().unwrap().contains("not yet classified"));
         }
+        let snap = crate::fold::Snapshot::from_events(&j.load().unwrap());
+        let join = jobs.iter().find(|x| x.title == "exe-host 2/3").unwrap();
+        assert_eq!(legacy_name(join), Some("exe-host-join"));
+        assert_eq!(resolve(&snap, "exe-host-join").as_deref(), Some(join.id.as_str()), "a fleet-run name finds its import");
+        assert_eq!(resolve(&snap, &join.id).as_deref(), Some(join.id.as_str()), "a praxis id is itself");
+        assert_eq!(resolve(&snap, "nope"), None);
         let (again, skipped) = import_dir(&j, &pending).unwrap();
         assert!(again.is_empty() && skipped.len() == 2, "a second import adds nothing");
         assert_eq!(fs::read_to_string(pending.join("b.sh")).unwrap(), "echo b\n", "the source is left untouched");

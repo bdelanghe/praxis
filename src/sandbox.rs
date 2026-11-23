@@ -45,7 +45,9 @@ pub fn profile(m: &Manifest, home: &str, work: &Path) -> String {
 /// True when this process can run `sandbox-exec` at all (it cannot inside another sandbox, such as a
 /// nix build). Tests that need a real sandbox skip when this is false.
 pub fn available() -> bool {
-    Path::new(SANDBOX_EXEC).is_file() && Command::new(SANDBOX_EXEC).args(["-p", "(version 1)(allow default)", "/usr/bin/true"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map_or(false, |s| s.success())
+    // The probe carries a deny rule: inside nix's darwin build sandbox an allow-only profile applies,
+    // but any profile that restricts fails with "sandbox_apply: Operation not permitted".
+    Path::new(SANDBOX_EXEC).is_file() && Command::new(SANDBOX_EXEC).args(["-p", "(version 1)(allow default)(deny file-write* (subpath \"/var/empty/praxis-probe\"))", "/usr/bin/true"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map_or(false, |s| s.success())
 }
 
 #[cfg(test)]
