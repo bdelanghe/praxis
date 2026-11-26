@@ -263,13 +263,21 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
         j.append(&Event::RunRecorded { at: clock::now_iso(), run: refused_run(&job, &e.to_string()) })?;
         Err(e)
     };
-    // 1. signed? (not used up yet) 2. only then fetch the secrets 3. use the signature up 4. run.
-    let (job, intent) = match gate(j, &snap, id, ctx, false, false) {
+    // 1. signed? (not used up yet) 2. only then fetch the secrets 3. still signed and runnable? 4. use the signature up 5. run.
+    let (job, _) = match gate(j, &snap, id, ctx, false, false) {
         Ok(x) => x,
         Err(e) => return refuse(e),
     };
     let resolved = match secrets::resolve(&job, ctx.secret_source.as_ref()) {
         Ok(s) => s,
+        Err(e) => return refuse(e),
+    };
+    // Fetching secrets can wait on a 1Password prompt for as long as it is left open. What step 1 saw may no
+    // longer hold: the job may have been retired, started elsewhere, or the signature may have expired. Look again
+    // at the journal as it is now, and use the approval that passes now.
+    let snap = Snapshot::from_events(&j.load()?);
+    let (job, intent) = match gate(j, &snap, id, ctx, false, false) {
+        Ok(x) => x,
         Err(e) => return refuse(e),
     };
     if !j.consume(&intent.id)? {
@@ -555,6 +563,33 @@ mod tests {
         assert_eq!(lines, vec!["tok=***"]);
         let journal_text = fs::read_to_string(w.j.dir().join("events.jsonl")).unwrap();
         assert!(!journal_text.contains("s3cret-value"));
+    }
+
+    /// A secret source that stands for a 1Password prompt left open: while it waits, the job is retired.
+    struct RetiredWhileWaiting(Journal, String);
+    impl SecretSource for RetiredWhileWaiting {
+        fn get(&self, _item: &str) -> Result<String> {
+            retire(&self.0, &self.1, "bobby", "changed my mind").unwrap();
+            Ok("s3cret-value".into())
+        }
+    }
+
+    #[test]
+    fn a_job_retired_while_its_secrets_were_being_fetched_does_not_run() {
+        let mut w = world();
+        let mut s = spec(&w, "needs a token", "echo ran");
+        s.secrets = vec!["op-item".into()];
+        let job = queue(&w.j, s).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        w.ctx.secret_source = Box::new(RetiredWhileWaiting(Journal::open(w.j.dir()).unwrap(), job.id.clone()));
+        let mut lines = vec![];
+        let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).map(|r| r.run.summary).unwrap_err().to_string();
+        assert!(e.contains("retired") && e.contains("changed my mind"), "{e}");
+        assert!(lines.is_empty(), "the retired job printed {lines:?}");
+        assert!(!w.j.is_consumed("aabbccddeeff"), "the signature is not used up by a run that did not start");
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert_eq!(snap.state_of(&job.id), State::Retired);
+        assert!(snap.q_job_runs(&job.id, crate::fold::Page::first()).iter().all(|r| r.is_refusal()), "only the refusal is on the record");
     }
 
     #[test]
