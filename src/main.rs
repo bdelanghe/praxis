@@ -159,19 +159,22 @@ fn real_main() -> Result<()> {
             if json {
                 return print_json(&serde_json::json!({ "job": job, "state": snap.state_of(&id), "note": snap.state_note(&id), "digest": job.digest(), "runs": snap.q_job_runs(&id, Page::first()) }));
             }
-            let m = &job.manifest;
-            println!("{}\n", ops::describe(&snap, &id));
-            println!("from:      {}\nwhy:       {}\nkind:      {}\nboundary:  {}{}\nnetwork:   {}\npath:      {}\nsecrets:   {}\ninputs:    {}\neffect:    {}\nundo:      {}\ndigest:    sha256:{}\n",
-                job.asker, job.why, job.kind, m.boundary.as_str(), m.reason.as_ref().map(|r| format!("  (why: {r})")).unwrap_or_default(), if m.network { "yes" } else { "no" },
-                if m.path.is_empty() { "(the fixed session PATH)".into() } else { m.path.join(":") }, if m.secrets.is_empty() { "none".into() } else { m.secrets.join(", ") },
-                if m.inputs.is_empty() { "none".into() } else { m.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>().join(", ") }, m.effect, m.undo.as_deref().unwrap_or("(an undo script)"), job.digest());
-            if let Some(h) = &job.hands {
-                println!("hands step: {h}");
-            } else if let Some(sha) = &job.script_sha256 {
-                let bytes = j.get_blob(sha)?;
-                for (n, l) in String::from_utf8_lossy(&bytes).lines().enumerate() {
-                    println!("{:>4}  {l}", n + 1);
+            println!("{}\n", ops::visible(&ops::describe(&snap, &id)));
+            println!("{}", ops::review(job));
+            let listing = |sha: &str| -> Result<()> {
+                for (n, l) in String::from_utf8_lossy(&j.get_blob(sha)?).lines().enumerate() {
+                    println!("{:>4}  {}", n + 1, ops::visible(l));
                 }
+                Ok(())
+            };
+            if let Some(h) = &job.hands {
+                println!("hands step: {}", ops::visible(h));
+            } else if let Some(sha) = &job.script_sha256 {
+                listing(sha)?;
+            }
+            if let Some(sha) = &job.manifest.undo_script_sha256 {
+                println!("\nundo script:");
+                listing(sha)?;
             }
         }
         "run" => {
