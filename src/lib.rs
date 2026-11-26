@@ -12,6 +12,11 @@
 //! - `chitin`: argv for queueing an intent and reporting back (no shell strings).
 //! - `facto`: the graph projection and its HTTP sync.
 //! - `import`: the one-time read of fleet-run's pending jobs.
+//! - `sandbox`, `remote`: the sandbox-exec, Lima and ssh boundaries `run` launches.
+//! - `secrets`: 1Password items resolved per job and scrubbed from output.
+//! - `report`: node facts and execution reports.
+//! - `ops`: the verbs (queue, run, retire, resume) over the journal.
+//! - `nodesync`: moving jobs to a node and results back over one forced ssh command.
 
 pub mod approval;
 pub mod chitin;

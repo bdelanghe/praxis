@@ -1,5 +1,6 @@
-//! praxis: list | show <id> | run <id> | log <id> | queue | sitting | retire | resume | query | sync | import-fleet-run
-//! Every command takes --json where it prints data. Nothing here reads the caller's PATH.
+//! praxis: list | show <id> | run <id> | log <id> | queue | sitting | retire | resume | sync-node | node-serve | node
+//! | query | sync | import-fleet-run
+//! list, show, queue, node and sync-node take --json; query always prints JSON. Nothing here reads the caller's PATH.
 use anyhow::{anyhow, bail, Context, Result};
 use praxis::fold::{Page, Snapshot};
 use praxis::journal::Journal;
