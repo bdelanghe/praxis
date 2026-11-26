@@ -17,6 +17,12 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_INTERPRETER: &str = "/bin/bash";
 
+/// One line of a job's output is kept up to this many bytes; the rest of that line is dropped.
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+/// The log of one run stops growing here. The job keeps running and its lines are still counted and streamed;
+/// they are just no longer recorded (the log is held in memory, stored as a blob and synced between nodes).
+pub const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
+
 pub struct RunRequest<'a> {
     pub job: &'a Job,
     pub script: &'a [u8],
@@ -80,6 +86,34 @@ fn queue_wait_s(job: &Job) -> Option<f64> {
 /// One output line as text with secret values scrubbed out.
 fn clean(bytes: &[u8], secrets: &BTreeMap<String, String>) -> String {
     crate::secrets::scrub(String::from_utf8_lossy(bytes).trim_end_matches(['\n', '\r']), secrets)
+}
+
+/// Reads one line, through its newline, keeping at most `cap` bytes of it. The bool says the line was longer.
+/// None at the end of the input (or when it cannot be read any more).
+fn read_line_capped(r: &mut impl BufRead, cap: usize) -> Option<(Vec<u8>, bool)> {
+    let (mut line, mut cut, mut any) = (vec![], false, false);
+    loop {
+        let buf = match r.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return any.then_some((line, cut)),
+        };
+        if buf.is_empty() {
+            return any.then_some((line, cut));
+        }
+        any = true;
+        let (text, used, done) = match buf.iter().position(|b| *b == b'\n') {
+            Some(i) => (&buf[..i], i + 1, true),
+            None => (buf, buf.len(), false),
+        };
+        let room = cap - line.len();
+        cut |= text.len() > room;
+        line.extend_from_slice(&text[..text.len().min(room)]);
+        r.consume(used);
+        if done {
+            return Some((line, cut));
+        }
+    }
 }
 
 fn log_line(stream: &str, text: &str) -> Vec<u8> {
@@ -180,16 +214,16 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
         }
     };
 
-    let (tx, rx) = mpsc::channel::<(&'static str, Vec<u8>)>();
+    // Bounded: when praxis falls behind, the readers wait, the pipe fills and the job waits. Nothing piles up here.
+    let (tx, rx) = mpsc::sync_channel::<(&'static str, Vec<u8>, bool)>(256);
     let mut readers = vec![];
     for (name, pipe) in [("out", child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)), ("err", child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>))] {
         if let Some(p) = pipe {
             let tx = tx.clone();
             readers.push(std::thread::spawn(move || {
                 let mut r = BufReader::new(p);
-                let mut buf = vec![];
-                while let Ok(n) = r.read_until(b'\n', &mut buf) {
-                    if n == 0 || tx.send((name, std::mem::take(&mut buf))).is_err() {
+                while let Some((line, cut)) = read_line_capped(&mut r, MAX_LINE_BYTES) {
+                    if tx.send((name, line, cut)).is_err() {
                         break;
                     }
                 }
@@ -210,18 +244,37 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     let mut last_proc = started.checked_sub(Duration::from_secs(1)).unwrap_or(started);
     let mut last_sys = Instant::now();
     let (mut first_out, mut last_event, mut max_gap) = (None::<Instant>, started, 0.0f64);
+    let mut log_full = false;
+    let longest_secret = req.secrets.values().map(String::len).max().unwrap_or(0);
+    let log_note = log_line("err", &format!("[praxis: the log stops here, at {} MiB; the job's later output was not recorded]", MAX_LOG_BYTES >> 20));
+    let mut take = |stream: &'static str, bytes: Vec<u8>, cut: bool| {
+        lines += 1;
+        let now = Instant::now();
+        max_gap = max_gap.max(now.duration_since(last_event).as_secs_f64());
+        last_event = now;
+        first_out.get_or_insert(now);
+        let mut text = clean(&bytes, req.secrets);
+        if cut {
+            // The cut may fall inside a secret, and part of a secret is not scrubbed: drop a secret's length from the end.
+            let keep = text.chars().count().saturating_sub(longest_secret);
+            text = text.chars().take(keep).collect();
+            text.push_str(&format!(" [praxis: line cut at {MAX_LINE_BYTES} bytes]"));
+        }
+        on_line(stream, &text);
+        if log_full {
+            return;
+        }
+        let entry = log_line(stream, &text);
+        if log.len() + entry.len() + log_note.len() > MAX_LOG_BYTES {
+            log_full = true;
+            log.extend_from_slice(&log_note);
+        } else {
+            log.extend(entry);
+        }
+    };
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok((stream, bytes)) => {
-                lines += 1;
-                let now = Instant::now();
-                max_gap = max_gap.max(now.duration_since(last_event).as_secs_f64());
-                last_event = now;
-                first_out.get_or_insert(now);
-                let text = clean(&bytes, req.secrets);
-                on_line(stream, &text);
-                log.extend(log_line(stream, &text));
-            }
+            Ok((stream, bytes, cut)) => take(stream, bytes, cut),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(20)),
         }
@@ -256,15 +309,8 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
             }
         }
     }
-    while let Ok((stream, bytes)) = rx.try_recv() {
-        lines += 1;
-        let now = Instant::now();
-        max_gap = max_gap.max(now.duration_since(last_event).as_secs_f64());
-        last_event = now;
-        first_out.get_or_insert(now);
-        let text = clean(&bytes, req.secrets);
-        on_line(stream, &text);
-        log.extend(log_line(stream, &text));
+    while let Ok((stream, bytes, cut)) = rx.try_recv() {
+        take(stream, bytes, cut);
     }
     cleanup();
     // The silence between the last output and the end counts too.
@@ -276,7 +322,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     let run_report = report::build_report(&rid, &timing, acc.as_ref(), if acc.is_some() { report::mem_total_mb() } else { None });
     let status = status.expect("loop exits only after the child exited");
     let (exit, signal) = (status.code(), status.signal());
-    let nothing = if lines == 0 { " (no output at all)" } else { "" };
+    let nothing = if lines == 0 { " (no output at all)".to_string() } else if log_full { format!(" (log stopped at {} MiB)", MAX_LOG_BYTES >> 20) } else { String::new() };
     let summary = if timed_out {
         format!("timed out after {}s and was killed; {lines} lines of output{nothing}", m.timeout_secs)
     } else if let Some(s) = signal {
@@ -553,6 +599,46 @@ mod tests {
         let o = go(&t, &job, &bytes, &caller, &BTreeMap::new()).unwrap();
         assert!(o.run.summary.starts_with("timed out after 1s"), "{}", o.run.summary);
         assert!(!o.run.succeeded());
+    }
+
+    #[test]
+    fn a_job_that_prints_without_end_cannot_grow_the_log_without_bound() {
+        // 9000 lines of 1000 characters: more than MAX_LOG_BYTES once logged.
+        let script = "x=aaaaaaaaaa; x=$x$x$x$x$x$x$x$x$x$x; x=$x$x$x$x$x$x$x$x$x$x\ni=0; while [ $i -lt 9000 ]; do echo $x; i=$((i+1)); done\necho the-end";
+        let (t, job, bytes, caller) = setup(script, &[]);
+        let work = t.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let mut streamed = 0u64;
+        let mut last = String::new();
+        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, secrets: &BTreeMap::new() }, &mut |_, l| {
+            streamed += 1;
+            last = l.to_string();
+        })
+        .unwrap();
+        assert_eq!(o.run.exit, Some(0), "the job is not killed for being loud: {}", o.run.summary);
+        assert!(o.log.len() <= MAX_LOG_BYTES, "the log is {} bytes, the limit is {MAX_LOG_BYTES}", o.log.len());
+        assert_eq!(o.run.output_bytes, o.log.len() as u64);
+        assert_eq!((streamed, last.as_str()), (9001, "the-end"), "every line is still streamed to whoever is watching");
+        assert!(o.run.summary.contains("9001 lines of output") && o.run.summary.contains("log stopped at"), "{}", o.run.summary);
+        let tail = String::from_utf8_lossy(&o.log[o.log.len() - 300..]).to_string();
+        assert!(tail.contains("[praxis: the log stops here"), "the log says where it stops: {tail}");
+        assert!(o.log.split(|b| *b == b'\n').filter(|l| !l.is_empty()).all(|l| serde_json::from_slice::<serde_json::Value>(l).is_ok()), "still whole NDJSON lines");
+    }
+
+    #[test]
+    fn a_very_long_line_is_cut_and_a_secret_split_by_the_cut_does_not_leak() {
+        // 2^16 characters less five, then the secret: the cut at MAX_LINE_BYTES falls inside the secret.
+        assert_eq!(MAX_LINE_BYTES, 1 << 16, "the script below builds its line for this limit");
+        let (t, job, bytes, caller) = secret_job("x=a; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do x=$x$x; done\necho \"${x%?????}$PRAXIS_SECRET_OP_ITEM and more\"\necho short");
+        let secrets: BTreeMap<String, String> = [("op-item".to_string(), "s3cret-value".to_string())].into();
+        let o = go_with_secrets(&t, &job, &bytes, &caller, &secrets).unwrap();
+        assert_eq!(o.run.exit, Some(0), "{}", o.run.summary);
+        let lines: Vec<String> = String::from_utf8_lossy(&o.log).lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["line"].as_str().unwrap().to_string()).collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].len() <= MAX_LINE_BYTES + 100, "the long line was kept whole: {} bytes", lines[0].len());
+        assert!(lines[0].ends_with("bytes]") && lines[0].contains("[praxis: line cut at"), "the cut is marked: ...{}", &lines[0][lines[0].len() - 60..]);
+        assert!(!lines[0].contains("s3c"), "the half of the secret before the cut is not left in the log");
+        assert_eq!(lines[1], "short", "the next line is read normally");
     }
 
     #[test]
