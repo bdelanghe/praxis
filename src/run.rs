@@ -486,6 +486,20 @@ mod tests {
     }
 
     #[test]
+    fn a_multi_line_secret_is_scrubbed_from_every_line_it_prints() {
+        // A key file is the usual multi-line secret; output is scrubbed line by line, so the whole value never matches.
+        let (t, job, bytes, caller) = secret_job("printf '%s\\n' \"$PRAXIS_SECRET_OP_ITEM\"");
+        let key = "-----BEGIN KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nbm90LWEtcmVhbC1rZXktanVzdC1ieXRlcw\n-----END KEY-----";
+        let secrets: BTreeMap<String, String> = [("op-item".to_string(), key.to_string())].into();
+        let o = go_with_secrets(&t, &job, &bytes, &caller, &secrets).unwrap();
+        assert!(o.run.succeeded(), "{}", o.run.summary);
+        let log = String::from_utf8_lossy(&o.log).to_string();
+        for part in key.lines() {
+            assert!(!log.contains(part), "{part:?} leaked into the log: {log}");
+        }
+    }
+
+    #[test]
     fn a_secret_reaches_the_job_as_one_variable_and_is_scrubbed_from_output_and_the_run() {
         let (t, job, bytes, caller) = secret_job("echo \"got=$PRAXIS_SECRET_OP_ITEM\"; echo \"again $PRAXIS_SECRET_OP_ITEM\" >&2; test -n \"$PRAXIS_SECRET_OP_ITEM\" && echo present");
         let secrets: BTreeMap<String, String> = [("op-item".to_string(), "s3cret-value".to_string())].into();
