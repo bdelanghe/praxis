@@ -9,7 +9,7 @@ use anyhow::{anyhow, bail, Result};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -75,6 +75,18 @@ pub fn preflight(req: &RunRequest) -> Result<()> {
 /// Seconds between the job being queued and now, when its created_at parses.
 fn queue_wait_s(job: &Job) -> Option<f64> {
     clock::parse_iso(&job.created_at).map(|c| clock::now_secs().saturating_sub(c) as f64)
+}
+
+/// SIGKILL to the job's whole process group (the child leads it; see `process_group(0)` in `execute`).
+fn kill_group(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    // SAFETY: kill(2) takes plain integers and touches no memory of ours.
+    unsafe {
+        kill(-(pid as i32), SIGKILL);
+    }
 }
 
 /// One output line as text with secret values scrubbed out.
@@ -151,7 +163,8 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
         Ok((c, None))
     };
     let spawned = built.and_then(|(mut cmd, payload)| {
-        cmd.current_dir(cwd).stdin(if payload.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Its own process group, so a timeout can kill everything the job started, not just its shell.
+        cmd.process_group(0).current_dir(cwd).stdin(if payload.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn()?;
         if let (Some(p), Some(mut si)) = (payload, child.stdin.take()) {
             // Written from its own thread so a big script cannot block on a full pipe; closing it ends `bash -s`.
@@ -232,7 +245,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
             } else {
                 if started.elapsed() > deadline && !timed_out {
                     timed_out = true;
-                    child.kill().ok();
+                    kill_group(child.id());
                 }
                 if let Some(a) = acc.as_mut() {
                     if last_proc.elapsed() >= Duration::from_secs(1) {
@@ -553,6 +566,17 @@ mod tests {
         let o = go(&t, &job, &bytes, &caller, &BTreeMap::new()).unwrap();
         assert!(o.run.summary.starts_with("timed out after 1s"), "{}", o.run.summary);
         assert!(!o.run.succeeded());
+    }
+
+    #[test]
+    fn a_timeout_kills_what_the_job_started_too() {
+        // The subshell is a child of the job's shell; killing only the shell would leave it to do its work.
+        let (t, mut job, bytes, caller) = setup("(sleep 3; echo late > \"$HOME/late\")", &[("sleep", "exec /bin/sleep \"$@\"")]);
+        job.manifest.timeout_secs = 1;
+        let o = go(&t, &job, &bytes, &caller, &BTreeMap::new()).unwrap();
+        assert!(o.run.summary.starts_with("timed out after 1s"), "{}", o.run.summary);
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!t.path().join("late").exists(), "a timed-out job's subshell kept running and did its work");
     }
 
     #[test]
