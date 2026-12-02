@@ -57,7 +57,18 @@ pub fn queue_argv(job: &Job, to: &str) -> Vec<String> {
     a.extend(["--ask".into(), flat(&format!("Run: {}", job.title), 200)]);
     a.extend(["--why".into(), flat(&job.why, 400)]);
     a.extend(["--effect".into(), flat(&format!("{} (runs at boundary {})", m.effect, m.boundary.as_str()), 400)]);
-    a.extend(["--undo".into(), flat(m.undo.as_deref().unwrap_or("see the undo script in the review"), 400)]);
+    // chitin's brief takes undo as yes|no|partly plus how (src/pending.ts Brief, how <= 200). A declared undo script is a
+    // real undo (yes; running it is its own signed job). Free text is the queuer's own words, which praxis cannot grade,
+    // so it is `partly` with the text as the how: never a claim stronger than what was declared.
+    let (can, how) = match (&m.undo_script_sha256, &m.undo) {
+        (Some(_), t) => ("yes", t.clone().unwrap_or_else(|| "run the undo script shown in the review (a new signed job)".into())),
+        (None, Some(t)) => ("partly", t.clone()),
+        (None, None) => ("no", String::new()),
+    };
+    a.extend(["--undo".into(), can.into()]);
+    if !how.is_empty() {
+        a.extend(["--undo-how".into(), flat(&how, 200)]);
+    }
     a.push(to.to_string());
     a.push(intent_text(job));
     a
@@ -160,7 +171,11 @@ mod tests {
         let at = |flag: &str| q[q.iter().position(|a| a == flag).unwrap() + 1].clone();
         assert_eq!(at("--ask"), "Run: job 0123456789ab");
         assert!(at("--effect").starts_with("e (runs at boundary none)"));
-        assert_eq!(at("--undo"), "u");
+        assert_eq!((at("--undo"), at("--undo-how")), ("partly".to_string(), "u".to_string()), "chitin takes yes|no|partly; free text is the how");
+        let mut scripted = j.clone();
+        scripted.manifest.undo_script_sha256 = Some("cc".repeat(32));
+        let q = queue_argv(&scripted, "praxis");
+        assert_eq!(q[q.iter().position(|a| a == "--undo").unwrap() + 1], "yes");
         assert_eq!(queue_env(&j), vec![("CHITIN_TITLE".to_string(), "seat-a".to_string())]);
     }
 

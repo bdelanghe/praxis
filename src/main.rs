@@ -37,7 +37,7 @@ const USAGE: &str = "usage:
 env: PRAXIS_NODE (this machine's node id, recorded on reports), PRAXIS_STATE (default ~/.local/state/praxis), PRAXIS_CHITIN_JOBS (default ~/.local/state/chitin/jobs), FACTO_URL, PRAXIS_CHITIN,
      PRAXIS_CHITIN_TO (approval recipient, default approvals), PRAXIS_CHITIN_TITLE (report sender, default praxis),
      PRAXIS_CHITIN_INBOX (default <chitin state>/inbox/<recipient>.jsonl),
-     PRAXIS_APPROVE_BASE (sign page host, default https://basis.tail556f5b.ts.net), PRAXIS_NOTIFIER (default terminal-notifier)";
+     PRAXIS_APPROVE_BASE (sign page host, default https://basis.tail556f5b.ts.net), PRAXIS_NOTIFIER (default chitin notify, as PRAXIS_CHITIN_TITLE)";
 
 fn opt(a: &mut Vec<String>, name: &str) -> Result<Option<String>> {
     match a.iter().position(|x| x == name) {
@@ -85,11 +85,12 @@ fn chitin_inbox(home: &str) -> PathBuf {
         st.join("inbox").join(format!("{}.jsonl", chitin::recipient()))
     })
 }
-/// The notification poster: PRAXIS_NOTIFIER (absolute), else terminal-notifier from praxis's fixed tool dirs.
+/// The doorbell: chitin (`chitin notify`, as praxis's seat) from praxis's fixed tool dirs; PRAXIS_NOTIFIER (absolute)
+/// names a chitin binary instead. No ad-hoc macOS banners: Bobby's alerts go through chitin (2026-10-17).
 fn notifier(home: &str) -> Option<PathBuf> {
     match std::env::var("PRAXIS_NOTIFIER") {
         Ok(p) if p.starts_with('/') => Some(PathBuf::from(p)),
-        _ => chitin::resolve_tool("terminal-notifier", home),
+        _ => chitin::resolve_tool("chitin", home),
     }
 }
 /// A praxis job id, or a fleet-run name an import recorded (import::resolve). Anything else is passed
@@ -250,7 +251,7 @@ fn real_main() -> Result<()> {
                         }
                     }
                     None if !warned => {
-                        eprintln!("runner: no terminal-notifier (set PRAXIS_NOTIFIER); jobs still run once signed");
+                        eprintln!("runner: no notifier (chitin not found; set PRAXIS_NOTIFIER); jobs still run once signed");
                         warned = true;
                     }
                     None => {}

@@ -24,7 +24,7 @@
           default = praxis;
         });
 
-      # The runner as a home-manager service: `praxis runner` with terminal-notifier for the sign-me notification.
+      # The runner as a home-manager service: `praxis runner`, with chitin's doorbell for the sign-me notification.
       # A plain launchd agent by default; a host with a process supervisor (home's Bounded Services) sets
       # `launchd = false` and runs `config.services.praxis.runner.argv` itself.
       homeManagerModules.default = { config, lib, pkgs, ... }:
@@ -35,7 +35,9 @@
             HOME = config.home.homeDirectory;
             PRAXIS_STATE = state;
             PRAXIS_NODE = cfg.node;
-            PRAXIS_NOTIFIER = "${pkgs.terminal-notifier}/bin/terminal-notifier";
+            # The sign-me doorbell is `chitin notify` as praxis's own seat (PRAXIS_NOTIFIER unset: chitin from the tool dirs).
+            # That seat must be declared with a key; a host declares it next to this service.
+            PRAXIS_CHITIN_TITLE = cfg.seat;
             CHITIN_STATE_DIR = "${config.xdg.stateHome}/chitin";
             XDG_CONFIG_HOME = config.xdg.configHome;
           } // lib.optionalAttrs (cfg.chitin != null) { PRAXIS_CHITIN = cfg.chitin; };
@@ -46,6 +48,7 @@
             package = lib.mkOption { type = lib.types.package; default = self.packages.${pkgs.system}.praxis; };
             node = lib.mkOption { type = lib.types.str; description = "This machine's node id (the tailnet name), recorded on every run."; };
             chitin = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Absolute path to chitin; null searches praxis's fixed tool dirs."; };
+            seat = lib.mkOption { type = lib.types.str; default = "praxis"; description = "praxis's chitin seat: sender of the sign-me doorbell and of run reports. Must be declared with a key."; };
             launchd = lib.mkOption { type = lib.types.bool; default = true; description = "Run the runner as its own launchd agent."; };
             runner.argv = lib.mkOption { type = lib.types.listOf lib.types.str; readOnly = true; default = [ "${cfg.package}/bin/praxis" "runner" ]; };
             runner.env = lib.mkOption { type = lib.types.attrsOf lib.types.str; readOnly = true; default = env; };

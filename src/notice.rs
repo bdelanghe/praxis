@@ -1,13 +1,13 @@
-//! The macOS notification that asks Bobby to sign a job: "a notification, a click and a launch" (Bobby 2026-11-25).
+//! The notification that asks Bobby to sign a job: "a notification, a click and a launch" (Bobby 2026-11-25).
 //!
 //! `praxis queue` writes one notice per job (`$PRAXIS_STATE/notices/<job>.json`: the job, its title, its asker and the
 //! sign-page link for the chitin intent). The runner, a launchd agent with no window, posts each notice through
-//! terminal-notifier and marks it shown. Posting a notification takes no focus and types nothing. Bobby's click opens
+//! chitin's doorbell (`chitin notify`, as praxis's own seat) and marks it shown. Bobby's surfaces (Allie's feed, push) show
+//! it; no ad-hoc macOS banner (Bobby 2026-10-17: one channel, chitin). Posting takes no focus and types nothing. Bobby's click opens
 //! the passkey sign page in his browser: that is his own act, and the only thing the click does. Nothing runs on the
 //! click; the job runs when his signed approval reaches praxis's chitin inbox.
 //!
-//! argv only, no shell; no `-activate` or `-sender` (either would make a click raise some other app). The notice
-//! carries ids and the title, never the script or a secret.
+//! argv only, no shell. The notice carries ids and the title, never the script or a secret.
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -67,33 +67,39 @@ fn one_line(s: &str, max: usize) -> String {
     if t.chars().count() <= max { t } else { format!("{}…", t.chars().take(max - 1).collect::<String>()) }
 }
 
-/// terminal-notifier's arguments. The message is prefixed so it can never start with `-` or `[` (which
-/// terminal-notifier would read as an option or a list).
-pub fn argv(n: &Notice) -> Vec<String> {
+/// chitin's doorbell (the default poster): `chitin notify <title> --as <praxis seat> --body .. --url .. --severity attention
+/// --dedupe praxis-<job>`. It reaches Bobby's own surfaces (Allie's feed, push) with the sign page as the deep link.
+/// chitin refuses it unless `as_seat` is a declared seat with a key (socket-only identity cannot publish).
+pub fn chitin_argv(n: &Notice, as_seat: &str) -> Vec<String> {
     vec![
-        "-title".into(),
+        "notify".into(),
         "Praxis: sign to run".into(),
-        "-subtitle".into(),
-        one_line(&format!("from {}", n.asker), 80),
-        "-message".into(),
-        one_line(&format!("Job: {}", n.title), 200),
-        "-open".into(),
+        "--as".into(),
+        as_seat.into(),
+        "--body".into(),
+        one_line(&format!("Job: {} (from {})", n.title, n.asker), 200),
+        "--url".into(),
         n.url.clone(),
-        "-group".into(),
+        "--severity".into(),
+        "attention".into(),
+        "--dedupe".into(),
         format!("praxis-{}", n.job),
     ]
 }
 
-/// Posts every pending notice with `notifier` and marks each one shown (`.shown`). Returns (job, outcome).
+/// Posts every pending notice with `notifier` (chitin, or a stand-in in tests) and marks each one shown (`.shown`). Returns (job, outcome).
 pub fn show_all(dir: &Path, notifier: &Path) -> Vec<(String, Result<()>)> {
     pending(dir)
         .into_iter()
         .map(|(p, n)| {
             let r = (|| {
                 let mut c = Command::new(notifier);
-                c.args(argv(&n)).env_clear().stdin(Stdio::null());
-                if let Ok(h) = std::env::var("HOME") {
-                    c.env("HOME", h);
+                c.args(chitin_argv(&n, &crate::chitin::title())).env_clear().stdin(Stdio::null());
+                // Only what a poster needs to find its own config and state; chitin reads its seat key from these.
+                for k in ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "CHITIN_STATE_DIR"] {
+                    if let Ok(v) = std::env::var(k) {
+                        c.env(k, v);
+                    }
                 }
                 let out = c.output().with_context(|| format!("start {}", notifier.display()))?;
                 if !out.status.success() {
@@ -117,13 +123,14 @@ mod tests {
     }
 
     #[test]
-    fn argv_opens_only_the_sign_page_and_never_activates_another_app() {
-        let a = argv(&n("0123456789ab"));
+    fn chitin_is_the_doorbell_with_the_sign_page_as_its_link() {
+        let a = chitin_argv(&n("0123456789ab"), "praxis");
         let at = |f: &str| a[a.iter().position(|x| x == f).unwrap() + 1].clone();
-        assert_eq!(at("-open"), "https://basis.example/approve/3de5a1304cc4");
-        assert_eq!(at("-message"), "Job: -rf [list] line two", "one line, and it cannot start with - or [");
-        assert_eq!(at("-group"), "praxis-0123456789ab");
-        assert!(!a.iter().any(|x| x == "-activate" || x == "-sender" || x == "-execute"));
+        assert_eq!(&a[..2], ["notify", "Praxis: sign to run"]);
+        assert_eq!(at("--url"), "https://basis.example/approve/3de5a1304cc4");
+        assert_eq!(at("--dedupe"), "praxis-0123456789ab");
+        assert_eq!(at("--body"), "Job: -rf [list] line two (from seat-a)");
+        assert_eq!(at("--as"), "praxis");
     }
 
     #[test]
@@ -142,14 +149,14 @@ mod tests {
         enqueue(&notices, &n("aaaaaaaaaaaa")).unwrap();
         std::fs::write(notices.join("junk.json"), "nope").unwrap();
         let log = d.path().join("log");
-        let fake = d.path().join("terminal-notifier");
+        let fake = d.path().join("chitin");
         std::fs::write(&fake, format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s|' \"$a\"; done >> {}\necho >> {}\n", log.display(), log.display())).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let out = show_all(&notices, &fake);
         assert_eq!(out.iter().map(|(j, r)| (j.as_str(), r.is_ok())).collect::<Vec<_>>(), [("aaaaaaaaaaaa", true), ("bbbbbbbbbbbb", true)]);
         let posted = std::fs::read_to_string(&log).unwrap();
         assert_eq!(posted.lines().count(), 2);
-        assert!(posted.contains("-open|https://basis.example/approve/3de5a1304cc4|"));
+        assert!(posted.contains("--url|https://basis.example/approve/3de5a1304cc4|"));
         assert!(show_all(&notices, &fake).is_empty(), "a shown notice is not posted again");
         assert!(notices.join("junk.json").exists(), "junk is left alone");
     }
@@ -158,7 +165,7 @@ mod tests {
     fn a_failed_post_stays_pending() {
         let d = tempfile::tempdir().unwrap();
         enqueue(d.path(), &n("aaaaaaaaaaaa")).unwrap();
-        let out = show_all(d.path(), Path::new("/definitely/not/terminal-notifier"));
+        let out = show_all(d.path(), Path::new("/definitely/not/chitin"));
         assert!(out[0].1.is_err());
         assert_eq!(pending(d.path()).len(), 1);
     }
