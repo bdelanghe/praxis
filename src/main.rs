@@ -21,6 +21,7 @@ const USAGE: &str = "usage:
         [--require-os macos|linux] [--require-arch aarch64|x86_64] [--require-mem-gb N] [--require-gui]
         [--require-capability C]... [--max-cost N] [--data-in BYTES] [--data-out BYTES]
         [--timeout SECS] [--sitting ID --ord N] [--hands TEXT] [--no-chitin] (<script-file> | -)
+  praxis runner [--once] [--interval SECS] [--report]   the agent: post sign-me notifications, run signed jobs
   praxis sitting new --title T --asker SEAT
   praxis retire <id> --reason R [--by WHO]
   praxis resume <id>                           Bobby did what a hands step asked
@@ -33,7 +34,10 @@ const USAGE: &str = "usage:
   praxis sync [--facto URL]                    project the journal into facto (graph praxis)
   praxis import-fleet-run [DIR]                read fleet-run's pending jobs (again is a no-op per script)
         show, run and log also take the fleet-run name of an imported job
-env: PRAXIS_NODE (this machine's node id, recorded on reports), PRAXIS_STATE (default ~/.local/state/praxis), PRAXIS_CHITIN_JOBS (default ~/.local/state/chitin/jobs), FACTO_URL, PRAXIS_CHITIN";
+env: PRAXIS_NODE (this machine's node id, recorded on reports), PRAXIS_STATE (default ~/.local/state/praxis), PRAXIS_CHITIN_JOBS (default ~/.local/state/chitin/jobs), FACTO_URL, PRAXIS_CHITIN,
+     PRAXIS_CHITIN_TO (approval recipient, default approvals), PRAXIS_CHITIN_TITLE (report sender, default praxis),
+     PRAXIS_CHITIN_INBOX (default <chitin state>/inbox/<recipient>.jsonl),
+     PRAXIS_APPROVE_BASE (sign page host, default https://basis.tail556f5b.ts.net), PRAXIS_NOTIFIER (default terminal-notifier)";
 
 fn opt(a: &mut Vec<String>, name: &str) -> Result<Option<String>> {
     match a.iter().position(|x| x == name) {
@@ -68,9 +72,25 @@ fn flag(a: &mut Vec<String>, name: &str) -> bool {
 fn home() -> Result<String> {
     std::env::var("HOME").map_err(|_| anyhow!("HOME is not set"))
 }
+fn state_dir() -> Result<PathBuf> {
+    std::env::var("PRAXIS_STATE").map(PathBuf::from).or_else(|_| home().map(|h| PathBuf::from(h).join(".local/state/praxis")))
+}
 fn journal() -> Result<Journal> {
-    let dir = std::env::var("PRAXIS_STATE").map(PathBuf::from).or_else(|_| home().map(|h| PathBuf::from(h).join(".local/state/praxis")))?;
-    Journal::open(dir)
+    Journal::open(state_dir()?)
+}
+/// The inbox approvals land in: PRAXIS_CHITIN_INBOX, else `<chitin state>/inbox/<recipient>.jsonl`.
+fn chitin_inbox(home: &str) -> PathBuf {
+    std::env::var("PRAXIS_CHITIN_INBOX").map(PathBuf::from).unwrap_or_else(|_| {
+        let st = std::env::var("CHITIN_STATE_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(home).join(".local/state/chitin"));
+        st.join("inbox").join(format!("{}.jsonl", chitin::recipient()))
+    })
+}
+/// The notification poster: PRAXIS_NOTIFIER (absolute), else terminal-notifier from praxis's fixed tool dirs.
+fn notifier(home: &str) -> Option<PathBuf> {
+    match std::env::var("PRAXIS_NOTIFIER") {
+        Ok(p) if p.starts_with('/') => Some(PathBuf::from(p)),
+        _ => chitin::resolve_tool("terminal-notifier", home),
+    }
 }
 /// A praxis job id, or a fleet-run name an import recorded (import::resolve). Anything else is passed
 /// through unchanged, so a sitting id or an unknown id gets the command's own answer.
@@ -92,6 +112,7 @@ fn ctx(inputs: BTreeMap<String, String>, report: bool) -> Result<RunCtx> {
         secret_source,
         node_id: std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into()),
         chitin_jobs_dir: std::env::var("PRAXIS_CHITIN_JOBS").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(&home).join(".local/state/chitin/jobs")),
+        chitin_inbox: Some(chitin_inbox(&home)),
         home,
         caller_env: caller_env(),
         inputs,
@@ -208,6 +229,45 @@ fn real_main() -> Result<()> {
                 }
             }
         }
+        "runner" => {
+            // The launchd agent: post pending sign-me notices, then run every job whose signed approval has arrived.
+            // No window, no terminal, nothing typed. The interval is a local file check, not a network poll.
+            let once = flag(&mut a, "--once");
+            // Off by default: a report is a say from praxis's own seat, which home does not declare yet.
+            let report = flag(&mut a, "--report");
+            let interval = opt(&mut a, "--interval")?.map(|s| s.parse::<u64>()).transpose()?.unwrap_or(5).max(1);
+            let home = home()?;
+            let notices = praxis::notice::dir(&state_dir()?);
+            let mut warned = false;
+            loop {
+                match notifier(&home) {
+                    Some(n) => {
+                        for (job, r) in praxis::notice::show_all(&notices, &n) {
+                            match r {
+                                Ok(()) => eprintln!("runner: notified Bobby to sign job {job}"),
+                                Err(e) => eprintln!("runner: could not notify for job {job}: {e:#}"),
+                            }
+                        }
+                    }
+                    None if !warned => {
+                        eprintln!("runner: no terminal-notifier (set PRAXIS_NOTIFIER); jobs still run once signed");
+                        warned = true;
+                    }
+                    None => {}
+                }
+                let j = journal()?;
+                for (id, r) in ops::drain(&j, &ctx(BTreeMap::new(), report)?, &mut |stream, line| eprintln!("job: {stream}: {line}"))? {
+                    match r {
+                        Ok(r) => eprintln!("runner: job {id}: {}{}", r.run.summary, r.report.err().map(|e| format!(" (report not sent: {e})")).unwrap_or_default()),
+                        Err(e) => eprintln!("runner: job {id} refused: {e:#}"),
+                    }
+                }
+                if once {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_secs(interval));
+            }
+        }
         "queue" => {
             let mut s = QueueSpec::default();
             let need = |v: Option<String>, n: &str| v.ok_or_else(|| anyhow!("--{n} is required"));
@@ -279,7 +339,21 @@ fn real_main() -> Result<()> {
             let job = ops::queue(&j, s)?;
             // The job is journaled first; asking chitin for Bobby's signature may fail without losing it.
             let signing = if no_chitin { "not asked for a signature (--no-chitin)".to_string() } else {
-                match chitin::queue_intent(&home()?, &job) { Ok(o) => format!("signature requested over chitin ({o})"), Err(e) => format!("queued, but chitin did not take the signature request: {e}") }
+                match chitin::queue_intent(&home()?, &job) {
+                    Ok(o) => match chitin::queued_id(&o) {
+                        // The runner posts the notification; a sandboxed agent calling queue may not reach the desktop.
+                        Some(intent) => {
+                            let url = chitin::approve_url(&intent);
+                            let n = praxis::notice::Notice { job: job.id.clone(), title: job.title.clone(), asker: job.asker.clone(), url: url.clone() };
+                            match praxis::notice::enqueue(&praxis::notice::dir(&state_dir()?), &n) {
+                                Ok(()) => format!("signature requested over chitin ({o}); sign page {url}; the runner posts the notification"),
+                                Err(e) => format!("signature requested over chitin ({o}); sign page {url}; no notification ({e})"),
+                            }
+                        }
+                        None => format!("signature requested over chitin ({o}); no intent id in the receipt, so no notification"),
+                    },
+                    Err(e) => format!("queued, but chitin did not take the signature request: {e}"),
+                }
             };
             if json {
                 return print_json(&serde_json::json!({ "id": job.id, "link": praxis::fold::job_link(&job.id), "digest": job.digest(), "signing": signing }));

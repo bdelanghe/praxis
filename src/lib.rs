@@ -12,6 +12,7 @@
 //! - `chitin`: argv for queueing an intent and reporting back (no shell strings).
 //! - `facto`: the graph projection and its HTTP sync.
 //! - `import`: the one-time read of fleet-run's pending jobs.
+//! - `notice`: the macOS notification that asks Bobby to sign a job (posted by the runner).
 
 pub mod approval;
 pub mod chitin;
@@ -24,6 +25,7 @@ pub mod import;
 pub mod journal;
 pub mod model;
 pub mod nodesync;
+pub mod notice;
 pub mod ops;
 pub mod remote;
 pub mod report;

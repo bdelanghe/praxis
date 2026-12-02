@@ -112,6 +112,30 @@ pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
     v
 }
 
+/// Reads the approvals delivered to praxis's own chitin inbox (`$STATE/chitin/inbox/<title>.jsonl`, one message per
+/// line). The installed chitin keeps no signed-jobs store: approving a queued intent (passkey on the Basis sign page, or
+/// Touch ID through `chitin approve`) SENDS it, signed as the signer, to its recipient; the router verifies the signature
+/// and the recipient's `chitin inbox serve` appends it here. Only lines `from` the signer count, and the line's `ts` is
+/// the signing time. Trust is the same as the jobs dir: a file this uid can write. Junk lines are skipped, never trusted.
+pub fn find_inbox_intents(inbox: &Path, signer: &str, job_id: &str) -> Vec<Intent> {
+    let Ok(body) = std::fs::read_to_string(inbox) else { return vec![] };
+    let mut v: Vec<Intent> = body
+        .lines()
+        .filter_map(|l| {
+            let j: Value = serde_json::from_str(l).ok()?;
+            // A relayed record (`via`, a bridge hop) is not the signer's own frame here: refused, as home's approvals ledger does.
+            if j.get("from")?.as_str()? != signer || j.get("via").map_or(false, |v| !v.is_null()) {
+                return None;
+            }
+            let text = j.get("text")?.as_str()?.to_string();
+            field(&text, "praxis-job").filter(|id| *id == job_id)?;
+            Some(Intent { id: j.get("msg_id")?.as_str()?.to_string(), signed_at: clock::parse_iso(j.get("ts")?.as_str()?)?, verifier: format!("chitin-inbox:{signer}"), closed: false, text })
+        })
+        .collect();
+    v.sort_by(|a, b| b.signed_at.cmp(&a.signed_at).then(a.id.cmp(&b.id)));
+    v
+}
+
 /// The approval a run would use, without using it up. Err is the newest intent's refusal.
 pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, now: u64) -> Result<Intent, Refusal> {
     let mut first_err = None;
@@ -230,5 +254,28 @@ mod tests {
         assert_eq!(v.len(), 1);
         assert_eq!((v[0].id.as_str(), v[0].signed_at, v[0].verifier.as_str(), v[0].closed), ("aabbccddeeff", 1_794_074_887, "webauthn", false));
         assert!(find_intents(&d.path().join("missing"), "0123456789ab").is_empty());
+    }
+
+    #[test]
+    fn reads_the_inbox_and_counts_only_the_signer() {
+        let d = tempfile::tempdir().unwrap();
+        let j = job("0123456789ab", "t", None, false);
+        let line = |from: &str, id: &str, ts: &str, text: &str| serde_json::json!({"ts":ts,"msg_id":id,"from":from,"to":"praxis","text":text}).to_string();
+        let body = [
+            line("bobby", "m-old", "2026-11-07T18:00:00.000Z", &intent_text(&j)),
+            "not json".to_string(),
+            line("seat-a", "m-forged", "2026-11-07T18:09:00.000Z", &intent_text(&j)),
+            line("bobby", "m-other", "2026-11-07T18:09:30.000Z", "praxis-job: ffffffffffff"),
+            serde_json::json!({"ts":"2026-11-07T18:09:40.000Z","msg_id":"m-relayed","from":"bobby","via":"orthrus","to":"praxis","text":intent_text(&j)}).to_string(),
+            line("bobby", "m-new", "2026-11-07T18:08:07.165Z", &intent_text(&j)),
+        ]
+        .join("\n");
+        let f = d.path().join("praxis.jsonl");
+        fs::write(&f, body).unwrap();
+        let v = find_inbox_intents(&f, "bobby", "0123456789ab");
+        assert_eq!(v.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["m-new", "m-old"], "newest first; another sender, another job and a relayed frame are not approvals");
+        assert_eq!((v[0].signed_at, v[0].verifier.as_str(), v[0].closed), (1_794_074_887, "chitin-inbox:bobby", false));
+        assert_eq!(verify(&j, &v[0], 1_794_074_887 + 60, false), Ok(()));
+        assert!(find_inbox_intents(&d.path().join("missing.jsonl"), "bobby", "0123456789ab").is_empty());
     }
 }

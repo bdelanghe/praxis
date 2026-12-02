@@ -162,6 +162,8 @@ pub struct RunCtx {
     pub caller_env: BTreeMap<String, String>,
     pub inputs: BTreeMap<String, String>,
     pub chitin_jobs_dir: PathBuf,
+    /// praxis's own chitin inbox, where approved intents are delivered (approval::find_inbox_intents). None: not read.
+    pub chitin_inbox: Option<PathBuf>,
     pub interpreter: String,
     pub report: bool,
     /// Where named secret items come from (1Password in production). Asked only after a job is approved.
@@ -229,11 +231,34 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
             bail!("step {} of the sitting waits for earlier step {} ({})", r.ord, prior.sitting.as_ref().map_or(0, |x| x.ord), prior.title);
         }
     }
-    let intents = approval::find_intents(&ctx.chitin_jobs_dir, id);
+    let mut intents = approval::find_intents(&ctx.chitin_jobs_dir, id);
+    if let Some(inbox) = &ctx.chitin_inbox {
+        intents.extend(approval::find_inbox_intents(inbox, crate::chitin::SIGNER, id));
+        intents.sort_by(|a, b| b.signed_at.cmp(&a.signed_at).then(a.id.cmp(&b.id)));
+    }
     let now = clock::now_secs();
     let picked = if consume { approval::authorize(&job, &intents, j, now) } else { approval::pick(&job, &intents, j, now) };
     let intent = picked.map_err(|e: Refusal| anyhow!("{e}"))?;
     Ok((job, intent))
+}
+
+/// The waiting jobs that could run here right now: placed on this node and holding a live, unused approval.
+/// Records nothing, so the runner can ask on every tick without writing a refusal per unsigned job.
+pub fn runnable(j: &Journal, ctx: &RunCtx) -> Result<Vec<String>> {
+    let snap = Snapshot::from_events(&j.load()?);
+    Ok(snap
+        .jobs
+        .iter()
+        // A job with typed inputs needs a person to give them (`praxis run --input`); the runner never guesses.
+        .filter(|job| job.hands.is_none() && job.manifest.inputs.is_empty() && snap.state_of(&job.id) == State::Waiting && check_placement(job, &ctx.node_id).is_ok())
+        .filter(|job| gate(j, &snap, &job.id, ctx, false, false).is_ok())
+        .map(|job| job.id.clone())
+        .collect())
+}
+
+/// One runner pass: runs every runnable job, one at a time, and returns what each run came to.
+pub fn drain(j: &Journal, ctx: &RunCtx, on_line: &mut dyn FnMut(&str, &str)) -> Result<Vec<(String, Result<RunResult>)>> {
+    Ok(runnable(j, ctx)?.into_iter().map(|id| { let r = run_job(j, &id, ctx, on_line); (id, r) }).collect())
 }
 
 /// A job placed on a node runs only there (`anywhere` runs wherever it is; None never leaves its node).
@@ -332,7 +357,7 @@ mod tests {
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
         let chitin = t.path().join("chitin-jobs");
         fs::create_dir_all(&chitin).unwrap();
-        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())) };
+        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), chitin_inbox: Some(t.path().join("inbox-praxis.jsonl")), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())) };
         let j = Journal::open(t.path().join("praxis")).unwrap();
         World { bin: bin.to_string_lossy().into(), _t: t, j, ctx, chitin }
     }
@@ -373,6 +398,46 @@ mod tests {
         // the same signature cannot run it again
         let again = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(again.contains("already done"), "{again}");
+    }
+
+    /// What the installed chitin delivers to praxis's inbox when Bobby approves the queued intent.
+    fn deliver(w: &World, job: &Job, msg_id: &str, from: &str) {
+        use std::io::Write;
+        let line = serde_json::json!({"ts": clock::iso(clock::now_secs()), "msg_id": msg_id, "from": from, "to": "praxis", "text": approval::intent_text(job)});
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(w.ctx.chitin_inbox.as_ref().unwrap()).unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+
+    #[test]
+    fn the_runner_runs_only_what_bobby_signed_and_records_nothing_for_the_rest() {
+        let w = world();
+        let signed = queue(&w.j, spec(&w, "signed", "echo ran")).unwrap();
+        let unsigned = queue(&w.j, spec(&w, "unsigned", "echo nope")).unwrap();
+        let forged = queue(&w.j, spec(&w, "forged", "echo forged")).unwrap();
+        let mut with_input = spec(&w, "needs input", "echo $X");
+        with_input.inputs = vec![crate::model::InputSpec { name: "X".into(), kind: crate::model::InputKind::Word }];
+        let with_input = queue(&w.j, with_input).unwrap();
+        deliver(&w, &signed, "m-1", "bobby");
+        deliver(&w, &forged, "m-2", "seat-a");
+        deliver(&w, &with_input, "m-3", "bobby");
+        assert_eq!(runnable(&w.j, &w.ctx).unwrap(), vec![signed.id.clone()]);
+        let before = w.j.load().unwrap().len();
+        assert_eq!(runnable(&w.j, &w.ctx).unwrap().len(), 1, "asking twice changes nothing");
+        assert_eq!(w.j.load().unwrap().len(), before, "runnable records nothing");
+
+        let mut lines = vec![];
+        let out = drain(&w.j, &w.ctx, &mut |s, l| lines.push(format!("{s}:{l}"))).unwrap();
+        assert_eq!(out.len(), 1);
+        let r = out[0].1.as_ref().unwrap();
+        assert!(r.run.succeeded() && r.run.approval.as_deref() == Some("m-1"), "{}", r.run.summary);
+        assert_eq!(lines, vec!["out:ran"]);
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert_eq!(snap.state_of(&signed.id), State::Done);
+        for id in [&unsigned.id, &forged.id, &with_input.id] {
+            assert_eq!(snap.state_of(id), State::Waiting);
+            assert!(snap.q_job_runs(id, crate::fold::Page::first()).is_empty(), "no refusal is written for a job the runner skipped");
+        }
+        assert!(drain(&w.j, &w.ctx, &mut |_, _| {}).unwrap().is_empty(), "the approval is used up");
     }
 
     #[test]
