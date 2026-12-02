@@ -103,7 +103,9 @@ pub fn show_all(dir: &Path, notifier: &Path) -> Vec<(String, Result<()>)> {
                 }
                 let out = c.output().with_context(|| format!("start {}", notifier.display()))?;
                 if !out.status.success() {
-                    bail!("{} exited {}: {}", notifier.display(), out.status, String::from_utf8_lossy(&out.stderr).trim());
+                    // chitin prints its refusals on stdout; say whichever stream has words.
+                    let (e, o) = (String::from_utf8_lossy(&out.stderr).trim().to_string(), String::from_utf8_lossy(&out.stdout).trim().to_string());
+                    bail!("{} exited {}: {}", notifier.display(), out.status, if e.is_empty() { o } else { e });
                 }
                 std::fs::rename(&p, p.with_extension("shown"))?;
                 Ok(())
