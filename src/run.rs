@@ -434,10 +434,15 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     while let Ok((stream, bytes, cut)) = rx.try_recv() {
         take(stream, bytes, cut);
     }
+    // The grace ran out with a pipe still open (a grandchild holds it, or the output callback was slow): whatever was
+    // not read by now is not in the log, and the log says so instead of ending as if it were whole.
+    let unread = if readers.iter().all(|r| r.is_finished()) { "" } else { "; a pipe was still open 2 s after exit, later output is not here" };
     if log_full {
-        let note = format!("[praxis: the log was full at {} MiB; {left_out} lines were left out here; the last {} lines follow]", MAX_LOG_BYTES >> 20, tail.len());
+        let note = format!("[praxis: the log was full at {} MiB; {left_out} lines were left out here; the last {} lines follow{unread}]", MAX_LOG_BYTES >> 20, tail.len());
         log.extend(log_line("err", &note));
         log.extend(tail.into_iter().flatten());
+    } else if !unread.is_empty() {
+        log.extend(log_line("err", "[praxis: the job's output was still held open 2 s after it exited; anything written later is not here]"));
     }
     cleanup();
     // The silence between the last output and the end counts too.
