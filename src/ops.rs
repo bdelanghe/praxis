@@ -167,6 +167,59 @@ pub fn describe(snap: &Snapshot, id: &str) -> String {
     format!("no job or sitting {id}")
 }
 
+/// Text as a reviewer must see it. Control characters (an escape sequence, a carriage return, a backspace) and
+/// the bidirectional overrides are written out, so a terminal cannot be made to hide, overwrite or reorder part of
+/// what is about to be signed. Tabs stay.
+pub fn visible(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\t' => out.push(c),
+            c if c.is_control() => out.extend(c.escape_default()),
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The review of a job's fields: every part of the manifest that `Job::digest` binds, so nothing is signed unseen.
+/// (The script and the undo script are printed after it by `show`.)
+pub fn review(job: &Job) -> String {
+    let m = &job.manifest;
+    let list = |v: Vec<String>, none: &str| if v.is_empty() { none.to_string() } else { v.join(", ") };
+    let mut rows: Vec<(&str, String)> = vec![("from", job.asker.clone()), ("why", job.why.clone()), ("kind", job.kind.clone())];
+    rows.push(("boundary", format!("{}{}", m.boundary.as_str(), m.reason.as_ref().map(|r| format!("  (why: {r})")).unwrap_or_default())));
+    if let Some(t) = &m.target {
+        rows.push(("target", t.clone()));
+    }
+    rows.push(("runs on", m.runs_on.clone().unwrap_or_else(|| "the node it was queued on".into())));
+    rows.push(("network", if m.network { "yes" } else { "no" }.into()));
+    rows.push(("mounts", list(m.mounts.iter().map(|x| format!("{}:{}", if x.rw { "rw" } else { "ro" }, x.path)).collect(), "none")));
+    rows.push(("path", if m.path.is_empty() { "(the fixed session PATH)".into() } else { m.path.join(":") }));
+    rows.push(("vars", list(m.vars.iter().map(|(k, v)| format!("{k}={v}")).collect(), "none")));
+    rows.push(("secrets", list(m.secrets.clone(), "none")));
+    rows.push(("inputs", list(m.inputs.iter().map(|i| format!("{}:{}", i.name, format!("{:?}", i.kind).to_lowercase())).collect(), "none")));
+    rows.push(("timeout", format!("{}s", m.timeout_secs)));
+    if let Some(r) = &m.requires {
+        rows.push(("requires", serde_json::to_string(r).unwrap_or_default()));
+    }
+    if let Some(d) = &m.data {
+        rows.push(("data", serde_json::to_string(d).unwrap_or_default()));
+    }
+    if let Some(f) = &m.flake {
+        rows.push(("flake", f.clone()));
+    }
+    rows.push(("effect", m.effect.clone()));
+    rows.push(("undo", match (&m.undo, &m.undo_script_sha256) {
+        (Some(u), Some(_)) => format!("{u}  (and the undo script below)"),
+        (Some(u), None) => u.clone(),
+        (None, _) => "(the undo script below)".into(),
+    }));
+    rows.push(("digest", format!("sha256:{}", job.digest())));
+    rows.iter().map(|(k, v)| format!("{:<10} {}\n", format!("{k}:"), visible(v))).collect()
+}
+
 pub struct RunCtx {
     pub home: String,
     pub caller_env: BTreeMap<String, String>,
