@@ -496,6 +496,10 @@ mod tests {
     // Each launcher variable is set by exactly one test and never unset, so parallel tests cannot race on it.
     #[test]
     fn a_vm_job_runs_through_limactl_with_env_i_stdin_secrets_and_no_leaks() {
+        if !Path::new("/usr/bin/env").exists() {
+            eprintln!("skipped: no /usr/bin/env here (the fake launcher runs the remote command locally)");
+            return;
+        }
         let (t, job, bytes, mut caller) = remote_job(Boundary::Vm);
         caller.insert("OP_SERVICE_ACCOUNT_TOKEN".into(), "caller-token".into());
         let tools = t.path().join("tools");
@@ -506,6 +510,10 @@ mod tests {
 
     #[test]
     fn a_remote_job_runs_through_ssh_with_one_quoted_command_string() {
+        if !Path::new("/usr/bin/env").exists() {
+            eprintln!("skipped: no /usr/bin/env here (the fake launcher runs the remote command locally)");
+            return;
+        }
         let (t, job, bytes, mut caller) = remote_job(Boundary::Remote);
         caller.insert("OP_SERVICE_ACCOUNT_TOKEN".into(), "caller-token".into());
         let tools = t.path().join("tools");
@@ -529,6 +537,20 @@ mod tests {
         let extra: BTreeMap<String, String> = [("op-item".to_string(), "s3cret-value".to_string()), ("other".to_string(), "x".to_string())].into();
         let e = go_with_secrets(&t, &job, &bytes, &caller, &extra).err().unwrap().to_string();
         assert!(e.contains("other") && e.contains("refusing to pass"), "{e}");
+    }
+
+    #[test]
+    fn a_multi_line_secret_is_scrubbed_from_every_line_it_prints() {
+        // A key file is the usual multi-line secret; output is scrubbed line by line, so the whole value never matches.
+        let (t, job, bytes, caller) = secret_job("printf '%s\\n' \"$PRAXIS_SECRET_OP_ITEM\"");
+        let key = "-----BEGIN KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nbm90LWEtcmVhbC1rZXktanVzdC1ieXRlcw\n-----END KEY-----";
+        let secrets: BTreeMap<String, String> = [("op-item".to_string(), key.to_string())].into();
+        let o = go_with_secrets(&t, &job, &bytes, &caller, &secrets).unwrap();
+        assert!(o.run.succeeded(), "{}", o.run.summary);
+        let log = String::from_utf8_lossy(&o.log).to_string();
+        for part in key.lines() {
+            assert!(!log.contains(part), "{part:?} leaked into the log: {log}");
+        }
     }
 
     #[test]

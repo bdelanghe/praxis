@@ -23,6 +23,10 @@ fn text(o: &Output) -> String {
 
 #[test]
 fn a_job_placed_on_orthrus_runs_there_under_its_own_approval_and_the_result_comes_home() {
+    if !Path::new("/usr/bin/env").exists() {
+        eprintln!("skipped: no /usr/bin/env here (the fake ssh and the test's PATH use /usr/bin:/bin)");
+        return;
+    }
     let t = tempfile::tempdir().unwrap();
     let (home, phobos, orthrus, chitin) = (t.path().join("home"), t.path().join("phobos"), t.path().join("orthrus"), t.path().join("chitin-jobs"));
     for d in [&home, &chitin] {
