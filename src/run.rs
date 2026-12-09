@@ -19,9 +19,14 @@ pub const DEFAULT_INTERPRETER: &str = "/bin/bash";
 
 /// One line of a job's output is kept up to this many bytes; the rest of that line is dropped.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
-/// The log of one run stops growing here. The job keeps running and its lines are still counted and streamed;
-/// they are just no longer recorded (the log is held in memory, stored as a blob and synced between nodes).
+/// The log of one run is never bigger than this (it is held in memory, stored as a blob and synced between nodes).
+/// Past it the job keeps running and its lines are still counted and streamed. The log keeps its head and its last
+/// `TAIL_BYTES`, so a loud job that then fails still has its final error on record; the middle is left out.
 pub const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
+/// The part of `MAX_LOG_BYTES` kept for the last lines once the log is full.
+pub const TAIL_BYTES: usize = 256 * 1024;
+/// The part of `MAX_LOG_BYTES` kept for the note between the head and the tail.
+const NOTE_BYTES: usize = 256;
 
 pub struct RunRequest<'a> {
     pub job: &'a Job,
@@ -245,8 +250,9 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     let mut last_sys = Instant::now();
     let (mut first_out, mut last_event, mut max_gap) = (None::<Instant>, started, 0.0f64);
     let mut log_full = false;
+    // Once the log is full: the latest entries (at most TAIL_BYTES of them) and how many older ones were let go.
+    let (mut tail, mut tail_bytes, mut left_out) = (std::collections::VecDeque::<Vec<u8>>::new(), 0usize, 0u64);
     let longest_secret = req.secrets.values().map(String::len).max().unwrap_or(0);
-    let log_note = log_line("err", &format!("[praxis: the log stops here, at {} MiB; the job's later output was not recorded]", MAX_LOG_BYTES >> 20));
     let mut take = |stream: &'static str, bytes: Vec<u8>, cut: bool| {
         lines += 1;
         let now = Instant::now();
@@ -261,15 +267,17 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
             text.push_str(&format!(" [praxis: line cut at {MAX_LINE_BYTES} bytes]"));
         }
         on_line(stream, &text);
-        if log_full {
+        let entry = log_line(stream, &text);
+        if !log_full && log.len() + entry.len() <= MAX_LOG_BYTES - TAIL_BYTES - NOTE_BYTES {
+            log.extend(entry);
             return;
         }
-        let entry = log_line(stream, &text);
-        if log.len() + entry.len() + log_note.len() > MAX_LOG_BYTES {
-            log_full = true;
-            log.extend_from_slice(&log_note);
-        } else {
-            log.extend(entry);
+        log_full = true;
+        tail_bytes += entry.len();
+        tail.push_back(entry);
+        while tail_bytes > TAIL_BYTES {
+            tail_bytes -= tail.pop_front().map_or(0, |e| e.len());
+            left_out += 1;
         }
     };
     loop {
@@ -312,6 +320,11 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     while let Ok((stream, bytes, cut)) = rx.try_recv() {
         take(stream, bytes, cut);
     }
+    if log_full {
+        let note = format!("[praxis: the log was full at {} MiB; {left_out} lines were left out here; the last {} lines follow]", MAX_LOG_BYTES >> 20, tail.len());
+        log.extend(log_line("err", &note));
+        log.extend(tail.into_iter().flatten());
+    }
     cleanup();
     // The silence between the last output and the end counts too.
     max_gap = max_gap.max(exited_at.unwrap_or_else(Instant::now).saturating_duration_since(last_event).as_secs_f64());
@@ -322,7 +335,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     let run_report = report::build_report(&rid, &timing, acc.as_ref(), if acc.is_some() { report::mem_total_mb() } else { None });
     let status = status.expect("loop exits only after the child exited");
     let (exit, signal) = (status.code(), status.signal());
-    let nothing = if lines == 0 { " (no output at all)".to_string() } else if log_full { format!(" (log stopped at {} MiB)", MAX_LOG_BYTES >> 20) } else { String::new() };
+    let nothing = if lines == 0 { " (no output at all)".to_string() } else if log_full { format!(" ({left_out} lines left out of the middle of the log)") } else { String::new() };
     let summary = if timed_out {
         format!("timed out after {}s and was killed; {lines} lines of output{nothing}", m.timeout_secs)
     } else if let Some(s) = signal {
@@ -641,10 +654,15 @@ mod tests {
         assert!(o.log.len() <= MAX_LOG_BYTES, "the log is {} bytes, the limit is {MAX_LOG_BYTES}", o.log.len());
         assert_eq!(o.run.output_bytes, o.log.len() as u64);
         assert_eq!((streamed, last.as_str()), (9001, "the-end"), "every line is still streamed to whoever is watching");
-        assert!(o.run.summary.contains("9001 lines of output") && o.run.summary.contains("log stopped at"), "{}", o.run.summary);
-        let tail = String::from_utf8_lossy(&o.log[o.log.len() - 300..]).to_string();
-        assert!(tail.contains("[praxis: the log stops here"), "the log says where it stops: {tail}");
-        assert!(o.log.split(|b| *b == b'\n').filter(|l| !l.is_empty()).all(|l| serde_json::from_slice::<serde_json::Value>(l).is_ok()), "still whole NDJSON lines");
+        assert!(o.run.summary.contains("9001 lines of output") && o.run.summary.contains("lines left out of the middle of the log"), "{}", o.run.summary);
+        let entries: Vec<String> = o.log.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| serde_json::from_slice::<serde_json::Value>(l).expect("still whole NDJSON lines")["line"].as_str().unwrap().to_string()).collect();
+        assert_eq!(entries.last().map(String::as_str), Some("the-end"), "the tail is kept, so the job's last words are on record");
+        assert!(entries.first().map_or(false, |l| l.starts_with("aaaa")), "the head is kept too");
+        let notes: Vec<&String> = entries.iter().filter(|l| l.starts_with("[praxis: the log was full")).collect();
+        assert_eq!(notes.len(), 1, "one note between head and tail");
+        let left_out: u64 = notes[0].split("; ").nth(1).and_then(|s| s.split(' ').next()).and_then(|n| n.parse().ok()).expect("the note says how many lines were left out");
+        assert!(left_out > 0);
+        assert_eq!(entries.len() as u64 - 1 + left_out, 9001, "kept lines and left-out lines add up to every line: {}", notes[0]);
     }
 
     #[test]
