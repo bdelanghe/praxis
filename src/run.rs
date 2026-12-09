@@ -12,7 +12,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_INTERPRETER: &str = "/bin/bash";
@@ -77,16 +78,104 @@ fn queue_wait_s(job: &Job) -> Option<f64> {
     clock::parse_iso(&job.created_at).map(|c| clock::now_secs().saturating_sub(c) as f64)
 }
 
+// Plain libc calls, declared here rather than pulling in a crate. Both take and return plain integers.
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
+}
+
 /// SIGKILL to the job's whole process group (the child leads it; see `process_group(0)` in `execute`).
 fn kill_group(pid: u32) {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
     const SIGKILL: i32 = 9;
     // SAFETY: kill(2) takes plain integers and touches no memory of ours.
     unsafe {
         kill(-(pid as i32), SIGKILL);
     }
+}
+
+/// The signals that ask praxis to stop. The numbers are the same on Linux and macOS.
+const STOP_SIGNALS: [(i32, &str); 3] = [(1, "SIGHUP"), (2, "SIGINT"), (15, "SIGTERM")];
+const SIG_IGN: usize = 1;
+const SIG_ERR: usize = usize::MAX;
+/// The stop signal praxis got while a job ran, or 0. Set by `on_stop_signal`, read by the wait loop.
+static STOP: AtomicI32 = AtomicI32::new(0);
+/// How many runs in this process are watching for stop signals, and the handlers there before the first one.
+static WATCHERS: Mutex<(usize, [usize; 3])> = Mutex::new((0, [0; 3]));
+
+/// Only stores the number: an atomic store is all a signal handler may safely do here.
+extern "C" fn on_stop_signal(sig: i32) {
+    STOP.store(sig, Ordering::SeqCst);
+}
+
+/// While a job runs, SIGINT, SIGTERM and SIGHUP are caught instead of killing praxis, so praxis can kill the job's
+/// group and record the run. The job is in its own group, so without this it would outlive praxis at a terminal.
+/// A signal that was ignored before (`nohup`) stays ignored. Dropping the watch kills the job's group if it was
+/// never reaped (praxis is failing or panicking) and puts the previous handlers back.
+struct Watch {
+    child: Option<u32>,
+    released: bool,
+}
+
+impl Watch {
+    fn start() -> Watch {
+        let mut w = WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+        if w.0 == 0 {
+            STOP.store(0, Ordering::SeqCst);
+            for (i, (sig, _)) in STOP_SIGNALS.iter().enumerate() {
+                // SAFETY: signal(2) with a handler that only does an atomic store.
+                let prev = unsafe { signal(*sig, on_stop_signal as extern "C" fn(i32) as usize) };
+                if prev == SIG_IGN {
+                    unsafe { signal(*sig, SIG_IGN) };
+                }
+                w.1[i] = prev;
+            }
+        }
+        w.0 += 1;
+        Watch { child: None, released: false }
+    }
+
+    /// The stop signal praxis got since the watch started, if any.
+    fn stop_signal(&self) -> Option<i32> {
+        match STOP.load(Ordering::SeqCst) {
+            0 => None,
+            s => Some(s),
+        }
+    }
+
+    /// The child was reaped: nothing is left to kill, and praxis goes back to its previous handlers.
+    fn reaped(&mut self) {
+        self.child = None;
+        self.release();
+    }
+
+    fn release(&mut self) {
+        if std::mem::replace(&mut self.released, true) {
+            return;
+        }
+        let mut w = WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+        w.0 -= 1;
+        if w.0 == 0 {
+            for (i, (sig, _)) in STOP_SIGNALS.iter().enumerate() {
+                if w.1[i] != SIG_ERR {
+                    // SAFETY: puts back the handler signal(2) returned.
+                    unsafe { signal(*sig, w.1[i]) };
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if let Some(pid) = self.child.take() {
+            kill_group(pid);
+        }
+        self.release();
+    }
+}
+
+fn signal_name(sig: i32) -> String {
+    STOP_SIGNALS.iter().find(|(s, _)| *s == sig).map_or_else(|| format!("signal {sig}"), |(_, n)| n.to_string())
 }
 
 /// One output line as text with secret values scrubbed out.
@@ -162,6 +251,8 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
         c.arg(&script_path).env_clear().envs(&env);
         Ok((c, None))
     };
+    // Watching starts before the spawn, so a Ctrl-C in between is not lost; the job gets default handlers back at exec.
+    let mut watch = Watch::start();
     let spawned = built.and_then(|(mut cmd, payload)| {
         // Its own process group, so a timeout can kill everything the job started, not just its shell.
         cmd.process_group(0).current_dir(cwd).stdin(if payload.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -192,6 +283,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
             return Ok(Outcome { run: Run { id: rid, job: job.id.clone(), started_at, ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: Some(e.to_string()), boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: 0, approval: req.approval.clone(), summary }, log, report: spawn_fail_report });
         }
     };
+    watch.child = Some(child.id());
 
     let (tx, rx) = mpsc::channel::<(&'static str, Vec<u8>)>();
     let mut readers = vec![];
@@ -213,6 +305,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
 
     let deadline = Duration::from_secs(m.timeout_secs);
     let mut timed_out = false;
+    let mut interrupted: Option<i32> = None;
     let mut status = None;
     let mut exited_at: Option<Instant> = None;
     // Report facts. Resources are sampled only for local runs: a launcher's `ps` would measure ssh, not the job.
@@ -239,9 +332,17 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(20)),
         }
         if status.is_none() {
+            // Not reaped yet, so the pid (and its group) is still the job's: safe to kill, as for the timeout.
+            if interrupted.is_none() {
+                if let Some(s) = watch.stop_signal() {
+                    interrupted = Some(s);
+                    kill_group(child.id());
+                }
+            }
             status = child.try_wait()?;
             if status.is_some() {
                 exited_at = Some(Instant::now());
+                watch.reaped();
             } else {
                 if started.elapsed() > deadline && !timed_out {
                     timed_out = true;
@@ -290,7 +391,9 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     let status = status.expect("loop exits only after the child exited");
     let (exit, signal) = (status.code(), status.signal());
     let nothing = if lines == 0 { " (no output at all)" } else { "" };
-    let summary = if timed_out {
+    let summary = if let Some(s) = interrupted {
+        format!("interrupted: praxis got {} and killed the job; {lines} lines of output{nothing}", signal_name(s))
+    } else if timed_out {
         format!("timed out after {}s and was killed; {lines} lines of output{nothing}", m.timeout_secs)
     } else if let Some(s) = signal {
         format!("killed by signal {s}; {lines} lines of output{nothing}")
@@ -593,12 +696,95 @@ mod tests {
     #[test]
     fn a_timeout_kills_what_the_job_started_too() {
         // The subshell is a child of the job's shell; killing only the shell would leave it to do its work.
-        let (t, mut job, bytes, caller) = setup("(sleep 3; echo late > \"$HOME/late\")", &[("sleep", "exec /bin/sleep \"$@\"")]);
+        let sleep = real_sleep();
+        let (t, mut job, bytes, caller) = setup("(sleep 3; echo late > \"$HOME/late\")", &[("sleep", sleep.as_str())]);
         job.manifest.timeout_secs = 1;
         let o = go(&t, &job, &bytes, &caller, &BTreeMap::new()).unwrap();
         assert!(o.run.summary.starts_with("timed out after 1s"), "{}", o.run.summary);
         std::thread::sleep(Duration::from_secs(4));
         assert!(!t.path().join("late").exists(), "a timed-out job's subshell kept running and did its work");
+    }
+
+    /// A fake `sleep` tool body that runs the real one from the test's PATH (a nix build has no /bin/sleep).
+    fn real_sleep() -> String {
+        let found = std::env::var("PATH").unwrap_or_default().split(':').map(|d| Path::new(d).join("sleep")).find(|p| p.is_file());
+        format!("exec {} \"$@\"", found.map_or("/bin/sleep".into(), |p| p.to_string_lossy().to_string()))
+    }
+
+    const INTERRUPT_DIR: &str = "PRAXIS_TEST_INTERRUPT_DIR";
+
+    /// Not a test by itself: `a_stop_signal_to_praxis_kills_the_job_and_ends_the_run` runs it in a child process
+    /// and signals that process. Without the variable it does nothing.
+    #[test]
+    #[ignore = "run by a_stop_signal_to_praxis_kills_the_job_and_ends_the_run in a child process"]
+    fn interrupted_run_helper() {
+        let Ok(dir) = std::env::var(INTERRUPT_DIR) else { return };
+        let sleep = real_sleep();
+        // The subshell says it started, so the signal comes while it is alive and has its work still to do.
+        let (t, mut job, bytes, mut caller) = setup("(echo started > \"$HOME/started\"; sleep 3; echo late > \"$HOME/late\")", &[("sleep", sleep.as_str())]);
+        job.manifest.timeout_secs = 30;
+        caller.insert("HOME".into(), dir.clone());
+        let o = go(&t, &job, &bytes, &caller, &BTreeMap::new()).unwrap();
+        fs::write(Path::new(&dir).join("summary"), &o.run.summary).unwrap();
+    }
+
+    #[test]
+    fn a_stop_signal_to_praxis_kills_the_job_and_ends_the_run() {
+        // The handlers are process-wide, so signalling this test process would hit every test running beside it
+        // (and kill the harness if nothing caught it). The run happens in a child copy of this test binary and only
+        // that child's pid is signalled.
+        let me = std::env::current_exe().unwrap();
+        let mut runs = vec![];
+        for (sig, name) in STOP_SIGNALS {
+            let d = tempfile::tempdir().unwrap();
+            let out = fs::File::create(d.path().join("out")).unwrap();
+            let mut cmd = Command::new(&me);
+            cmd.args(["run::tests::interrupted_run_helper", "--exact", "--ignored", "--nocapture", "--test-threads=1"]).env(INTERRUPT_DIR, d.path()).stdout(out.try_clone().unwrap()).stderr(out);
+            // The child starts with default handlers even if this process ignores a signal (as under nohup).
+            // SAFETY: signal(2) is async-signal-safe and allocates nothing.
+            unsafe {
+                cmd.pre_exec(|| {
+                    for (s, _) in STOP_SIGNALS {
+                        signal(s, 0);
+                    }
+                    Ok(())
+                });
+            }
+            runs.push((sig, name, d, cmd.spawn().unwrap()));
+        }
+        for (sig, name, d, c) in &mut runs {
+            let until = Instant::now() + Duration::from_secs(30);
+            while !d.path().join("started").exists() {
+                if Instant::now() > until {
+                    c.kill().ok();
+                    panic!("the job never started: {}", fs::read_to_string(d.path().join("out")).unwrap_or_default());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // SAFETY: kill(2) on the pid of our own unreaped child.
+            assert_eq!(unsafe { kill(c.id() as i32, *sig) }, 0, "could not send {name}");
+        }
+        for (_, name, d, c) in &mut runs {
+            let until = Instant::now() + Duration::from_secs(20);
+            let status = loop {
+                if let Some(s) = c.try_wait().unwrap() {
+                    break s;
+                }
+                if Instant::now() > until {
+                    c.kill().ok();
+                    panic!("praxis did not end the run after {name}");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let out = fs::read_to_string(d.path().join("out")).unwrap_or_default();
+            assert!(status.success(), "praxis died of {name} instead of ending the run ({status:?}): {out}");
+            let summary = fs::read_to_string(d.path().join("summary")).unwrap();
+            assert!(summary.starts_with(&format!("interrupted: praxis got {name}")), "{summary}");
+        }
+        std::thread::sleep(Duration::from_secs(4));
+        for (_, name, d, _) in &runs {
+            assert!(!d.path().join("late").exists(), "after {name} the job's subshell kept running and did its work");
+        }
     }
 
     #[test]
