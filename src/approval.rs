@@ -13,6 +13,10 @@ use std::path::Path;
 /// How long after signing a run may start.
 pub const TTL_SECS: u64 = 600;
 
+/// How far ahead of this machine's clock a signing time may be. chitin and praxis run on the same machine, so
+/// anything beyond a small slip is a wrong clock or a made-up time, and neither should widen the window.
+pub const SKEW_SECS: u64 = 60;
+
 /// The text the intent carries. Short, plain, one fact per line: Bobby reads it on the sign page.
 pub fn intent_text(job: &Job) -> String {
     format!("praxis-job: {}\npraxis-digest: sha256:{}\npraxis-boundary: {}\npraxis: {}", job.id, job.digest(), job.manifest.boundary.as_str(), one_line(&job.title))
@@ -42,6 +46,8 @@ pub enum Refusal {
     /// The job changed since it was signed.
     Mismatch { signed: String, now: String },
     Expired { signed_at: u64, now: u64 },
+    /// The signing time is ahead of this machine's clock.
+    NotYetSigned { signed_at: u64, now: u64 },
     Replay,
     Closed,
 }
@@ -54,6 +60,7 @@ impl fmt::Display for Refusal {
             Refusal::MissingDigest => write!(f, "BIND-DIGEST: the signed text carries no praxis-digest"),
             Refusal::Mismatch { signed, now } => write!(f, "BIND-DIGEST: the job changed since it was signed (signed sha256:{signed}, now sha256:{now}); review and sign again"),
             Refusal::Expired { signed_at, now } => write!(f, "EXPIRED: signed {}s ago, the window is {}s", now.saturating_sub(*signed_at), TTL_SECS),
+            Refusal::NotYetSigned { signed_at, now } => write!(f, "FUTURE: the signature is dated {}s ahead of this machine's clock; check the clock and sign again", signed_at.saturating_sub(*now)),
             Refusal::Replay => write!(f, "REPLAY: this approval was already used"),
             Refusal::Closed => write!(f, "CLOSED: the approval was closed"),
         }
@@ -77,6 +84,9 @@ pub fn verify(job: &Job, intent: &Intent, now: u64, consumed: bool) -> Result<()
     }
     if intent.closed {
         return Err(Refusal::Closed);
+    }
+    if intent.signed_at > now + SKEW_SECS {
+        return Err(Refusal::NotYetSigned { signed_at: intent.signed_at, now });
     }
     if now > intent.signed_at + TTL_SECS {
         return Err(Refusal::Expired { signed_at: intent.signed_at, now });
@@ -176,6 +186,18 @@ mod tests {
         let mut closed = i.clone();
         closed.closed = true;
         assert_eq!(verify(&j, &closed, 1100, false), Err(Refusal::Closed));
+    }
+
+    #[test]
+    fn a_signature_dated_in_the_future_is_refused_not_given_a_longer_window() {
+        let j = job("0123456789ab", "t", None, false);
+        // signed "a day from now": without a check this would stay valid for a day and ten minutes
+        let e = verify(&j, &signed(&j, "i1", 1000 + 86_400), 1000, false).unwrap_err();
+        assert!(matches!(e, Refusal::NotYetSigned { .. }) && e.to_string().starts_with("FUTURE"), "{e}");
+        // a few seconds of clock disagreement is not a forgery
+        assert_eq!(verify(&j, &signed(&j, "i1", 1000 + SKEW_SECS), 1000, false), Ok(()));
+        // and the window still closes TTL_SECS after the signing
+        assert!(matches!(verify(&j, &signed(&j, "i1", 1000), 1000 + TTL_SECS + 1, false), Err(Refusal::Expired { .. })));
     }
 
     #[test]
