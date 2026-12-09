@@ -187,11 +187,17 @@ fn real_main() -> Result<()> {
             let report = !flag(&mut a, "--no-report");
             let j = journal()?;
             let id = job_id(&j, &id)?;
-            let r = ops::run_job(&j, &id, &ctx(inputs, report)?, &mut |stream, line| if stream == "err" { eprintln!("{line}") } else { println!("{line}") })?;
-            eprintln!("== {}", r.run.summary);
+            // Writes here never panic: after a hangup or a closed pipe (`praxis run x | head`) println! would panic on the
+            // failed write, and the run would never be recorded, leaving the job Running. A lost line is the lesser harm.
+            use std::io::Write;
+            let say = |err: bool, line: &str| {
+                let _ = if err { writeln!(std::io::stderr().lock(), "{line}") } else { writeln!(std::io::stdout().lock(), "{line}") };
+            };
+            let r = ops::run_job(&j, &id, &ctx(inputs, report)?, &mut |stream, line| say(stream == "err", line))?;
+            say(true, &format!("== {}", r.run.summary));
             match &r.report {
-                Ok(_) => eprintln!("reported to the asker over chitin"),
-                Err(e) => eprintln!("could not report over chitin ({e}); tell the asker: {}", chitin::report_text(Snapshot::from_events(&j.load()?).job(&id).expect("just ran"), &r.run)),
+                Ok(_) => say(true, "reported to the asker over chitin"),
+                Err(e) => say(true, &format!("could not report over chitin ({e}); tell the asker: {}", chitin::report_text(Snapshot::from_events(&j.load()?).job(&id).expect("just ran"), &r.run))),
             }
             if !r.run.succeeded() {
                 std::process::exit(r.run.exit.filter(|c| *c != 0).unwrap_or(1));
