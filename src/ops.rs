@@ -114,10 +114,15 @@ pub fn queue(j: &Journal, spec: QueueSpec) -> Result<Job> {
     Ok(job)
 }
 
-/// If this job is a hands step and every earlier step of its sitting is done, it is Bobby's turn.
+/// A hands step whose earlier steps are all done or retired (a standalone one has none) is Bobby's turn.
 fn advance_sitting(j: &Journal, just_changed: &Job) -> Result<()> {
-    let Some(r) = &just_changed.sitting else { return Ok(()) };
     let snap = Snapshot::from_events(&j.load()?);
+    let Some(r) = &just_changed.sitting else {
+        if just_changed.hands.is_some() && snap.state_of(&just_changed.id) == State::Waiting {
+            set(j, &just_changed.id, State::AwaitingHands, "praxis", "waiting for Bobby")?;
+        }
+        return Ok(());
+    };
     let steps = snap.steps(&r.id);
     for (i, s) in steps.iter().enumerate() {
         if snap.state_of(&s.id) != State::Waiting || s.hands.is_none() {
@@ -141,7 +146,12 @@ pub fn retire(j: &Journal, id: &str, by: &str, reason: &str) -> Result<()> {
     if snap.job(id).map_or(false, |_| snap.state_of(id) == State::Retired) {
         bail!("{id} is already retired");
     }
-    j.append(&Event::StateSet { at: clock::now_iso(), target: id.into(), state: State::Retired, by: by.into(), reason: reason.into() })
+    j.append(&Event::StateSet { at: clock::now_iso(), target: id.into(), state: State::Retired, by: by.into(), reason: reason.into() })?;
+    // A retired step no longer holds up the hands step after it.
+    match snap.job(id) {
+        Some(job) if job.sitting.is_some() => advance_sitting(j, job),
+        _ => Ok(()),
+    }
 }
 
 /// What `show` says about an id, always something: a job, a sitting, a tombstone, or "no such".
@@ -472,6 +482,35 @@ mod tests {
         assert!(run_job(&w.j, &finish.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
         assert_eq!(snap(&w).sitting_state(&s.id), State::Done);
         assert!(snap(&w).q_waiting(crate::fold::Page::first()).is_empty());
+    }
+
+    #[test]
+    fn a_hands_step_becomes_bobbys_turn_when_nothing_is_ahead_of_it() {
+        let w = world();
+        let hands = |q: &mut QueueSpec| {
+            q.script = None;
+            q.hands = Some("Press the key".into());
+        };
+        // standalone: nothing ahead of it at all
+        let mut q = spec(&w, "press the key", "");
+        hands(&mut q);
+        let alone = queue(&w.j, q).unwrap();
+        assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&alone.id), State::AwaitingHands);
+        sign(&w, &alone, "d00000000001");
+        resume(&w.j, &alone.id, &w.ctx).unwrap();
+
+        // in a sitting: the step ahead of it is retired rather than run
+        let s = new_sitting(&w.j, "two steps", "seat-a").unwrap();
+        let mut q0 = spec(&w, "first", "echo first");
+        q0.sitting = Some(SittingRef { id: s.id.clone(), ord: 0 });
+        let first = queue(&w.j, q0).unwrap();
+        let mut q1 = spec(&w, "then press", "");
+        hands(&mut q1);
+        q1.sitting = Some(SittingRef { id: s.id.clone(), ord: 1 });
+        let then = queue(&w.j, q1).unwrap();
+        assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&then.id), State::Waiting);
+        retire(&w.j, &first.id, "bobby", "not needed").unwrap();
+        assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&then.id), State::AwaitingHands);
     }
 
     #[test]
