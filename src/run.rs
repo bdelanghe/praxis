@@ -450,6 +450,10 @@ mod tests {
     // Each launcher variable is set by exactly one test and never unset, so parallel tests cannot race on it.
     #[test]
     fn a_vm_job_runs_through_limactl_with_env_i_stdin_secrets_and_no_leaks() {
+        if !Path::new("/usr/bin/env").exists() {
+            eprintln!("skipped: no /usr/bin/env here (the fake launcher runs the remote command locally)");
+            return;
+        }
         let (t, job, bytes, mut caller) = remote_job(Boundary::Vm);
         caller.insert("OP_SERVICE_ACCOUNT_TOKEN".into(), "caller-token".into());
         let tools = t.path().join("tools");
@@ -460,6 +464,10 @@ mod tests {
 
     #[test]
     fn a_remote_job_runs_through_ssh_with_one_quoted_command_string() {
+        if !Path::new("/usr/bin/env").exists() {
+            eprintln!("skipped: no /usr/bin/env here (the fake launcher runs the remote command locally)");
+            return;
+        }
         let (t, job, bytes, mut caller) = remote_job(Boundary::Remote);
         caller.insert("OP_SERVICE_ACCOUNT_TOKEN".into(), "caller-token".into());
         let tools = t.path().join("tools");
