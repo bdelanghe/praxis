@@ -221,7 +221,8 @@ fn set(j: &Journal, id: &str, st: State, by: &str, reason: &str) -> Result<()> {
     j.append(&Event::StateSet { at: clock::now_iso(), target: id.into(), state: st, by: by.into(), reason: reason.into() })
 }
 
-/// Common gate for `run` and `resume`: the job exists, is not retired or finished, is next in its sitting, and is signed. It picks the approval; the caller uses it up.
+/// Common gate for `run` and `resume`: the job exists, is not retired or finished, its sitting is not retired, it is
+/// next in its sitting, and is signed. It picks the approval; the caller uses it up.
 fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool) -> Result<(Job, approval::Intent)> {
     let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {id}"))?;
     match snap.state_of(id) {
@@ -235,6 +236,11 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool) 
         bail!("job {id} {how}");
     }
     if let Some(r) = &job.sitting {
+        // Retiring a sitting withdraws all of it: the fact is on the sitting's id, not on each step.
+        if snap.state_of(&r.id) == State::Retired {
+            let note = snap.state_note(&r.id).map(|(at, by, why)| format!(" ({at} by {by}: {why})")).unwrap_or_default();
+            bail!("job {id} is a step of sitting {}, which was retired{note}", r.id);
+        }
         if let Some(prior) = snap.steps(&r.id).into_iter().find(|s| s.sitting.as_ref().map_or(false, |x| x.ord < r.ord) && !matches!(snap.state_of(&s.id), State::Done | State::Retired)) {
             bail!("step {} of the sitting waits for earlier step {} ({})", r.ord, prior.sitting.as_ref().map_or(0, |x| x.ord), prior.title);
         }
@@ -482,6 +488,35 @@ mod tests {
         assert!(run_job(&w.j, &finish.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
         assert_eq!(snap(&w).sitting_state(&s.id), State::Done);
         assert!(snap(&w).q_waiting(crate::fold::Page::first()).is_empty());
+    }
+
+    #[test]
+    fn retiring_a_sitting_stops_its_steps_from_running_or_resuming() {
+        let w = world();
+        let s = new_sitting(&w.j, "withdrawn", "seat-a").unwrap();
+        let mut q = spec(&w, "start", "echo started");
+        q.sitting = Some(SittingRef { id: s.id.clone(), ord: 0 });
+        let start = queue(&w.j, q).unwrap();
+        let mut q = spec(&w, "approve on keeper", "");
+        q.script = None;
+        q.hands = Some("approve on keeper".into());
+        q.sitting = Some(SittingRef { id: s.id.clone(), ord: 1 });
+        let hands = queue(&w.j, q).unwrap();
+        // Bobby signed both steps, then the sitting was withdrawn as a whole.
+        sign(&w, &start, "a00000000001");
+        sign(&w, &hands, "b00000000001");
+        w.j.append(&Event::StateSet { at: clock::now_iso(), target: hands.id.clone(), state: State::AwaitingHands, by: "praxis".into(), reason: "waiting for Bobby".into() }).unwrap();
+        retire(&w.j, &s.id, "claude-break-glass", "the plan changed").unwrap();
+        assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).sitting_state(&s.id), State::Retired);
+
+        let mut ran = vec![];
+        let e = run_job(&w.j, &start.id, &w.ctx, &mut |_, l| ran.push(l.to_string())).map(|r| r.run.summary).unwrap_err().to_string();
+        assert!(e.contains("retired") && e.contains("the plan changed"), "{e}");
+        assert!(ran.is_empty(), "a step of a retired sitting printed {ran:?}");
+        assert!(!w.j.is_consumed("a00000000001"), "the refusal does not use up the signature");
+        let e = resume(&w.j, &hands.id, &w.ctx).unwrap_err().to_string();
+        assert!(e.contains("retired"), "{e}");
+        assert!(!w.j.is_consumed("b00000000001"));
     }
 
     #[test]
