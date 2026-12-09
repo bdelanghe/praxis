@@ -221,8 +221,8 @@ fn set(j: &Journal, id: &str, st: State, by: &str, reason: &str) -> Result<()> {
     j.append(&Event::StateSet { at: clock::now_iso(), target: id.into(), state: st, by: by.into(), reason: reason.into() })
 }
 
-/// Common gate for `run` and `resume`: the job exists, is not retired or finished, is next in its sitting, and is signed.
-fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, consume: bool) -> Result<(Job, approval::Intent)> {
+/// Common gate for `run` and `resume`: the job exists, is not retired or finished, is next in its sitting, and is signed. It picks the approval; the caller uses it up.
+fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool) -> Result<(Job, approval::Intent)> {
     let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {id}"))?;
     match snap.state_of(id) {
         State::Retired => bail!("{}", describe(snap, id)),
@@ -241,8 +241,7 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
     }
     let intents = approval::find_intents(&ctx.chitin_jobs_dir, id);
     let now = clock::now_secs();
-    let picked = if consume { approval::authorize(&job, &intents, j, now) } else { approval::pick(&job, &intents, j, now) };
-    let intent = picked.map_err(|e: Refusal| anyhow!("{e}"))?;
+    let intent = approval::pick(&job, &intents, j, now).map_err(|e: Refusal| anyhow!("{e}"))?;
     Ok((job, intent))
 }
 
@@ -274,7 +273,7 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
         Err(e)
     };
     // 1. signed? (not used up yet) 2. only then fetch the secrets 3. use the signature up 4. run.
-    let (job, intent) = match gate(j, &snap, id, ctx, false, false) {
+    let (job, intent) = match gate(j, &snap, id, ctx, false) {
         Ok(x) => x,
         Err(e) => return refuse(e),
     };
@@ -310,9 +309,13 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
 /// Bobby has done the thing a hands step asked for. Needs his signature on the step, like a run does.
 pub fn resume(j: &Journal, id: &str, ctx: &RunCtx) -> Result<()> {
     let snap = Snapshot::from_events(&j.load()?);
-    let (job, intent) = gate(j, &snap, id, ctx, true, true)?;
+    // Picked, not used up, until every check has passed: a refused resume must leave the signature usable.
+    let (job, intent) = gate(j, &snap, id, ctx, true)?;
     if snap.state_of(id) != State::AwaitingHands {
         bail!("step {id} is not waiting for hands yet (it is {})", snap.state_of(id).as_str());
+    }
+    if !j.consume(&intent.id)? {
+        bail!("{}", Refusal::Replay);
     }
     j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: intent.id.clone(), job: id.into() })?;
     set(j, id, State::Done, "bobby", "hands done")?;
@@ -508,6 +511,21 @@ mod tests {
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&then.id), State::Waiting);
         retire(&w.j, &first.id, "bobby", "not needed").unwrap();
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&then.id), State::AwaitingHands);
+    }
+
+    #[test]
+    fn resuming_a_step_that_is_not_awaiting_hands_does_not_use_up_the_signature() {
+        let w = world();
+        let mut q = spec(&w, "press the key", "");
+        q.script = None;
+        q.hands = Some("Press the key".into());
+        let step = queue(&w.j, q).unwrap();
+        // Whatever state it reached on queueing, make it plainly not Bobby's turn yet.
+        set(&w.j, &step.id, State::Waiting, "test", "not yet").unwrap();
+        sign(&w, &step, "c00000000001");
+        let e = resume(&w.j, &step.id, &w.ctx).unwrap_err().to_string();
+        assert!(e.contains("not waiting for hands yet"), "{e}");
+        assert!(!w.j.is_consumed("c00000000001"), "a refused resume leaves Bobby's signature usable");
     }
 
     #[test]
