@@ -160,9 +160,22 @@
       "area": "in-job",
       "must": "A GitHub call that hits the rate limit waits and retries once a minute up to 30 times, logging each wait; on giving up it stops cleanly and says nothing was changed; a write that answered with an error reads GitHub's real state before calling it failed.",
       "runner_today": "POST-signed-reviews gh_read; cake 10e",
-      "status": "missing",
-      "tests": [],
-      "gap": "Praxis gives jobs no library"
+      "status": "now",
+      "tests": [
+        "rate_limit_refusals_are_told_from_other_errors",
+        "a_rate_limited_call_waits_a_minute_logs_why_and_retries",
+        "a_call_refused_every_time_gives_up_after_30_retries_and_says_nothing_changed",
+        "any_other_error_is_returned_at_once",
+        "a_write_that_answered_with_an_error_but_happened_is_done",
+        "a_write_that_answered_with_an_error_and_did_not_happen_is_failed",
+        "a_write_whose_state_cannot_be_read_is_unknown_not_failed",
+        "a_write_the_rate_limit_always_refused_changed_nothing_and_is_not_read_back",
+        "praxis_gh_waits_out_the_rate_limit_and_passes_the_answer_through",
+        "praxis_gh_gives_up_with_75_and_says_nothing_changed",
+        "praxis_gh_write_reads_githubs_state_before_calling_an_error_a_failure",
+        "a_local_job_is_told_which_praxis_runs_it"
+      ],
+      "praxis_has": "praxis gh (src/injob.rs), called by a job as \"$PRAXIS_BIN\" gh: waits out the rate limit, and with --write reads GitHub's state back after an error answer; PRAXIS_BIN is not yet set for vm or remote jobs"
     },
     {
       "id": 14,

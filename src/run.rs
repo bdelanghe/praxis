@@ -17,6 +17,8 @@ use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_INTERPRETER: &str = "/bin/bash";
+/// The variable that names the praxis binary inside a local job.
+pub const BIN_ENV: &str = "PRAXIS_BIN";
 
 /// One line of a job's output is kept up to this many bytes; the rest of that line is dropped.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -255,6 +257,11 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     if !remote {
         for (item, value) in req.secrets {
             env.insert(crate::secrets::env_name(item), value.clone());
+        }
+        // The praxis running the job, for its in-job verbs (`"$PRAXIS_BIN" gh -- ...`, see injob) whatever the
+        // job's PATH. Like a secret, it is added after the digest: it names this binary, not the job's environment.
+        if let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
+            env.insert(BIN_ENV.into(), exe.to_string_lossy().to_string());
         }
     }
     let started_at = clock::now_iso();
@@ -565,6 +572,16 @@ mod tests {
         assert_eq!(o.run.exit, Some(3));
         assert_eq!(o.run.summary, "exit 3; 0 lines of output (no output at all)");
         assert_eq!(o.run.output_digest, sha256_hex(&o.log));
+    }
+
+    #[test]
+    fn a_local_job_is_told_which_praxis_runs_it() {
+        let (t, job, bytes, caller) = setup("echo \"bin=$PRAXIS_BIN\"", &[]);
+        let o = go(&t, &job, &bytes, &caller, &BTreeMap::new()).unwrap();
+        let log = String::from_utf8_lossy(&o.log).to_string();
+        let exe = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        assert!(log.contains(&format!("bin={}\"", exe.to_string_lossy())), "{log}");
+        assert_eq!(o.run.env_digest, env_digest(&build_env(&job.manifest, &caller, &BTreeMap::new())), "the binary's path is not part of the environment's digest");
     }
 
     #[test]

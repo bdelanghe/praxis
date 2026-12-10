@@ -9,6 +9,9 @@ claim-on-basis start/finish wrappers. Plan: `~/.lobby/ops/decisions/PLAN-2026-11
   into facto graph `praxis`. Current state and every named query are derived on read.
 - A job never inherits the caller's environment. `sandbox` runs under sandbox-exec and is refused where
   sandbox-exec cannot run; `vm` (limactl) and `remote` (ssh) run on their `--target`.
+- A job calls praxis for what every job needs (`src/injob.rs`; a local job finds the binary in `PRAXIS_BIN`):
+  `praxis gh -- <gh args>` waits out GitHub's rate limit and logs each wait, and `praxis gh --write W --read-back
+  <check> -- <gh args>` reads GitHub's state before it calls an error answer a failure.
 
 Status: slices a-d of step 2. `nix develop -c cargo test`: 64 passed (run by claude-break-glass,
 2026-11-07). Slice e (sandbox-exec backend, per-job 1Password secrets): 78 tests passed. Slice f (`vm` via limactl,
