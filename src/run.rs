@@ -30,6 +30,57 @@ pub const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
 pub const TAIL_BYTES: usize = 256 * 1024;
 /// The part of `MAX_LOG_BYTES` kept for the note between the head and the tail.
 const NOTE_BYTES: usize = 256;
+/// A run silent for longer than this, when its last line announced no wait, has the silence named in its summary
+/// (must-do 15: no silent waits). A line announces a wait with "next look in N s" (the shape `praxis wait` and
+/// `praxis gh` log); then the silence may last N s and `LOOK_GRACE_S` for the look itself.
+pub const QUIET_LIMIT_S: f64 = 60.0;
+pub const LOOK_GRACE_S: f64 = 30.0;
+
+/// The longest silence in a run that no wait announced. Times are seconds since the run started.
+#[derive(Default)]
+struct Quiet {
+    last_s: f64,
+    allowed_s: f64,
+    longest_s: f64,
+}
+
+impl Quiet {
+    fn gap(&mut self, at_s: f64) {
+        let g = at_s - self.last_s;
+        if g > QUIET_LIMIT_S.max(self.allowed_s) {
+            self.longest_s = self.longest_s.max(g);
+        }
+        self.last_s = at_s;
+    }
+    /// A line of output at `at_s`: the silence before it is measured, and the wait it announces, if any, allowed.
+    fn line(&mut self, at_s: f64, text: &str) {
+        self.gap(at_s);
+        self.allowed_s = announced_wait_s(text).map_or(0.0, |s| s + LOOK_GRACE_S);
+    }
+    /// The job ended at `at_s`: the silence after its last line counts too.
+    fn end(&mut self, at_s: f64) {
+        self.gap(at_s);
+    }
+    /// What the summary says about it: nothing, or "; silent for N s without saying why".
+    fn note(&self) -> String {
+        if self.longest_s > 0.0 {
+            format!("; silent for {:.0} s without saying why", self.longest_s)
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// The seconds a line says the job will wait: "next look in N s".
+fn announced_wait_s(text: &str) -> Option<f64> {
+    const SAYS: &str = "next look in ";
+    let rest = &text[text.find(SAYS)? + SAYS.len()..];
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || !rest[digits..].starts_with(" s") {
+        return None;
+    }
+    rest[..digits].parse().ok()
+}
 
 pub struct RunRequest<'a> {
     pub job: &'a Job,
@@ -376,6 +427,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     let mut last_proc = started.checked_sub(Duration::from_secs(1)).unwrap_or(started);
     let mut last_sys = Instant::now();
     let (mut first_out, mut last_event, mut max_gap) = (None::<Instant>, started, 0.0f64);
+    let mut quiet = Quiet::default();
     let mut log_full = false;
     // Once the log is full: the latest entries (at most TAIL_BYTES of them) and how many older ones were let go.
     let (mut tail, mut tail_bytes, mut left_out) = (std::collections::VecDeque::<Vec<u8>>::new(), 0usize, 0u64);
@@ -393,6 +445,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
             text = text.chars().take(keep).collect();
             text.push_str(&format!(" [praxis: line cut at {MAX_LINE_BYTES} bytes]"));
         }
+        quiet.line(now.duration_since(started).as_secs_f64(), &text);
         on_line(stream, &text);
         let entry = log_line(stream, &text);
         if !log_full && log.len() + entry.len() <= MAX_LOG_BYTES - TAIL_BYTES - NOTE_BYTES {
@@ -468,6 +521,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     cleanup();
     // The silence between the last output and the end counts too.
     max_gap = max_gap.max(exited_at.unwrap_or_else(Instant::now).saturating_duration_since(last_event).as_secs_f64());
+    quiet.end(exited_at.unwrap_or_else(Instant::now).saturating_duration_since(started).as_secs_f64());
     if let Some(a) = acc.as_mut() {
         a.system(report::system_sample());
     }
@@ -476,6 +530,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     let status = status.expect("loop exits only after the child exited");
     let (exit, signal) = (status.code(), status.signal());
     let nothing = if lines == 0 { " (no output at all)".to_string() } else if log_full { format!(" ({left_out} lines left out of the middle of the log)") } else { String::new() };
+    let nothing = format!("{nothing}{}", quiet.note());
     let summary = if let Some(s) = interrupted {
         format!("interrupted: praxis got {} and killed the job; {lines} lines of output{nothing}", signal_name(s))
     } else if timed_out {
@@ -592,6 +647,38 @@ mod tests {
         let mut given = build_env(&job.manifest, &caller, &BTreeMap::new());
         given.insert("PRAXIS_MODE".to_string(), "apply".to_string());
         assert_eq!(o.run.env_digest, env_digest(&given), "the binary's path is not part of the environment's digest");
+    }
+
+    #[test]
+    fn a_silence_nobody_announced_is_named_in_the_summary() {
+        let mut q = Quiet::default();
+        q.line(0.5, "cloning");
+        q.line(40.0, "cloned");
+        assert_eq!(q.note(), "", "a silence of a minute or less is not flagged");
+        q.line(130.0, "pushed");
+        q.line(135.0, "praxis: waiting: checks of abc to pass; look 1 of 30 said not yet; next look in 20 s (at 12:00:00Z)");
+        q.end(140.0);
+        assert_eq!(q.note(), "; silent for 90 s without saying why");
+        let mut q = Quiet::default();
+        q.end(75.0);
+        assert_eq!(q.note(), "; silent for 75 s without saying why", "a job silent from start to end");
+    }
+
+    #[test]
+    fn an_announced_wait_is_not_a_silence_until_it_overruns() {
+        let mut q = Quiet::default();
+        q.line(1.0, "praxis: waiting: GitHub's rate limit refused gh api user (HTTP 403); retry 1 of 30; next look in 60 s (at 12:01:00Z)");
+        q.line(80.0, "praxis: waiting: GitHub's rate limit refused gh api user (HTTP 403); retry 2 of 30; next look in 60 s (at 12:02:20Z)");
+        q.line(240.0, "answered");
+        assert_eq!(q.note(), "; silent for 160 s without saying why", "79 s after a 60 s wait is allowed; 160 s is not");
+        let mut q = Quiet::default();
+        q.line(1.0, "waiting for checks of abc123 (running: check); next look in 120 s");
+        q.end(140.0);
+        assert_eq!(q.note(), "", "a runner script's own announcement counts too");
+        assert_eq!(announced_wait_s("next look in 20 s (at x)"), Some(20.0));
+        for not in ["next look in s", "next look in 20 minutes", "look again soon", "next look in -5 s"] {
+            assert_eq!(announced_wait_s(not), None, "{not}");
+        }
     }
 
     #[test]
