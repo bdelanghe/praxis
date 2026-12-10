@@ -45,11 +45,19 @@ fn one_line(s: &str) -> String {
     s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(120).collect()
 }
 
+/// The only title whose approval runs a job: praxis queues every intent as this title (src/chitin.rs).
+pub const APPROVER: &str = "bobby";
+/// The verifiers chitin names when a person signed (chitin src/pending.ts writeJob): a declared signer
+/// executable (Touch ID on the Mac) or a passkey. Any other value, or none, is not a person's signature.
+pub const VERIFIERS: &[&str] = &["external-signer", "webauthn"];
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Intent {
     pub id: String,
     pub text: String,
     pub signed_at: u64,
+    /// The title the intent was signed as (the record's `as`).
+    pub signer: String,
     pub verifier: String,
     pub closed: bool,
 }
@@ -71,6 +79,8 @@ pub enum Refusal {
     Closed,
     /// The signed mode does not cover this run (an apply on a dry signature).
     WrongMode { signed: String, want: Mode },
+    /// Signed as another title, or by no verifier praxis accepts.
+    NotThePerson { signer: String, verifier: String },
 }
 
 impl fmt::Display for Refusal {
@@ -85,6 +95,7 @@ impl fmt::Display for Refusal {
             Refusal::Replay => write!(f, "REPLAY: this approval was already used"),
             Refusal::Closed => write!(f, "CLOSED: the approval was closed"),
             Refusal::WrongMode { signed, want } => write!(f, "MODE: the signature covers {signed}, and this is {} run; sign it for apply", if *want == Mode::Apply { "an apply" } else { "a dry" }),
+            Refusal::NotThePerson { signer, verifier } => write!(f, "NOT-THE-PERSON: signed as {signer:?} by {verifier:?}; only {APPROVER} signing with {} counts", VERIFIERS.join(" or ")),
         }
     }
 }
@@ -98,6 +109,9 @@ fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 pub fn verify(job: &Job, intent: &Intent, now: u64, consumed: bool) -> Result<(), Refusal> {
     if field(&intent.text, "praxis-job") != Some(job.id.as_str()) {
         return Err(Refusal::WrongJob);
+    }
+    if intent.signer != APPROVER || !VERIFIERS.contains(&intent.verifier.as_str()) {
+        return Err(Refusal::NotThePerson { signer: intent.signer.clone(), verifier: intent.verifier.clone() });
     }
     let signed = field(&intent.text, "praxis-digest").and_then(|d| d.strip_prefix("sha256:")).ok_or(Refusal::MissingDigest)?;
     let current = job.digest();
@@ -119,7 +133,7 @@ pub fn verify(job: &Job, intent: &Intent, now: u64, consumed: bool) -> Result<()
     Ok(())
 }
 
-/// Reads chitin's signed intents (`$STATE/chitin/jobs/<id>.json`, src/jobs.ts `Job`) that name this job,
+/// Reads chitin's signed intents (`$STATE/chitin/jobs/<id>.json`, src/pending.ts `JobRecord`) that name this job,
 /// newest first. A file that does not parse is skipped, never trusted.
 pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
     let Ok(rd) = std::fs::read_dir(chitin_jobs_dir) else { return vec![] };
@@ -134,6 +148,7 @@ pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
             Some(Intent {
                 id: j.get("id")?.as_str()?.to_string(),
                 signed_at: clock::parse_iso(signed.get("at")?.as_str()?)?,
+                signer: j.get("as").and_then(Value::as_str).unwrap_or("").to_string(),
                 verifier: signed.get("verifier").and_then(Value::as_str).unwrap_or("unknown").to_string(),
                 closed: j.get("closed").map_or(false, |c| !c.is_null()),
                 text,
@@ -185,13 +200,28 @@ mod tests {
     use std::fs;
 
     fn signed(j: &Job, id: &str, at: u64) -> Intent {
-        Intent { id: id.into(), text: intent_text(j), signed_at: at, verifier: "touchid".into(), closed: false }
+        Intent { id: id.into(), text: intent_text(j), signed_at: at, signer: APPROVER.into(), verifier: "external-signer".into(), closed: false }
     }
 
     #[test]
     fn a_matching_fresh_unused_approval_passes() {
         let j = job("0123456789ab", "t", None, false);
         assert_eq!(verify(&j, &signed(&j, "i1", 1000), 1100, false), Ok(()));
+    }
+
+    #[test]
+    fn only_the_approver_signing_with_a_known_verifier_counts() {
+        let j = job("0123456789ab", "t", None, false);
+        let ok = signed(&j, "i1", 1000);
+        let mut passkey = ok.clone();
+        passkey.verifier = "webauthn".into();
+        assert_eq!(verify(&j, &passkey, 1100, false), Ok(()));
+        for (signer, verifier) in [("seat-a", "external-signer"), ("bobby", "unknown"), ("bobby", "touchid"), ("", "webauthn"), ("bobby", "")] {
+            let mut i = ok.clone();
+            i.signer = signer.into();
+            i.verifier = verifier.into();
+            assert_eq!(verify(&j, &i, 1100, false), Err(Refusal::NotThePerson { signer: signer.into(), verifier: verifier.into() }), "{signer} {verifier}");
+        }
     }
 
     #[test]
@@ -263,7 +293,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let jr = Journal::open(d.path()).unwrap();
         let j = job("0123456789ab", "t", None, false);
-        let at = |text: String| Intent { id: "i1".into(), text, signed_at: 1000, verifier: "touchid".into(), closed: false };
+        let at = |text: String| Intent { id: "i1".into(), text, signed_at: 1000, signer: APPROVER.into(), verifier: "external-signer".into(), closed: false };
         let dry = vec![at(intent_text_for(&j, Mode::Dry))];
         let e = pick(&j, &dry, &jr, 1100, Mode::Apply).unwrap_err();
         assert!(matches!(e, Refusal::WrongMode { .. }) && e.to_string().starts_with("MODE"), "{e}");
@@ -307,7 +337,7 @@ mod tests {
         fs::write(d.path().join("other.json"), serde_json::json!({"id":"112233445566","text":"praxis-job: ffffffffffff","signed":{"at":"2026-11-07T18:08:07Z"}}).to_string()).unwrap();
         let v = find_intents(d.path(), "0123456789ab");
         assert_eq!(v.len(), 1);
-        assert_eq!((v[0].id.as_str(), v[0].signed_at, v[0].verifier.as_str(), v[0].closed), ("aabbccddeeff", 1_794_074_887, "webauthn", false));
+        assert_eq!((v[0].id.as_str(), v[0].signed_at, v[0].signer.as_str(), v[0].verifier.as_str(), v[0].closed), ("aabbccddeeff", 1_794_074_887, "bobby", "webauthn", false));
         assert!(find_intents(&d.path().join("missing"), "0123456789ab").is_empty());
     }
 }
