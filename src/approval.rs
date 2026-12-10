@@ -133,7 +133,7 @@ pub fn verify(job: &Job, intent: &Intent, now: u64, consumed: bool) -> Result<()
     Ok(())
 }
 
-/// Reads chitin's signed intents (`$STATE/chitin/jobs/<id>.json`, src/jobs.ts `Job`) that name this job,
+/// Reads chitin's signed intents (`$STATE/chitin/jobs/<id>.json`, src/pending.ts `JobRecord`) that name this job,
 /// newest first. A file that does not parse is skipped, never trusted.
 pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
     let Ok(rd) = std::fs::read_dir(chitin_jobs_dir) else { return vec![] };
