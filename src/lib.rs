@@ -8,6 +8,7 @@
 //! - `fold`: current state and the named queries, derived on read from the journal.
 //! - `env`: the explicit environment a job gets (never the caller's PATH).
 //! - `run`: spawn a job, capture everything, never return an empty failure.
+//! - `injob`: the verbs a job calls (`praxis gh`: rate limits waited out, error answers read back).
 //! - `approval`: bind a chitin-approved intent to a job by its digest.
 //! - `chitin`: argv for queueing an intent and reporting back (no shell strings).
 //! - `facto`: the graph projection and its HTTP sync.
@@ -27,6 +28,7 @@ pub mod env;
 pub mod facto;
 pub mod fold;
 pub mod import;
+pub mod injob;
 pub mod journal;
 pub mod live;
 pub mod model;

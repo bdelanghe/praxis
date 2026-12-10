@@ -1,5 +1,5 @@
 //! praxis: list | show <id> | run <id> | live <name> | log <id> | queue | sitting | retire | resume | sync-node | node-serve | node
-//! | query | sync | import-fleet-run
+//! | query | sync | import-fleet-run, and for jobs to call: gh (injob)
 //! list, show, queue, node and sync-node take --json; query always prints JSON. Nothing here reads the caller's PATH.
 use anyhow::{anyhow, bail, Context, Result};
 use praxis::fold::{Page, Snapshot};
@@ -128,10 +128,14 @@ fn main() {
 fn real_main() -> Result<()> {
     let mut a: Vec<String> = std::env::args().skip(1).collect();
     if a.is_empty() || matches!(a[0].as_str(), "-h" | "help") {
-        println!("{USAGE}");
+        println!("{USAGE}\n{}", praxis::injob::USAGE);
         return Ok(());
     }
     let cmd = a.remove(0);
+    // The in-job verbs first: their arguments (gh's --json among them) pass through untouched.
+    if let Some(code) = praxis::injob::command(&cmd, &a, &mut praxis::injob::System::from_env()) {
+        std::process::exit(code);
+    }
     let json = flag(&mut a, "--json");
     match cmd.as_str() {
         "list" => {
