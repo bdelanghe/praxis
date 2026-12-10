@@ -18,7 +18,10 @@ permissions:
   contents: read
 
 jobs:
+  # The shared baseline's jobs run on GitHub-hosted runners (bounded-systems/ci-workflows hard-codes ubuntu-latest), whose minutes are
+  # held at $0 (2026-12-10): it runs only when the repository variable HOSTED_RUNNERS is "on"; otherwise it is skipped. Report-only.
   baseline:
+    if: vars.HOSTED_RUNNERS == 'on'
     permissions:
       contents: read
     uses: bounded-systems/ci-workflows/.github/workflows/baseline.yml@313053b174f4bcbd4613d28af6e7ed301d471c86 # baseline.yml (ci-workflows#100, merged)
