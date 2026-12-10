@@ -1,6 +1,7 @@
 //! The one-time read of fleet-run's pending jobs (`~/.local/state/fleet-run/pending/*.sh`).
-//! The `# title:` / `# from:` headers are read tolerantly, once, and kept as data: they are never
-//! trusted for anything but display, and nothing about a job is derived from parsing them later.
+//! The `# title:`, `# from:` and `# runs-on:` headers and an `Undo:` comment are read tolerantly, once, into
+//! the job's title, asker, placement and undo, which the signature then covers; nothing about a job is
+//! derived from parsing them later.
 use crate::ops::{self, QueueSpec};
 use crate::journal::Journal;
 use crate::model::{Boundary, Job};
