@@ -171,6 +171,10 @@ pub struct Manifest {
     /// Signed like the rest. Without it a dry run does not run the script at all (`ops::run_job`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_mode: bool,
+    /// The script's own arguments, after its path (`start-run <script> [args]`, `praxis start-script`). Signed: other
+    /// arguments are another job. Empty for every job queued before them, so their digests are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
 }
 
 /// What a run is for: `Dry` changes nothing, `Apply` does the job's effect. `praxis run` is dry unless
@@ -261,6 +265,12 @@ impl Manifest {
             (Boundary::Vm | Boundary::Remote, Some(_)) => {}
             (_, Some(_)) => return Err("a target is only for boundary vm or remote".into()),
             (_, None) => {}
+        }
+        if !self.args.is_empty() && matches!(self.boundary, Boundary::Vm | Boundary::Remote) {
+            return Err(format!("script arguments run only on this machine (boundary session, none or sandbox), not {}", self.boundary.as_str()));
+        }
+        if self.args.iter().any(|x| x.contains('\0')) {
+            return Err("a script argument has a NUL byte".into());
         }
         for d in &self.path {
             if !abs_clean(d) {
@@ -502,6 +512,26 @@ pub struct RunStart {
     pub started_at: String,
 }
 
+/// A fleet-decisions script that became a job (`praxis import-fleet-run DIR --declared`): which job, the file it
+/// was read from, and its digest then. The file is retired after the job's first real run (`import::retire_scripts`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct ScriptImport {
+    pub job: String,
+    /// The script's absolute path at import.
+    pub from: String,
+    pub script_sha256: String,
+}
+
+/// An imported script moved into `retired/` beside it, after `run`, the first real successful run of `job`.
+/// Never deleted: `to` is where it is now.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct ScriptRetirement {
+    pub run: String,
+    pub job: String,
+    pub from: String,
+    pub to: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,6 +556,7 @@ mod tests {
             data: None,
             runs_on: None,
             dry_mode: false,
+            args: vec![],
         }
     }
 
@@ -538,6 +569,12 @@ mod tests {
         let mut dry = manifest();
         dry.dry_mode = true;
         assert_ne!(mk(dry).digest(), before, "declaring a dry mode is part of what is signed");
+        assert!(!serde_json::to_string(&manifest()).unwrap().contains("args"), "a job without arguments digests as before");
+        let mut with_args = manifest();
+        with_args.args = vec!["--fast".into()];
+        let mut other_args = manifest();
+        other_args.args = vec!["--slow".into()];
+        assert!(mk(with_args.clone()).digest() != before && mk(with_args).digest() != mk(other_args).digest(), "the arguments are signed");
         assert_eq!((Mode::parse("dry"), Mode::parse("apply"), Mode::parse("x")), (Some(Mode::Dry), Some(Mode::Apply), None));
     }
 

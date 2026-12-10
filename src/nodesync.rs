@@ -240,6 +240,8 @@ fn kind_of(e: &Event) -> &'static str {
         Event::NodeSeen { .. } => "node-seen",
         Event::JobPlaced { .. } => "job-placed",
         Event::RunStarted { .. } => "run-started",
+        Event::ScriptImported { .. } => "script-imported",
+        Event::ScriptRetired { .. } => "script-retired",
     }
 }
 

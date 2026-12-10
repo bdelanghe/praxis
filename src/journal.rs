@@ -2,7 +2,7 @@
 //! ledger. Everything in it is a fact; current state is folded from it (`fold`). Facto is the projection
 //! (`facto`), so a job queued while facto is down is not lost.
 use crate::digest::sha256_hex;
-use crate::model::{Job, Run, RunStart, Sitting, State};
+use crate::model::{Job, Run, RunStart, ScriptImport, ScriptRetirement, Sitting, State};
 use crate::report::{ExecutionReport, Node};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,10 @@ pub enum Event {
     JobPlaced { at: String, job: String, node: String, why: String },
     /// A run is starting (who, what, where, which process and log). Its end is the RunRecorded with its id.
     RunStarted { at: String, start: RunStart },
+    /// A fleet-decisions script became this job; it is retired after the job's first real run.
+    ScriptImported { at: String, import: ScriptImport },
+    /// An imported script was moved into retired/ after its job's first real run: part of that run's record.
+    ScriptRetired { at: String, retirement: ScriptRetirement },
 }
 
 pub struct Journal {

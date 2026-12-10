@@ -265,12 +265,16 @@
       "area": "moving",
       "must": "Every script in fleet-decisions becomes a Praxis job under the same name (land/*, post/*, publish/*, push/*, switch/*, runner/*); the old script is retired once its Praxis job has run once for real.",
       "runner_today": "the scripts in fleet-decisions",
-      "status": "missing",
+      "status": "now",
       "tests": [
-        "import_is_once_and_unclassified_means_session"
-      ],
-      "praxis_has": "import-fleet-run DIR queues *.sh as legacy jobs at the session boundary; PR 21 names them from `# job:`",
-      "gap": "not run over fleet-decisions, and nothing retires a script after its first real Praxis run"
+        "import_is_once_and_unclassified_means_session",
+        "a_declared_import_names_jobs_from_their_job_line_and_skips_the_rest_with_a_reason",
+        "a_declared_reimport_is_idempotent_and_a_changed_script_is_a_new_version",
+        "a_real_successful_run_retires_its_imported_script_into_retired_once",
+        "a_dry_run_a_failed_run_a_stale_run_and_a_changed_script_retire_nothing",
+        "praxis_retire_without_apply_moves_nothing_and_with_it_moves_once",
+        "praxis_retire_is_dry_by_default_and_an_imported_script_retires_after_its_first_real_run"
+      ]
     },
     {
       "id": 19,

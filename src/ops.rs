@@ -47,6 +47,10 @@ pub struct QueueSpec {
     pub sitting: Option<SittingRef>,
     /// The script honors PRAXIS_MODE=dry (see `Manifest::dry_mode`).
     pub dry_mode: bool,
+    /// The earlier version this job replaces (a changed imported script; see `import::import_declared`).
+    pub supersedes: Option<String>,
+    /// The script's own arguments (see `Manifest::args`).
+    pub args: Vec<String>,
 }
 
 pub fn new_sitting(j: &Journal, title: &str, asker: &str) -> Result<Sitting> {
@@ -113,9 +117,10 @@ pub fn queue(j: &Journal, spec: QueueSpec, names: &crate::name::Spec) -> Result<
             data: spec.data,
             runs_on: spec.runs_on,
             dry_mode: spec.dry_mode,
+            args: spec.args,
         },
         sitting: spec.sitting,
-        supersedes: None,
+        supersedes: spec.supersedes,
     };
     job.validate().map_err(|e| anyhow!(e))?;
     let at = clock::now_iso();
@@ -212,6 +217,9 @@ pub fn review(job: &Job) -> String {
     rows.push(("secrets", list(m.secrets.clone(), "none")));
     rows.push(("inputs", list(m.inputs.iter().map(|i| format!("{}:{}", i.name, format!("{:?}", i.kind).to_lowercase())).collect(), "none")));
     rows.push(("timeout", format!("{}s", m.timeout_secs)));
+    if !m.args.is_empty() {
+        rows.push(("arguments", m.args.iter().map(|x| format!("{x:?}")).collect::<Vec<_>>().join(" ")));
+    }
     rows.push(("dry mode", if m.dry_mode { "yes: run with PRAXIS_MODE=dry it changes nothing" } else { "no: a dry run does not run this script" }.into()));
     if let Some(r) = &m.requires {
         rows.push(("requires", serde_json::to_string(r).unwrap_or_default()));
@@ -477,6 +485,15 @@ pub fn runs(j: &Journal, node: &str, page: crate::fold::Page) -> Result<Vec<crat
     Ok(rows)
 }
 
+/// `"\n  now: <its praxis runs line>"` for job `job`'s live run (its newest start without an end), else "". A refusal
+/// because a job or name is already running ends with it, so starting again shows where the run is and what it last said.
+pub fn now_line(j: &Journal, snap: &Snapshot, job: &str) -> String {
+    let Some(start) = snap.starts.iter().rev().find(|s| s.job == job && snap.run_end(&s.id).is_none()) else { return String::new() };
+    let Some(mut row) = snap.run_row(&start.id) else { return String::new() };
+    row.last_line = last_line(j, snap, &row);
+    format!("\n  now: {}", run_list_line(&row))
+}
+
 /// A live run's newest log line; an ended run's newest line of output, else what its end says. One line,
 /// control characters shown as text, cut at 160 characters.
 fn last_line(j: &Journal, snap: &Snapshot, row: &crate::fold::RunRow) -> String {
@@ -554,6 +571,8 @@ pub struct RunResult {
     pub report: Result<String, String>,
     /// For a dry run: the exact line that applies it (`apply_line`), to be printed last.
     pub apply_line: Option<String>,
+    /// For a real run of an imported script's job: what became of the script (`import::retire_scripts`).
+    pub script: Vec<String>,
 }
 
 /// `run_id`: the id a detached start already printed, so its refusal is found under it.
@@ -573,14 +592,16 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
     match snap.state_of(id) {
         State::Retired => bail!("{}", describe(snap, id)),
         State::Done => bail!("job {id} is already done"),
-        State::Running => bail!("job {id} is already running"),
+        State::Running => bail!("job {id} is already running{}", now_line(j, snap, id)),
         State::Waiting | State::Failed | State::AwaitingHands => {}
     }
     // fleet:job-name/1: one live run per name, Praxis's or start-run.sh's (crate::live, the check both ask), and no
     // start of either while two open jobs share it (a sync from another node can bring a second one in; queue alone never makes one).
     if !job.name.is_empty() {
         if let Some(why) = crate::live::check(snap, &ctx.runs_dir, &job.name, &job.id) {
-            bail!("{why}");
+            // A live Praxis run of the name also says where it is (its praxis runs line).
+            let live = snap.open_named(&job.name).into_iter().find(|o| o.id != job.id && snap.state_of(&o.id) == State::Running);
+            bail!("{why}{}", live.map(|o| now_line(j, snap, &o.id)).unwrap_or_default());
         }
         let others: Vec<&Job> = snap.open_named(&job.name).into_iter().filter(|o| o.id != job.id).collect();
         if !others.is_empty() {
@@ -621,6 +642,11 @@ pub fn check_placement(job: &Job, node_id: &str) -> Result<()> {
 }
 
 /// A refusal is a fact too, so "why did nothing happen" has an answer in the record.
+/// The signature an apply of `job` would use, if one is waiting among chitin's signed intents; nothing is used up.
+pub fn signature(j: &Journal, job: &Job, chitin_jobs_dir: &std::path::Path, mode: Mode) -> std::result::Result<approval::Intent, Refusal> {
+    approval::pick(job, &approval::find_intents(chitin_jobs_dir, &job.id), j, clock::now_secs(), mode)
+}
+
 fn record_refusal(j: &Journal, job: &Job, ctx: &RunCtx, e: anyhow::Error) -> anyhow::Error {
     match j.append(&Event::RunRecorded { at: clock::now_iso(), run: refused_run(job, &e.to_string(), ctx.run_id.as_deref()) }) {
         Ok(()) => e,
@@ -715,12 +741,19 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     j.append(&Event::ReportRecorded { at: clock::now_iso(), report: rep })?;
     if dry {
         let line = apply_line(&Snapshot::from_events(&j.load()?), &job, &ctx.inputs);
-        return Ok(RunResult { run: outcome.run, report: Err("a dry run is not reported to the asker".into()), apply_line: Some(line) });
+        return Ok(RunResult { run: outcome.run, report: Err("a dry run is not reported to the asker".into()), apply_line: Some(line), script: vec![] });
     }
+    // Item 18: a fleet-decisions script whose job just had its first real successful run is retired into
+    // retired/ beside it, before the job is marked done. A failure here is said, and never fails the run.
+    let script = if outcome.run.succeeded() {
+        crate::import::retire_scripts(j, Some(&job.id), true).map(|v| v.iter().map(|f| f.line(true)).collect::<Vec<String>>()).unwrap_or_else(|e| vec![format!("could not retire the imported script: {e:#}")])
+    } else {
+        vec![]
+    };
     set(j, id, if outcome.run.succeeded() { State::Done } else { State::Failed }, "praxis", &outcome.run.summary)?;
     advance_sitting(j, &job)?;
     let report = if ctx.report { chitin::report(&ctx.home, &job, &outcome.run).map_err(|e| e.to_string()) } else { Err("not reported (--no-report)".into()) };
-    Ok(RunResult { run: outcome.run, report, apply_line: None })
+    Ok(RunResult { run: outcome.run, report, apply_line: None, script })
 }
 
 /// Bobby has done the thing a hands step asked for. Needs his signature on the step, like a run does.
@@ -1372,6 +1405,45 @@ mod tests {
         assert!(lines[2].starts_with(&format!("{}: done, apply, ", a.name)) && lines[2].ends_with("; last line: mode=apply"), "{}", lines[2]);
         assert!(lines[3].starts_with(&format!("{}: done, dry, ", a.name)) && lines[3].ends_with("; last line: mode=dry"), "{}", lines[3]);
         assert!(lines.iter().all(|l| !l.contains('\n') && !l.contains('\t') && !l.contains('|')), "plain lines, no table");
+    }
+
+    #[test]
+    fn a_real_successful_run_retires_its_imported_script_into_retired_once() {
+        let mut w = world();
+        let dir = w._t.path().join("fleet-decisions");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("land-x.sh"), "#!/bin/sh\n# job: land/x\n# from: seat-a\necho landed\n").unwrap();
+        fs::write(dir.join("land-f.sh"), "#!/bin/sh\n# job: land/f\n# from: seat-a\nexit 3\n").unwrap();
+        let (jobs, skipped) = crate::import::import_declared(&w.j, &dir, &crate::name::tests::spec()).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (f, x) = (&jobs[0], &jobs[1]);
+        assert_eq!((f.name.as_str(), x.name.as_str()), ("land/f", "land/x"));
+        sign(&w, x, "aaaaaaaaaaaa");
+        sign(&w, f, "bbbbbbbbbbbb");
+
+        // a dry run: an imported script declares no dry mode, so it does not run, and nothing moves
+        w.ctx.apply = false;
+        assert!(run_job(&w.j, &x.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("declares no dry mode"));
+        assert!(dir.join("land-x.sh").exists() && !dir.join("retired").exists());
+
+        // a real run that fails retires nothing
+        w.ctx.apply = true;
+        let r = run_job(&w.j, &f.id, &w.ctx, &mut |_, _| {}).unwrap();
+        assert!(!r.run.succeeded() && r.script.is_empty(), "{:?}", r.script);
+        assert!(dir.join("land-f.sh").exists() && !dir.join("retired/land-f.sh").exists());
+
+        // the first real successful run retires the script, records the move with the run, and says so
+        let r = run_job(&w.j, &x.id, &w.ctx, &mut |_, _| {}).unwrap();
+        assert!(r.run.succeeded(), "{}", r.run.summary);
+        assert_eq!(r.script.len(), 1, "{:?}", r.script);
+        assert!(r.script[0].starts_with("retired ") && r.script[0].contains(&format!("after run {}", r.run.id)), "{}", r.script[0]);
+        assert!(!dir.join("land-x.sh").exists());
+        assert_eq!(fs::read_to_string(dir.join("retired/land-x.sh")).unwrap(), "#!/bin/sh\n# job: land/x\n# from: seat-a\necho landed\n");
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert_eq!(snap.state_of(&x.id), State::Done);
+        let rec = snap.script_retired_by(&r.run.id).expect("the move is in the run's record");
+        assert!(rec.from.ends_with("fleet-decisions/land-x.sh") && rec.to.ends_with("fleet-decisions/retired/land-x.sh"), "{rec:?}");
+        assert!(crate::import::retire_scripts(&w.j, None, true).unwrap().is_empty(), "once");
     }
 
     #[test]

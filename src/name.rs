@@ -88,12 +88,17 @@ impl Spec {
     /// The name a script declares (`# job: <name>` within the spec's first lines), else the spec's
     /// fallback: the file name, lowercased, without .sh. Not checked here: `check` refuses a bad one.
     pub fn declared(&self, script: &str, file_stem: &str) -> String {
+        self.declared_line(script).unwrap_or_else(|| file_stem.to_lowercase())
+    }
+
+    /// Only the name a script declares on its `# job: <name>` line within the spec's first lines; no fallback.
+    /// Not checked here either.
+    pub fn declared_line(&self, script: &str) -> Option<String> {
         script
             .lines()
             .take(self.declare_within)
             .find_map(|l| l.strip_prefix(DECLARE_PREFIX).map(|n| n.trim_end_matches(' ')).filter(|n| !n.is_empty() && !n.contains(' ')))
             .map(str::to_string)
-            .unwrap_or_else(|| file_stem.to_lowercase())
     }
 }
 
