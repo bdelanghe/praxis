@@ -181,12 +181,11 @@
         "a_write_that_answered_with_an_error_and_did_not_happen_is_failed",
         "a_write_whose_state_cannot_be_read_is_unknown_not_failed",
         "a_write_the_rate_limit_always_refused_changed_nothing_and_is_not_read_back",
-        "praxis_gh_waits_out_the_rate_limit_and_passes_the_answer_through",
-        "praxis_gh_gives_up_with_75_and_says_nothing_changed",
-        "praxis_gh_write_reads_githubs_state_before_calling_an_error_a_failure",
+        "praxis_github_waits_out_the_rate_limit_and_passes_the_answer_through",
+        "praxis_github_gives_up_with_75_and_says_nothing_changed",
         "a_local_job_is_told_which_praxis_runs_it"
       ],
-      "praxis_has": "praxis gh (src/injob.rs), called by a job as \"$PRAXIS_BIN\" gh: waits out the rate limit, and with --write reads GitHub's state back after an error answer; PRAXIS_BIN is not yet set for vm or remote jobs"
+      "praxis_has": "every GitHub call through cake (src/injob.rs through_cake), as a job's \"$PRAXIS_BIN\" github: waits out the rate limit; gh_write reads GitHub's state back after an error answer from a cake write verb, but cake has no narrow write verb yet, so praxis gh refuses writes (item 16); PRAXIS_BIN is not yet set for vm or remote jobs"
     },
     {
       "id": 14,
@@ -223,16 +222,29 @@
         "a_silence_nobody_announced_is_named_in_the_summary",
         "an_announced_wait_is_not_a_silence_until_it_overruns"
       ],
-      "praxis_has": "praxis wait --reason --every --max -- <check> logs every wait with its reason and next look (praxis gh waits the same way); the run summary names any silence over a minute that no \"next look in N s\" line announced"
+      "praxis_has": "praxis wait --reason --every --max -- <check> logs every wait with its reason and next look (a rate-limited GitHub call waits the same way); the run summary names any silence over a minute that no \"next look in N s\" line announced"
     },
     {
       "id": 16,
       "area": "in-job",
       "must": "GitHub batches go through cake or the gh proxy, never raw gh loops; GraphQL in batches; the shared 5000 an hour stays under half.",
       "runner_today": "feedback: GitHub REST budget is shared",
-      "status": "missing",
-      "tests": [],
-      "gap": "nothing routes or meters a job's GitHub calls"
+      "status": "now",
+      "tests": [
+        "every_github_call_goes_through_cake",
+        "a_raw_gh_call_or_write_is_refused_naming_that_cake_has_no_write_verb_for_it",
+        "praxis_gh_and_its_writes_are_refused_because_cake_has_no_write_verb_for_them",
+        "without_cake_or_its_verb_nothing_is_sent_and_the_verb_is_named",
+        "a_call_cake_refuses_for_the_shared_budget_is_not_retried_and_says_when_it_resets",
+        "a_tight_loop_is_refused_before_anything_is_sent",
+        "the_loop_guard_counts_one_jobs_calls_in_the_last_minute",
+        "many_pull_requests_are_one_read",
+        "praxis_github_calls_go_through_cake_and_never_raw_gh",
+        "praxis_github_prs_reads_many_pull_requests_in_one_query",
+        "a_job_polling_github_in_a_tight_loop_is_refused_and_pointed_to_wait_and_once",
+        "a_call_past_the_shared_budget_is_refused_by_cake_and_says_when_it_resets"
+      ],
+      "praxis_has": "every GitHub call of praxis github and the wait/once checks goes through one function to cake (PRAXIS_CAKE, default cake) as one batched GraphQL read, cake gh read (praxis github prs reads many pull requests at once); cake's budget rule refuses a background read inside the reserve with 75 and when it resets, and Praxis passes the 75 on without retrying; no cake or no verb sends nothing, with no fallback to raw gh; praxis gh refuses every call and write with 69, since cake has no narrow write verb (no cake gh call); more than 10 calls a minute from one job is refused as a loop, pointing to praxis wait and praxis once. cake gh read is draft bdelanghe/cake#276, not yet in cake main"
     },
     {
       "id": 17,

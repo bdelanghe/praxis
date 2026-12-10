@@ -32,7 +32,7 @@ pub const TAIL_BYTES: usize = 256 * 1024;
 const NOTE_BYTES: usize = 256;
 /// A run silent for longer than this, when its last line announced no wait, has the silence named in its summary
 /// (must-do 15: no silent waits). A line announces a wait with "next look in N s" (the shape `praxis wait` and
-/// `praxis gh` log); then the silence may last N s and `LOOK_GRACE_S` for the look itself.
+/// a rate-limited GitHub call log); then the silence may last N s and `LOOK_GRACE_S` for the look itself.
 pub const QUIET_LIMIT_S: f64 = 60.0;
 pub const LOOK_GRACE_S: f64 = 30.0;
 
