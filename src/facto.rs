@@ -271,7 +271,7 @@ mod tests {
     fn nodes_and_execution_reports_are_their_own_vertices_linked_to_the_run() {
         use crate::report::{Assessment, ExecutionReport, Node};
         let mut ev = sample();
-        ev.push(Event::NodeSeen { at: "2026-11-07T10:00:00Z".into(), node: Node { id: "mbp".into(), os: "macos".into(), os_version: "13".into(), arch: "x86_64".into(), mem_gb: 16, tags: vec!["tag:mac-node".into()], has_gui_session: false, capabilities: vec![], last_seen: "t".into(), online: true } });
+        ev.push(Event::NodeSeen { at: "2026-11-07T10:00:00Z".into(), node: Node { id: "mbp".into(), os: "macos".into(), os_version: "13".into(), arch: "x86_64".into(), mem_gb: 16, tags: vec!["tag:mac-node".into()], has_gui_session: false, capabilities: vec![], last_seen: "t".into(), online: true, kind: None } });
         let rep = |node: &str| ExecutionReport { run: "r00000000001".into(), node: node.into(), placement_reason: "manual".into(), queue_wait_s: None, start_to_first_output_s: Some(0.1), wall_s: 4.0, cpu_s: None, peak_rss_mb: None, mem_limit_mb: None, mem_pressure_max: None, swap_out_mb: None, disk_free_min_gb: None, thermal_throttled: None, on_battery: None, events_per_s: None, longest_silent_gap_s: 1.0, bytes_in: None, bytes_out: None, transfer_s: None, rtt_ms_p50: None, loss_pct: None, sampled: true, assessment: Assessment::Unknown, assessment_reason: "r".into() };
         ev.push(Event::ReportRecorded { at: "2026-11-07T10:01:06Z".into(), report: rep("mbp") });
         let p = payload(&ev);

@@ -27,14 +27,15 @@ const USAGE: &str = "usage:
         [--boundary session|none|sandbox|vm|remote] [--target LIMA_INSTANCE|[USER@]HOST] [--runs-on anywhere|NODE] [--reason R] [--flake REF] [--path DIR]... [--var K=V]...
         [--network] [--mount ro:/p|rw:/p]... [--secret ITEM]... [--input NAME:word|digits|text]...
         [--require-os macos|linux] [--require-arch aarch64|x86_64] [--require-mem-gb N] [--require-gui]
-        [--require-capability C]... [--max-cost N] [--data-in BYTES] [--data-out BYTES]
+        [--require-capability C]... [--max-cost N] [--work build|compile|test|nix|large-clone|heavy]... [--data-in BYTES] [--data-out BYTES]
         [--timeout SECS] [--sitting ID --ord N] [--hands TEXT] [--dry-mode] [--sign apply|dry] [--no-chitin] (<script-file> | -)
   praxis sitting new --title T --asker SEAT
   praxis retire <id|name> --reason R [--by WHO]
   praxis resume <id|name>                      Bobby did what a hands step asked
   praxis sync-node <node> [--target HOST] [--no-report]   push jobs placed on <node>, pull its results (ssh out only)
   praxis node-serve                            the forced command on a node (PRAXIS_NODE, PRAXIS_NO_SECRETS)
-  praxis node announce --id NAME [--tag T]... [--capability C]... [--gui]   record what this machine is
+  praxis node announce --id NAME [--kind phobos|planar|exe] [--tag T]... [--capability C]... [--gui]   record what this machine is
+  praxis place <id|name>                       the node the chooser picks for a job, and why (changes nothing)
   praxis node list [--json]
   praxis query <waiting|awaiting-you|sitting-steps|job-runs|recent-done|nodes|job-reports|misfits> [PARAM] [--skip N]
         (PARAM: sitting id, job id, or an ISO time for recent-done and misfits)
@@ -363,6 +364,7 @@ fn real_main() -> Result<()> {
                 gui_session: flag(&mut a, "--require-gui"),
                 capabilities: opts(&mut a, "--require-capability")?,
                 max_cost: opt(&mut a, "--max-cost")?.map(|v| v.parse::<u32>()).transpose()?.unwrap_or(0),
+                work: opts(&mut a, "--work")?,
             };
             if req != praxis::model::Requires::default() {
                 s.requires = Some(req);
@@ -426,15 +428,30 @@ fn real_main() -> Result<()> {
             }
             println!("queued {}  {}\n{signing}", job.id, praxis::fold::job_link(&job.id));
         }
+        "place" => {
+            let j = journal()?;
+            let id = job_id(&j, a.first().ok_or_else(|| anyhow!("place <id|name>"))?)?;
+            let snap = Snapshot::from_events(&j.load()?);
+            let job = snap.job(&id).ok_or_else(|| anyhow!("no job {id}"))?;
+            match job.manifest.runs_on.as_deref() {
+                None => println!("{id}: not placed; it runs on the node it was queued on"),
+                Some("anywhere") => match praxis::place::choose(&snap.nodes, job) {
+                    Ok((node, why)) => println!("{id}: {node}  ({why})"),
+                    Err(e) => bail!("{id}: {e}"),
+                },
+                Some(n) => println!("{id}: {n}  (signed: runs_on {n})"),
+            }
+        }
         "node" => {
             match a.first().map(String::as_str) {
                 Some("announce") => {
                     a.remove(0);
-                    let id = opt(&mut a, "--id")?.ok_or_else(|| anyhow!("node announce --id NAME [--tag T]... [--capability C]... [--gui]"))?;
+                    let id = opt(&mut a, "--id")?.ok_or_else(|| anyhow!("node announce --id NAME [--kind phobos|planar|exe] [--tag T]... [--capability C]... [--gui]"))?;
+                    let kind = opt(&mut a, "--kind")?.map(|k| praxis::place::NodeKind::parse(&k).ok_or_else(|| anyhow!("unknown node kind {k}; phobos, planar or exe"))).transpose()?;
                     let tags = opts(&mut a, "--tag")?;
                     let caps = opts(&mut a, "--capability")?;
                     let gui = flag(&mut a, "--gui");
-                    let n = ops::announce_node(&journal()?, &id, tags, caps, gui)?;
+                    let n = ops::announce_node(&journal()?, &id, kind, tags, caps, gui)?;
                     if json {
                         return print_json(&n);
                     }

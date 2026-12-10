@@ -42,9 +42,9 @@ fn text(v: &Value) -> &str {
 fn every_item_of_the_list_is_here_once_in_order() {
     let r = requirements();
     let items = r["items"].as_array().expect("items");
-    assert_eq!(items.len(), 19, "Bobby's list has 19 items");
+    assert_eq!(items.len(), 20, "Bobby's list has 19 items, plus item 20, the follow-up of item 7");
     for (n, it) in items.iter().enumerate() {
-        assert_eq!(it["id"].as_u64(), Some(n as u64 + 1), "item ids run 1..19 in order");
+        assert_eq!(it["id"].as_u64(), Some(n as u64 + 1), "item ids run 1..20 in order");
         assert!(!text(&it["must"]).trim().is_empty(), "item {} says what Praxis must do", n + 1);
         assert!(["names", "starting", "records", "in-job", "moving"].contains(&text(&it["area"])), "item {} has a known area", n + 1);
     }

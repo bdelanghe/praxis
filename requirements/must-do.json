@@ -87,14 +87,19 @@
       "area": "starting",
       "must": "Placement: Praxis chooses phobos, Planar or exe.dev, and keeps the phobos limits (no builds, compiles, tests, nix or large clones there; nice 10, -j2, one heavy job at a time).",
       "runner_today": "feedback: phobos build limits",
-      "status": "missing",
+      "status": "now",
       "tests": [
+        "the_chooser_takes_the_first_node_that_fits_in_a_fixed_order",
+        "phobos_refuses_heavy_work_and_keeps_its_limits",
+        "one_heavy_job_at_a_time_counts_only_heavy_jobs_running_on_this_node",
+        "a_heavy_job_is_refused_on_phobos_and_a_second_heavy_job_waits",
+        "a_phobos_job_runs_at_nice_10_with_two_build_jobs",
+        "the_report_says_how_the_job_was_placed",
         "runs_on_is_signed_and_must_be_a_plain_node",
         "a_node_says_exactly_which_requirements_it_misses",
         "a_job_placed_on_another_node_does_not_run_here_and_nothing_is_consumed"
       ],
-      "praxis_has": "signed manual placement (runs_on), declared requires, node facts, sync-node",
-      "gap": "no scheduler chooses a node, no Planar or exe.dev node kinds, no nice, -j or one-heavy-job limit"
+      "praxis_has": "node kinds phobos, planar and exe on node facts, each with fixed limits; declared work (requires.work, signed); a chooser for jobs signed runs_on anywhere (phobos, then Planar, then exe.dev, by id) recorded on the execution report and shown by praxis place; phobos refuses build, compile, test, nix and large-clone work, runs jobs at nice 10 with -j2 in the environment, and runs one heavy job at a time (a second waits, its signature unused); plus signed manual placement (runs_on) and sync-node"
     },
     {
       "id": 8,
@@ -268,6 +273,16 @@
       "pr": "https://github.com/bdelanghe/praxis/pull/23",
       "praxis_has": "PR 21 reads the same spec file; PR 23 has one live-run check (Praxis's journal and start-run's records) that the run gate refuses on and `praxis live <name>` answers",
       "gap": "start-run.sh asks `praxis live` only once fleet-decisions/PATCH-start-run-praxis-live-check-2026-12-10.patch is applied; that half is outside this repo"
+    },
+    {
+      "id": 20,
+      "area": "starting",
+      "must": "A job signed runs_on anywhere is sent to the node the chooser picked and runs there, once; placement follows through, not just a choice on the report.",
+      "runner_today": "follow-up of item 7 (PR 33), added by the coordinator 2026-12-10",
+      "status": "missing",
+      "tests": ["the_chooser_takes_the_first_node_that_fits_in_a_fixed_order"],
+      "praxis_has": "the chooser picks a node for an anywhere job and records it (item 7); sync-node pushes jobs whose runs_on names that node",
+      "gap": "sync-node does not send an anywhere job to the node the chooser picked; that needs a change to the node-sync protocol"
     }
   ]
 }

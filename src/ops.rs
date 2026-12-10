@@ -404,7 +404,7 @@ fn os_version() -> String {
 
 /// Records what this machine is (a `Node` fact). The id is the stable name other things refer to
 /// (the tailnet name); tags and capabilities are declared by hand, because a node cannot vouch for itself.
-pub fn announce_node(j: &Journal, id: &str, tags: Vec<String>, capabilities: Vec<String>, has_gui_session: bool) -> Result<crate::report::Node> {
+pub fn announce_node(j: &Journal, id: &str, kind: Option<crate::place::NodeKind>, tags: Vec<String>, capabilities: Vec<String>, has_gui_session: bool) -> Result<crate::report::Node> {
     let plain = |s: &str| !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'));
     if !plain(id) {
         bail!("node id {id:?} is not a plain name");
@@ -414,7 +414,7 @@ pub fn announce_node(j: &Journal, id: &str, tags: Vec<String>, capabilities: Vec
     }
     // 0 means "could not read it" (a sandboxed build, say); a requirement of min_mem_gb then fails closed.
     let mb = crate::report::mem_total_mb().unwrap_or(0);
-    let node = crate::report::Node { id: id.into(), os: std::env::consts::OS.into(), os_version: os_version(), arch: std::env::consts::ARCH.into(), mem_gb: ((mb + 512) / 1024) as u32, tags, has_gui_session, capabilities, last_seen: clock::now_iso(), online: true };
+    let node = crate::report::Node { id: id.into(), os: std::env::consts::OS.into(), os_version: os_version(), arch: std::env::consts::ARCH.into(), mem_gb: ((mb + 512) / 1024) as u32, tags, has_gui_session, capabilities, last_seen: clock::now_iso(), online: true, kind };
     j.append(&Event::NodeSeen { at: clock::now_iso(), node: node.clone() })?;
     Ok(node)
 }
@@ -457,6 +457,10 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
         if !others.is_empty() {
             bail!("job name {} is held by {} open jobs ({}, {}); retire all but one", job.name, others.len() + 1, job.id, others.iter().map(|o| o.id.as_str()).collect::<Vec<_>>().join(", "));
         }
+    }
+    // A node that runs one heavy job at a time (phobos): this one waits, its signature unused, until that one ends.
+    if let Some(live) = crate::place::heavy_running(snap, &job, &ctx.node_id) {
+        bail!("waits: heavy job {} is running on {}, which runs one heavy job at a time", live.id, ctx.node_id);
     }
     if job.hands.is_some() != want_hands {
         let how = if want_hands { "has a script: use run, not resume" } else { "is a hands step: use resume, not run" };
@@ -506,6 +510,8 @@ fn check(j: &Journal, id: &str, ctx: &RunCtx) -> Result<(Job, Vec<u8>, PathBuf)>
     let snap = Snapshot::from_events(&j.load()?);
     let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {id}"))?;
     check_placement(&job, &ctx.node_id)?;
+    // This node's kind may refuse the job's work (phobos: no builds, compiles, tests, nix or large clones).
+    crate::place::check_here(&snap, &job, &ctx.node_id)?;
     let script = j.get_blob(job.script_sha256.as_deref().ok_or_else(|| anyhow!("job {id} is a hands step: use resume"))?)?;
     let work = j.dir().join("run");
     if !work.exists() {
@@ -561,7 +567,8 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     let log = if log.exists() { log.to_string_lossy().to_string() } else { String::new() };
     let start = RunStart { id: rid.clone(), job: job.id.clone(), name: job.name.clone(), command: start_command(&snap, &job, !dry, &ctx.inputs), owner: owner_of(&ctx.caller_env), dry, node: ctx.node_id.clone(), boundary: job.manifest.boundary, pid: std::process::id(), log, started_at: clock::now_iso() };
     j.append(&Event::RunStarted { at: clock::now_iso(), start })?;
-    let outcome = run::execute(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()), dry, run_id: Some(rid), secrets: &resolved }, on_line);
+    let limits = crate::place::limits_here(&snap, &ctx.node_id);
+    let outcome = run::execute_with(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()), dry, run_id: Some(rid), secrets: &resolved }, &limits, on_line);
     let outcome = match outcome {
         Ok(o) => o,
         Err(e) => {
@@ -575,7 +582,7 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     j.append(&Event::RunRecorded { at: clock::now_iso(), run: outcome.run.clone() })?;
     let mut rep = outcome.report.clone();
     rep.node = ctx.node_id.clone();
-    rep.placement_reason = format!("manual: the manifest names boundary {}{} (no scheduler yet)", job.manifest.boundary.as_str(), job.manifest.target.as_ref().map(|t| format!(" target {t}")).unwrap_or_default());
+    rep.placement_reason = crate::place::reason(&snap, &job, &ctx.node_id);
     j.append(&Event::ReportRecorded { at: clock::now_iso(), report: rep })?;
     if dry {
         let line = apply_line(&Snapshot::from_events(&j.load()?), &job, &ctx.inputs);
@@ -945,6 +952,44 @@ mod tests {
     }
 
     #[test]
+    fn a_heavy_job_is_refused_on_phobos_and_a_second_heavy_job_waits() {
+        let w = world();
+        announce_node(&w.j, "test-node", Some(crate::place::NodeKind::Phobos), vec![], vec![], false).unwrap();
+        let heavy = |title: &str, work: &str| {
+            let mut s = spec(&w, title, "echo ran");
+            s.requires = Some(crate::model::Requires { work: vec![work.into()], ..Default::default() });
+            queue(&w.j, s).unwrap()
+        };
+        let runs = |id: &str| Snapshot::from_events(&w.j.load().unwrap()).q_job_runs(id, crate::fold::Page::first()).len();
+        // phobos takes no builds, compiles, tests, nix or large clones; nothing is consumed or recorded
+        let build = heavy("a build", "build");
+        sign(&w, &build, "b00000000001");
+        let e = run_job(&w.j, &build.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.contains("cannot run on test-node") && e.contains("no build work"), "{e}");
+        assert!(!w.j.is_consumed("b00000000001") && runs(&build.id) == 0);
+        // other heavy work runs here, one job at a time: the second waits with its signature unused
+        let first = heavy("first", "heavy");
+        let second = heavy("second", "heavy");
+        set(&w.j, &first.id, State::Running, "praxis", "run started").unwrap();
+        sign(&w, &second, "b00000000002");
+        let e = run_job(&w.j, &second.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.contains(&format!("waits: heavy job {} is running on test-node", first.id)), "{e}");
+        assert!(!w.j.is_consumed("b00000000002"));
+        // light work does not wait for it
+        let mut light = spec(&w, "light", "echo light");
+        light.runs_on = Some("anywhere".into());
+        let light = queue(&w.j, light).unwrap();
+        sign(&w, &light, "b00000000003");
+        assert!(run_job(&w.j, &light.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
+        let rep = Snapshot::from_events(&w.j.load().unwrap()).q_job_reports(&light.id, crate::fold::Page::first());
+        assert!(rep[0].placement_reason.starts_with("chosen: test-node (phobos)") && rep[0].placement_reason.contains("nice 10, -j2"), "the choice is recorded: {}", rep[0].placement_reason);
+        // once the first ends, the second runs on the same signature
+        set(&w.j, &first.id, State::Done, "praxis", "done").unwrap();
+        let r = run_job(&w.j, &second.id, &w.ctx, &mut |_, _| {}).unwrap();
+        assert!(r.run.succeeded(), "{}", r.run.summary);
+    }
+
+    #[test]
     fn a_run_records_one_execution_report_on_this_node() {
         let w = world();
         let job = queue(&w.j, spec(&w, "reported", "echo hi")).unwrap();
@@ -964,15 +1009,15 @@ mod tests {
     #[test]
     fn announcing_a_node_records_what_this_machine_is_and_validates_names() {
         let w = world();
-        let n = announce_node(&w.j, "test.node-1", vec!["tag:mac-node".into()], vec!["signing".into()], true).unwrap();
+        let n = announce_node(&w.j, "test.node-1", None, vec!["tag:mac-node".into()], vec!["signing".into()], true).unwrap();
         assert_eq!((n.os.as_str(), n.arch.as_str()), (std::env::consts::OS, std::env::consts::ARCH));
         assert!(n.online && n.has_gui_session && !n.os_version.is_empty());
-        announce_node(&w.j, "test.node-1", vec![], vec![], false).unwrap();
+        announce_node(&w.j, "test.node-1", None, vec![], vec![], false).unwrap();
         let nodes = Snapshot::from_events(&w.j.load().unwrap()).q_nodes(crate::fold::Page::first());
         assert_eq!(nodes.len(), 1, "a second announcement replaces the first");
         assert!(!nodes[0].has_gui_session);
-        assert!(announce_node(&w.j, "bad name", vec![], vec![], false).is_err());
-        assert!(announce_node(&w.j, "ok", vec!["a b".into()], vec![], false).is_err());
+        assert!(announce_node(&w.j, "bad name", None, vec![], vec![], false).is_err());
+        assert!(announce_node(&w.j, "ok", None, vec!["a b".into()], vec![], false).is_err());
     }
 
     struct Counting(std::rc::Rc<std::cell::Cell<u32>>);

@@ -1,6 +1,6 @@
 //! Node facts, execution reports, and the fixed rules that assess whether a run landed on the right
-//! node (RECOMMEND-2026-11-07-fleet-design-oxide.md section 3). Recording only: there is no scheduler,
-//! and no assessment moves a job. Everything that reads the machine is a pure parser with fixtures, plus
+//! node (RECOMMEND-2026-11-07-fleet-design-oxide.md section 3). The chooser and node limits are in `place`;
+//! no assessment moves a job. Everything that reads the machine is a pure parser with fixtures, plus
 //! a thin collector that runs one absolute-path tool or reads one file; a collector that cannot run
 //! yields `None`, never a made-up number.
 //!
@@ -38,11 +38,14 @@ pub struct Node {
     pub capabilities: Vec<String>,
     pub last_seen: String,
     pub online: bool,
+    /// What kind of machine it is (phobos, planar, exe); its limits come from the kind (see `place`). None on facts
+    /// from before kinds, and on a node that declared none: it has no limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::place::NodeKind>,
 }
 
 impl Node {
-    /// Does this node meet a manifest's requirements? Err lists every unmet one. Not wired to any
-    /// scheduler; it is the matching rule a later scheduler query would use.
+    /// Does this node meet a manifest's requirements? Err lists every unmet one. `place::fits` adds the node's limits.
     pub fn satisfies(&self, r: &Requires) -> Result<(), Vec<String>> {
         let mut bad = vec![];
         if let Some(os) = &r.os {
@@ -563,10 +566,10 @@ mod tests {
 
     #[test]
     fn a_node_says_exactly_which_requirements_it_misses() {
-        let n = Node { id: "intel-mbp".into(), os: "macos".into(), os_version: "13.6".into(), arch: "x86_64".into(), mem_gb: 16, tags: vec!["tag:mac-node".into()], has_gui_session: false, capabilities: vec!["signing".into()], last_seen: "t".into(), online: true };
+        let n = Node { id: "intel-mbp".into(), os: "macos".into(), os_version: "13.6".into(), arch: "x86_64".into(), mem_gb: 16, tags: vec!["tag:mac-node".into()], has_gui_session: false, capabilities: vec!["signing".into()], last_seen: "t".into(), online: true, kind: None };
         let none = Requires::default();
         assert_eq!(n.satisfies(&none), Ok(()));
-        let r = Requires { os: Some("macos".into()), arch: Some("aarch64".into()), min_mem_gb: Some(32), gui_session: true, capabilities: vec!["signing".into(), "metal".into()], max_cost: 0 };
+        let r = Requires { os: Some("macos".into()), arch: Some("aarch64".into()), min_mem_gb: Some(32), gui_session: true, capabilities: vec!["signing".into(), "metal".into()], max_cost: 0, work: vec![] };
         let bad = n.satisfies(&r).unwrap_err();
         assert_eq!(bad.len(), 4, "{bad:?}");
         assert!(bad.iter().any(|b| b.contains("aarch64")) && bad.iter().any(|b| b.contains("32 GB")) && bad.iter().any(|b| b.contains("GUI")) && bad.iter().any(|b| b.contains("metal")));

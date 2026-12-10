@@ -92,7 +92,7 @@ impl InputSpec {
 }
 
 /// What a node must have to run the job (RECOMMEND-2026-11-07-fleet-design-oxide.md section 3). Inside the
-/// signed digest: loosening it is a new signature, like loosening the boundary. Nothing schedules on it yet.
+/// signed digest: loosening it is a new signature, like loosening the boundary. `place` matches nodes against it.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 pub struct Requires {
     /// "macos" or "linux"
@@ -110,6 +110,10 @@ pub struct Requires {
     /// Money the job may cost, in whole currency units; 0 = must be free.
     #[serde(default)]
     pub max_cost: u32,
+    /// The heavy work the job does (`place::WORK_KINDS`: build, compile, test, nix, large-clone, heavy). A node's limits
+    /// refuse some of it or run it one job at a time. Empty is left out, so requires without it digest as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work: Vec<String>,
 }
 
 /// Estimates, for locality and transfer decisions later. Not enforced.
@@ -246,6 +250,9 @@ impl Manifest {
             }
             if let Some(c) = r.capabilities.iter().find(|c| !word_ok(c)) {
                 return Err(format!("capability {c:?} is not a plain name"));
+            }
+            if let Some(w) = r.work.iter().find(|w| !crate::place::WORK_KINDS.contains(&w.as_str())) {
+                return Err(format!("work {w:?} is one of {}", crate::place::WORK_KINDS.join(", ")));
             }
         }
         match (self.boundary, &self.target) {
@@ -571,17 +578,21 @@ mod tests {
         let mk = |m: Manifest| Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: Some("aa".into()), hands: None, manifest: m, sitting: None, supersedes: None, name: "claim/test".into() };
         let base = mk(manifest());
         let mut with = manifest();
-        with.requires = Some(Requires { os: Some("macos".into()), arch: Some("aarch64".into()), min_mem_gb: Some(16), gui_session: true, capabilities: vec!["signing".into()], max_cost: 0 });
+        with.requires = Some(Requires { os: Some("macos".into()), arch: Some("aarch64".into()), min_mem_gb: Some(16), gui_session: true, capabilities: vec!["signing".into()], max_cost: 0, work: vec![] });
         assert!(with.validate("claim").is_ok());
         assert_ne!(mk(with.clone()).digest(), base.digest(), "adding a requirement changes what is signed");
         let mut looser = with.clone();
         looser.requires.as_mut().unwrap().gui_session = false;
         assert_ne!(mk(looser).digest(), mk(with.clone()).digest(), "dropping one does too");
+        let mut heavy = with.clone();
+        heavy.requires.as_mut().unwrap().work = vec!["nix".into()];
+        assert!(heavy.validate("claim").is_ok());
+        assert_ne!(mk(heavy).digest(), mk(with.clone()).digest(), "declared work is signed");
         let mut data = manifest();
         data.data = Some(DataEstimate { inputs_bytes: Some(10), outputs_bytes: None });
         assert_ne!(mk(data).digest(), base.digest());
         assert_eq!(mk(manifest()).digest(), base.digest(), "a manifest without them hashes as before");
-        for bad in [Requires { os: Some("windows".into()), ..Default::default() }, Requires { arch: Some("arm".into()), ..Default::default() }, Requires { min_mem_gb: Some(0), ..Default::default() }, Requires { capabilities: vec!["a b".into()], ..Default::default() }] {
+        for bad in [Requires { os: Some("windows".into()), ..Default::default() }, Requires { arch: Some("arm".into()), ..Default::default() }, Requires { min_mem_gb: Some(0), ..Default::default() }, Requires { capabilities: vec!["a b".into()], ..Default::default() }, Requires { work: vec!["mining".into()], ..Default::default() }] {
             let mut m = manifest();
             m.requires = Some(bad.clone());
             assert!(m.validate("claim").is_err(), "{bad:?}");
