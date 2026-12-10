@@ -8,7 +8,7 @@
 //! - `fold`: current state and the named queries, derived on read from the journal.
 //! - `env`: the explicit environment a job gets (never the caller's PATH).
 //! - `run`: spawn a job, capture everything, never return an empty failure.
-//! - `injob`: the verbs a job calls (`praxis gh`: rate limits waited out, error answers read back;
+//! - `injob`: the verbs a job calls (every GitHub call through cake, rate limits waited out; `praxis gh` refused;
 //!   `praxis once` and `praxis github`: work already done is skipped; `praxis wait`: every wait logged).
 //! - `approval`: bind a chitin-approved intent to a job by its digest.
 //! - `chitin`: argv for queueing an intent and reporting back (no shell strings).
