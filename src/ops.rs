@@ -336,6 +336,63 @@ pub fn mark_stale(j: &Journal, node: &str) -> Result<Vec<String>> {
     Ok(marked)
 }
 
+/// The run list, newest first: the source of truth for a run's state. Stale runs on this node are marked first,
+/// so a run whose process is gone never shows as running.
+pub fn runs(j: &Journal, node: &str, page: crate::fold::Page) -> Result<Vec<crate::fold::RunRow>> {
+    mark_stale(j, node)?;
+    let snap = Snapshot::from_events(&j.load()?);
+    let mut rows = snap.q_runs(page);
+    for r in &mut rows {
+        r.last_line = last_line(j, &snap, r);
+    }
+    Ok(rows)
+}
+
+/// A live run's newest log line; an ended run's newest line of output, else what its end says. One line,
+/// control characters shown as text, cut at 160 characters.
+fn last_line(j: &Journal, snap: &Snapshot, row: &crate::fold::RunRow) -> String {
+    let newest = |text: &str| text.lines().rev().map(str::trim_end).find(|l| !l.is_empty()).map(String::from);
+    let line = match snap.run_end(&row.id) {
+        None => tail_of(&row.log).and_then(|t| newest(&t)).unwrap_or_else(|| "no output yet".into()),
+        Some(run) => {
+            let out = if run.output_bytes > 0 { j.get_blob(&run.output_digest).ok() } else { None };
+            out.and_then(|b| String::from_utf8_lossy(&b).lines().rev().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find_map(|v| v["line"].as_str().filter(|s| !s.trim().is_empty()).map(String::from)))
+                .unwrap_or_else(|| run.summary.clone())
+        }
+    };
+    let line = visible(&line).replace('\t', " ");
+    if line.chars().count() > 160 {
+        format!("{}...", line.chars().take(160).collect::<String>())
+    } else {
+        line
+    }
+}
+
+/// The last 64 KiB of a file, if it can be read.
+fn tail_of(path: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    if path.is_empty() {
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(64 * 1024))).ok()?;
+    let mut b = vec![];
+    f.read_to_end(&mut b).ok()?;
+    Some(String::from_utf8_lossy(&b).into_owned())
+}
+
+/// One plain line per run, name first, for `praxis runs`: no table and no columns, so it reads the same to a
+/// screen reader as on screen.
+pub fn run_list_line(r: &crate::fold::RunRow) -> String {
+    let state = match (r.state, r.exit) {
+        (crate::model::RunState::Done, Some(c)) if c != 0 => format!("done, exit {c}"),
+        (s, _) => s.as_str().to_string(),
+    };
+    let node = if r.node.is_empty() { "an unknown node" } else { r.node.as_str() };
+    format!("{}: {state}, {}, on {node} ({}), run {}; last line: {}", visible(&r.name), if r.dry { "dry" } else { "apply" }, r.boundary.as_str(), r.id, r.last_line)
+}
+
 fn os_version() -> String {
     let v = if cfg!(target_os = "macos") {
         std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").env_clear().output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -1109,6 +1166,38 @@ mod tests {
         assert_eq!(snap.state_of(&job.id), State::Failed, "the job is not left Running for good");
         assert!(snap.run_end("bbbbbbbbbbbb").is_none() && snap.run_end("cccccccccccc").is_none());
         assert!(mark_stale(&w.j, "test-node").unwrap().is_empty(), "marked once");
+    }
+
+    #[test]
+    fn the_run_list_is_newest_first_one_plain_line_each_name_first() {
+        let mut w = world();
+        let mut s = spec(&w, "a", "echo first\necho \"mode=$PRAXIS_MODE\"");
+        s.dry_mode = true;
+        let a = queue(&w.j, s).unwrap();
+        sign(&w, &a, "aabbccddeeff");
+        w.ctx.apply = false;
+        run_job(&w.j, &a.id, &w.ctx, &mut |_, _| {}).unwrap();
+        w.ctx.apply = true;
+        run_job(&w.j, &a.id, &w.ctx, &mut |_, _| {}).unwrap();
+        let c = queue(&w.j, spec(&w, "c", "echo oops\nexit 3")).unwrap();
+        sign(&w, &c, "112233445566");
+        run_job(&w.j, &c.id, &w.ctx, &mut |_, _| {}).unwrap();
+        let b = queue(&w.j, spec(&w, "b", "echo hi")).unwrap();
+        assert!(run_job(&w.j, &b.id, &w.ctx, &mut |_, _| {}).is_err(), "unsigned: a refusal, which is not a run in the list");
+        // a run still going, with its log so far
+        let log = w._t.path().join("live.log");
+        fs::write(&log, "working\nstep 2\n\n").unwrap();
+        let live = RunStart { id: "bbbbbbbbbbbb".into(), job: b.id.clone(), name: b.name.clone(), command: "praxis run x --apply".into(), owner: "seat-a".into(), dry: false, node: "test-node".into(), boundary: Boundary::Session, pid: std::process::id(), log: log.to_string_lossy().into(), started_at: clock::now_iso() };
+        w.j.append(&Event::RunStarted { at: clock::now_iso(), start: live }).unwrap();
+
+        let rows = runs(&w.j, "test-node", crate::fold::Page::first()).unwrap();
+        let lines: Vec<String> = rows.iter().map(run_list_line).collect();
+        assert_eq!(lines.len(), 4, "{lines:#?}");
+        assert_eq!(lines[0], format!("{}: running, apply, on test-node (session), run bbbbbbbbbbbb; last line: step 2", b.name));
+        assert!(lines[1].starts_with(&format!("{}: done, exit 3, apply, on test-node (session), run ", c.name)) && lines[1].ends_with("; last line: oops"), "{}", lines[1]);
+        assert!(lines[2].starts_with(&format!("{}: done, apply, ", a.name)) && lines[2].ends_with("; last line: mode=apply"), "{}", lines[2]);
+        assert!(lines[3].starts_with(&format!("{}: done, dry, ", a.name)) && lines[3].ends_with("; last line: mode=dry"), "{}", lines[3]);
+        assert!(lines.iter().all(|l| !l.contains('\n') && !l.contains('\t') && !l.contains('|')), "plain lines, no table");
     }
 
     #[test]

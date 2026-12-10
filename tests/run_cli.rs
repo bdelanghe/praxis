@@ -82,6 +82,28 @@ fn run_is_dry_by_default_and_its_last_line_applies_it() {
     assert!(String::from_utf8_lossy(&log.stdout).contains("mode=apply"), "{}", text(&log));
 }
 
+#[test]
+fn runs_lists_every_run_newest_first_on_plain_lines_name_first() {
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    let none = praxis(t.path(), &["runs"]);
+    assert_eq!(String::from_utf8_lossy(&none.stdout).trim(), "No runs.", "{}", text(&none));
+    let id = queue_signed(t.path(), "tidy/list", "echo \"mode=$PRAXIS_MODE\"\n", &["--dry-mode"]);
+    assert!(praxis(t.path(), &["run", "tidy/list", "--no-report"]).status.success());
+    assert!(praxis(t.path(), &["run", "tidy/list", "--apply", "--no-report"]).status.success());
+    assert_eq!(wait_for_end(t.path(), &id), "done");
+    let runs = praxis(t.path(), &["runs"]);
+    assert!(runs.status.success(), "{}", text(&runs));
+    let out = String::from_utf8_lossy(&runs.stdout).to_string();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(lines[0].starts_with("tidy/list: done, apply, on unannounced (session), run ") && lines[0].ends_with("; last line: mode=apply"), "{out}");
+    assert!(lines[1].starts_with("tidy/list: done, dry, on unannounced (session), run ") && lines[1].ends_with("; last line: mode=dry"), "{out}");
+    let json = praxis(t.path(), &["runs", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!((v[0]["state"].as_str(), v[0]["dry"].as_bool(), v[1]["dry"].as_bool()), (Some("done"), Some(false), Some(true)), "{v}");
+}
+
 /// The state once the job's run has ended (done or failed), waiting up to 20 s for a detached run.
 fn wait_for_end(home: &Path, id: &str) -> String {
     let until = Instant::now() + Duration::from_secs(20);

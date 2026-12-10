@@ -18,7 +18,9 @@ const USAGE: &str = "usage:
         dry by default: the job gets PRAXIS_MODE=dry, runs only if it declared --dry-mode, changes nothing,
         and the last line printed is the one that applies it; --apply does it (PRAXIS_MODE=apply), detached:
         it returns at once with one line (name, run id, log, how to check) and outlives the terminal
-  praxis log <id|name>                         the last run's output (for a name: its latest run, any version)
+  praxis runs [--json] [--skip N]              every run, newest first, one plain line each: name, state, dry or apply,
+                                               where, run id, last log line (the source of truth for a run's state)
+  praxis log <id|name>                       the last run's output (for a name: its latest run, any version)
         a name (fleet:job-name/1, e.g. land/home) means its open job, else its latest version
   praxis live <name>                           is a run of <name> live, praxis's or start-run's? 0 and one line: yes; 1: no; 2: cannot tell
   praxis queue --name NAME --title T --why W --asker SEAT --kind K --effect E (--undo T | --undo-script FILE)
@@ -155,7 +157,7 @@ fn start_detached(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, repo
     c.spawn().context("start the run")?;
     let snap = Snapshot::from_events(&j.load()?);
     let label = snap.job(id).map(|x| if x.name.is_empty() { x.id.clone() } else { x.name.clone() }).unwrap_or_else(|| id.to_string());
-    Ok(format!("started {label}, run {rid}, apply; log {}; check: tail {}", log.display(), log.display()))
+    Ok(format!("started {label}, run {rid}, apply; log {}; check: praxis runs", log.display()))
 }
 
 fn main() {
@@ -285,6 +287,21 @@ fn real_main() -> Result<()> {
             }
             if !r.run.succeeded() {
                 std::process::exit(r.run.exit.filter(|c| *c != 0).unwrap_or(1));
+            }
+        }
+        "runs" => {
+            let j = journal()?;
+            let skip = opt(&mut a, "--skip")?.map(|s| s.parse::<usize>()).transpose()?.unwrap_or(0);
+            let node = std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into());
+            let rows = ops::runs(&j, &node, Page { skip, limit: 100 })?;
+            if json {
+                return print_json(&rows);
+            }
+            if rows.is_empty() {
+                println!("No runs.");
+            }
+            for r in &rows {
+                println!("{}", ops::run_list_line(r));
             }
         }
         "live" => {
