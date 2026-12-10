@@ -156,12 +156,15 @@
       "area": "records",
       "must": "The run list follows the tailnet page pattern: one concern, no scrolling, a JSON API, a CLI, WebMCP, and events that fire only on change, so sessions are woken and never poll.",
       "runner_today": "feedback: tailnet pages",
-      "status": "missing",
+      "status": "now",
       "tests": [
-        "the_projection_carries_the_folded_state_and_is_idempotent"
-      ],
-      "praxis_has": "a facto projection of jobs and runs (praxis sync)",
-      "gap": "no page, API, WebMCP or change events"
+        "the_page_caps_its_runs_and_says_how_many_more",
+        "the_json_api_is_the_cli_serializer",
+        "the_event_stream_fires_once_for_a_change_and_never_for_an_unchanged_look",
+        "every_append_wakes_each_subscriber_and_a_gone_one_is_removed",
+        "serve_runs_serves_the_same_json_as_praxis_runs_json_and_the_page",
+        "runs_lists_every_run_newest_first_on_plain_lines_name_first"
+      ]
     },
     {
       "id": 13,

@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -60,7 +62,42 @@ impl Journal {
         let mut f = OpenOptions::new().create(true).append(true).mode(0o600).open(self.events_path())?;
         f.write_all(line.as_bytes())?;
         f.sync_data().ok();
+        self.tell_subscribers();
         Ok(())
+    }
+
+    /// Where the record's subscribers listen: one Unix socket each (`praxis serve-runs`), in `<state>/changes/`.
+    fn changes_dir(&self) -> PathBuf {
+        self.dir.join("changes")
+    }
+
+    /// Every write to the record tells each subscriber, so a subscriber waits on its socket and never looks again on
+    /// a timer. The connection is the whole message. A socket nobody listens on any more is removed.
+    fn tell_subscribers(&self) {
+        let Ok(dir) = fs::read_dir(self.changes_dir()) else { return };
+        for e in dir.flatten() {
+            let p = e.path();
+            if p.extension().map_or(true, |x| x != "sock") {
+                continue;
+            }
+            match UnixStream::connect(&p) {
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => {
+                    let _ = fs::remove_file(&p);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Subscribes to the record: every later `append`, from any process, wakes `wait_change` on the returned socket.
+    pub fn subscribe(&self) -> Result<UnixListener> {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = self.changes_dir();
+        private_dir(&dir)?;
+        let p = dir.join(format!("{}-{}.sock", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let _ = fs::remove_file(&p);
+        UnixListener::bind(&p).with_context(|| format!("listen on {}", p.display()))
     }
 
     pub fn load(&self) -> Result<Vec<Event>> {
@@ -125,6 +162,19 @@ impl Journal {
     }
 }
 
+/// Blocks until a write to the record wakes this subscriber, then takes every other wake already waiting, so a burst
+/// of writes is one wake. False if the socket failed.
+pub fn wait_change(sub: &UnixListener) -> bool {
+    if sub.accept().is_err() {
+        return false;
+    }
+    if sub.set_nonblocking(true).is_ok() {
+        while sub.accept().is_ok() {}
+        let _ = sub.set_nonblocking(false);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +213,32 @@ mod tests {
         fs::write(t.path().join("blobs").join(&sha), b"rm -rf ~\n").unwrap();
         assert!(j.get_blob(&sha).unwrap_err().to_string().contains("changed on disk"));
         assert!(j.get_blob("../../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn every_append_wakes_each_subscriber_and_a_gone_one_is_removed() {
+        let t = tempfile::tempdir().unwrap();
+        let j = Journal::open(t.path()).unwrap();
+        let (a, b) = (j.subscribe().unwrap(), j.subscribe().unwrap());
+        for s in [&a, &b] {
+            s.set_nonblocking(true).unwrap();
+            assert!(s.accept().is_err(), "no wake before a write");
+        }
+        let gone = j.subscribe().unwrap();
+        let gone_path = gone.local_addr().unwrap().as_pathname().unwrap().to_path_buf();
+        drop(gone);
+        j.append(&Event::StateSet { at: "t".into(), target: "x".into(), state: State::Waiting, by: "a".into(), reason: "r".into() }).unwrap();
+        for s in [&a, &b] {
+            assert!(s.accept().is_ok(), "the write woke every subscriber");
+            assert!(s.accept().is_err(), "once");
+            s.set_nonblocking(false).unwrap();
+        }
+        assert!(!gone_path.exists(), "a subscriber that is gone is removed");
+        j.append(&Event::StateSet { at: "t2".into(), target: "x".into(), state: State::Waiting, by: "a".into(), reason: "r".into() }).unwrap();
+        j.append(&Event::StateSet { at: "t3".into(), target: "x".into(), state: State::Waiting, by: "a".into(), reason: "r".into() }).unwrap();
+        assert!(wait_change(&a), "a burst of writes is one wake");
+        a.set_nonblocking(true).unwrap();
+        assert!(a.accept().is_err(), "and nothing is left over");
     }
 
     #[test]

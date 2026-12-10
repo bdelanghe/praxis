@@ -259,3 +259,60 @@ fn follow_prints_a_runs_log_as_it_grows_and_ends_with_its_line() {
     let again = String::from_utf8_lossy(&again.stdout).to_string();
     assert!(again.lines().any(|l| l == "two") && again.lines().last() == Some(*last), "{again}");
 }
+
+#[test]
+fn serve_runs_serves_the_same_json_as_praxis_runs_json_and_the_page() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    queue_signed(t.path(), "tidy/page", "echo \"mode=$PRAXIS_MODE\"\n", &["--dry-mode"]);
+    assert!(praxis(t.path(), &["run", "tidy/page", "--no-report"]).status.success());
+    let cli = praxis(t.path(), &["runs", "--json"]);
+    assert!(cli.status.success(), "{}", text(&cli));
+
+    // Loopback only, on a free port; it says where on its first line.
+    let mut server = cmd(t.path()).arg("serve-runs").env("PRAXIS_RUNS_ADDR", "127.0.0.1:0").stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut first = String::new();
+    BufReader::new(server.stdout.take().unwrap()).read_line(&mut first).unwrap();
+    let addr = first.split("http://").nth(1).and_then(|r| r.split('/').next()).unwrap_or_else(|| panic!("{first:?}")).to_string();
+    assert!(addr.starts_with("127.0.0.1:"), "{first}");
+    let get = |path: &str| -> String {
+        let mut c = std::net::TcpStream::connect(&addr).unwrap();
+        write!(c, "GET {path} HTTP/1.1\r\nHost: praxis\r\nConnection: close\r\n\r\n").unwrap();
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).unwrap();
+        raw.split_once("\r\n\r\n").unwrap().1.to_string()
+    };
+    let json = get("/runs.json");
+    let page = get("/");
+
+    // The record is the event source: another praxis process writing a run wakes the stream, with no look on a timer.
+    let mut events = std::net::TcpStream::connect(&addr).unwrap();
+    write!(events, "GET /events HTTP/1.1\r\nHost: praxis\r\n\r\n").unwrap();
+    events.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let mut got = String::new();
+    let read_until = |events: &mut std::net::TcpStream, got: &mut String, want: &str| {
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut b = [0u8; 8192];
+        while !got.contains(want) {
+            assert!(Instant::now() < until, "never got {want:?}: {got:?}");
+            if let Ok(n) = events.read(&mut b) {
+                got.push_str(&String::from_utf8_lossy(&b[..n]));
+            }
+        }
+    };
+    read_until(&mut events, &mut got, "\r\n\r\n");
+    assert!(!got.contains("event: runs"), "no event before a change: {got}");
+    assert!(praxis(t.path(), &["run", "tidy/page", "--no-report"]).status.success());
+    read_until(&mut events, &mut got, "\n\n");
+    server.kill().unwrap();
+    server.wait().unwrap();
+    let data = got.lines().find_map(|l| l.strip_prefix("data: ")).unwrap_or_else(|| panic!("{got}"));
+    let after: serde_json::Value = serde_json::from_str(data).unwrap();
+    assert_eq!(after.as_array().map(Vec::len), Some(2), "the event carries the list with the new run: {after}");
+
+    assert_eq!(json, String::from_utf8_lossy(&cli.stdout).trim_end(), "GET /runs.json is praxis runs --json");
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!((v[0]["name"].as_str(), v[0]["dry"].as_bool()), (Some("tidy/page"), Some(true)), "{v}");
+    assert!(page.contains("<h1>Praxis runs</h1>") && page.contains("<li>tidy/page: done, dry, on unannounced (session), run "), "{page}");
+}
