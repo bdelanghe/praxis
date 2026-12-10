@@ -3,7 +3,8 @@
 //! Trust model (PLAN 8d): the channel is NOT trusted for execution. A node runs only what the approval in its
 //! own chitin binds to the job's digest (`approval.rs`, unchanged); a pushed job can be queued there but never
 //! run by the push. So this module only has to be safe against confusion and damage, and it is strict about it:
-//! - every blob is re-hashed on arrival (a bundle with an altered blob is refused whole);
+//! - every blob is re-hashed on arrival (a bundle with an altered blob is refused whole), and only the blobs
+//!   an accepted event refers to are stored;
 //! - each side accepts only the event kinds that direction may carry, only for the jobs placed on that node;
 //! - events dedupe by the hash of their canonical line, so a re-sent bundle changes nothing;
 //! - the control plane never takes a result for a job it did not place there, or a report that claims
@@ -14,7 +15,7 @@ use crate::journal::{Event, Journal};
 use crate::model::{target_ok, Run, State};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -45,13 +46,28 @@ fn blob_line(j: &Journal, sha: &str) -> Result<Line> {
     Ok(Line::Blob { sha: sha.into(), hex: to_hex(&j.get_blob(sha)?) })
 }
 
-/// Checks and stores one blob. A blob whose bytes do not hash to its name was altered: Err.
-fn take_blob(j: &Journal, sha: &str, hex: &str) -> Result<()> {
-    let bytes = from_hex(hex)?;
-    if sha256_hex(&bytes) != sha {
-        bail!("blob {sha} was altered in transit (its bytes hash to {})", sha256_hex(&bytes));
+/// Checks every blob of a bundle against its name and holds them in memory. A blob whose bytes do not hash to
+/// its name was altered: Err, and the whole bundle is refused. Nothing is stored here: a blob is written only
+/// when an accepted event refers to it (`keep_blob`), so a bundle cannot leave unrelated bytes behind.
+fn checked_blobs(lines: &[Line]) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut blobs = BTreeMap::new();
+    for l in lines {
+        if let Line::Blob { sha, hex } = l {
+            let bytes = from_hex(hex)?;
+            if sha256_hex(&bytes) != *sha {
+                bail!("blob {sha} was altered in transit (its bytes hash to {})", sha256_hex(&bytes));
+            }
+            blobs.insert(sha.clone(), bytes);
+        }
     }
-    j.put_blob(&bytes)?;
+    Ok(blobs)
+}
+
+/// Stores the bundle's copy of one blob, if the bundle carried it.
+fn keep_blob(j: &Journal, blobs: &BTreeMap<String, Vec<u8>>, sha: &str) -> Result<()> {
+    if let Some(bytes) = blobs.get(sha) {
+        j.put_blob(bytes)?;
+    }
     Ok(())
 }
 
@@ -93,11 +109,8 @@ pub struct PushOutcome {
 
 /// On the node. `allow_secrets` false = this node has no secret source: jobs naming secrets are refused up front.
 pub fn accept_push(j: &Journal, lines: &[Line], node: &str, allow_secrets: bool) -> Result<PushOutcome> {
-    for l in lines {
-        if let Line::Blob { sha, hex } = l {
-            take_blob(j, sha, hex)?;
-        }
-    }
+    let blobs = checked_blobs(lines)?;
+    let scripts = |job: &crate::model::Job| -> Vec<String> { job.script_sha256.iter().chain(job.manifest.undo_script_sha256.iter()).cloned().collect() };
     let have: BTreeSet<String> = j.load()?.iter().map(event_hash).collect();
     let snap = Snapshot::from_events(&j.load()?);
     let mut placed: BTreeSet<String> = snap.jobs.iter().filter(|x| x.manifest.runs_on.as_deref() == Some(node)).map(|x| x.id.clone()).collect();
@@ -108,6 +121,14 @@ pub fn accept_push(j: &Journal, lines: &[Line], node: &str, allow_secrets: bool)
         let Line::Event { event } = l else { continue };
         let h = event_hash(event);
         if seen.contains(&h) {
+            // A job this node already holds may be sent again with its scripts, which restores one that went missing.
+            if let Event::JobQueued { job, .. } = event {
+                if placed.contains(&job.id) {
+                    for sha in scripts(job) {
+                        keep_blob(j, &blobs, &sha)?;
+                    }
+                }
+            }
             out.duplicate += 1;
             continue;
         }
@@ -119,9 +140,13 @@ pub fn accept_push(j: &Journal, lines: &[Line], node: &str, allow_secrets: bool)
                     Some(format!("job {} does not validate: {e}", job.id))
                 } else if !allow_secrets && !job.manifest.secrets.is_empty() {
                     Some(format!("job {} names secrets and this node has no secret source", job.id))
-                } else if job.script_sha256.as_deref().map_or(false, |s| j.get_blob(s).is_err()) || job.manifest.undo_script_sha256.as_deref().map_or(false, |s| j.get_blob(s).is_err()) {
+                } else if scripts(job).iter().any(|s| !blobs.contains_key(s) && j.get_blob(s).is_err()) {
                     Some(format!("job {}: a script blob is missing or altered", job.id))
                 } else {
+                    // The scripts are stored before the job is recorded, so a job on the record always has them.
+                    for sha in scripts(job) {
+                        keep_blob(j, &blobs, &sha)?;
+                    }
                     placed.insert(job.id.clone());
                     None
                 }
@@ -204,11 +229,7 @@ impl PullOutcome {
 
 /// On the control plane. Only results for jobs it placed on `node` are taken.
 pub fn accept_pull(j: &Journal, lines: &[Line], node: &str) -> Result<PullOutcome> {
-    for l in lines {
-        if let Line::Blob { sha, hex } = l {
-            take_blob(j, sha, hex)?;
-        }
-    }
+    let blobs = checked_blobs(lines)?;
     let events = j.load()?;
     let snap = Snapshot::from_events(&events);
     let placed: BTreeSet<String> = snap.jobs.iter().filter(|x| x.manifest.runs_on.as_deref() == Some(node)).map(|x| x.id.clone()).collect();
@@ -218,6 +239,13 @@ pub fn accept_pull(j: &Journal, lines: &[Line], node: &str) -> Result<PullOutcom
     for l in lines {
         let Line::Event { event } = l else { continue };
         let h = event_hash(event);
+        // The log of a run of a job placed on this node is kept, whether the run is new or was already on the
+        // record without its log. No other blob a node sends is stored.
+        if let Event::RunRecorded { run, .. } = event {
+            if placed.contains(&run.job) {
+                keep_blob(j, &blobs, &run.output_digest)?;
+            }
+        }
         if seen.contains(&h) {
             out.duplicate += 1;
             continue;
@@ -616,6 +644,32 @@ mod tests {
         let smuggled = Line::Event { event: Event::JobQueued { at: "t".into(), job: snap.job(&theirs.id).unwrap().clone() } };
         let o = accept_pull(&w.phobos, &[smuggled], "orthrus").unwrap();
         assert!(o.added.is_empty() && o.rejected[0].contains("do not come back"), "{:?}", o.rejected);
+    }
+
+    #[test]
+    fn a_bundle_leaves_behind_only_the_blobs_its_accepted_events_refer_to() {
+        let w = world();
+        let blob = |bytes: &[u8]| Line::Blob { sha: sha256_hex(bytes), hex: to_hex(bytes) };
+        let stored = |j: &Journal| std::fs::read_dir(j.dir().join("blobs")).unwrap().count();
+
+        // to the node: a blob nothing refers to, and a job for another node together with its script
+        let other = queue(&w.phobos, spec("other", "echo for-elsewhere", Some("elsewhere"))).unwrap();
+        let mine = queue(&w.phobos, spec("mine", "echo for-orthrus", Some("orthrus"))).unwrap();
+        let mut bundle = vec![blob(b"filler nobody asked for"), blob(b"echo for-elsewhere")];
+        bundle.extend(push_lines(&w.phobos, "orthrus").unwrap());
+        bundle.extend(w.phobos.load().unwrap().into_iter().filter(|e| matches!(e, Event::JobQueued { job, .. } if job.id == other.id)).map(|event| Line::Event { event }));
+        let o = accept_push(&w.orthrus, &bundle, "orthrus", true).unwrap();
+        assert_eq!((o.accepted, o.rejected.len()), (2, 1), "{o:?}");
+        assert_eq!(w.orthrus.get_blob(mine.script_sha256.as_ref().unwrap()).unwrap(), b"echo for-orthrus", "the accepted job has its script");
+        assert_eq!(stored(&w.orthrus), 1, "the filler and the refused job's script were not kept");
+
+        // from the node: a blob nothing refers to, and a run (with its log) for a job that was never placed there
+        let before = stored(&w.phobos);
+        let log = b"{\"stream\":\"out\",\"line\":\"x\"}\n";
+        let run = Run { id: "abcdefabcdef".into(), job: "ffffffffffff".into(), started_at: "t".into(), ended_at: "t".into(), exit: Some(0), signal: None, spawn_error: None, boundary_used: Boundary::Session, env_digest: "e".into(), output_digest: sha256_hex(log), output_bytes: log.len() as u64, approval: None, summary: "exit 0".into() };
+        let o = accept_pull(&w.phobos, &[blob(b"more filler"), blob(log), Line::Event { event: Event::RunRecorded { at: "t".into(), run } }], "orthrus").unwrap();
+        assert!(o.added.is_empty() && o.rejected.len() == 1, "{:?}", o.rejected);
+        assert_eq!(stored(&w.phobos), before, "a node cannot fill the control plane's blob store");
     }
 
     #[test]

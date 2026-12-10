@@ -9,13 +9,25 @@ use anyhow::{anyhow, bail, Result};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_INTERPRETER: &str = "/bin/bash";
+
+/// One line of a job's output is kept up to this many bytes; the rest of that line is dropped.
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+/// The log of one run is never bigger than this (it is held in memory, stored as a blob and synced between nodes).
+/// Past it the job keeps running and its lines are still counted and streamed. The log keeps its head and its last
+/// `TAIL_BYTES`, so a loud job that then fails still has its final error on record; the middle is left out.
+pub const MAX_LOG_BYTES: usize = 8 * 1024 * 1024;
+/// The part of `MAX_LOG_BYTES` kept for the last lines once the log is full.
+pub const TAIL_BYTES: usize = 256 * 1024;
+/// The part of `MAX_LOG_BYTES` kept for the note between the head and the tail.
+const NOTE_BYTES: usize = 256;
 
 pub struct RunRequest<'a> {
     pub job: &'a Job,
@@ -77,9 +89,137 @@ fn queue_wait_s(job: &Job) -> Option<f64> {
     clock::parse_iso(&job.created_at).map(|c| clock::now_secs().saturating_sub(c) as f64)
 }
 
+// Plain libc calls, declared here rather than pulling in a crate. Both take and return plain integers.
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
+}
+
+/// SIGKILL to the job's whole process group (the child leads it; see `process_group(0)` in `execute`).
+fn kill_group(pid: u32) {
+    const SIGKILL: i32 = 9;
+    // SAFETY: kill(2) takes plain integers and touches no memory of ours.
+    unsafe {
+        kill(-(pid as i32), SIGKILL);
+    }
+}
+
+/// The signals that ask praxis to stop. The numbers are the same on Linux and macOS.
+const STOP_SIGNALS: [(i32, &str); 3] = [(1, "SIGHUP"), (2, "SIGINT"), (15, "SIGTERM")];
+const SIG_IGN: usize = 1;
+const SIG_ERR: usize = usize::MAX;
+/// The stop signal praxis got while a job ran, or 0. Set by `on_stop_signal`, read by the wait loop.
+static STOP: AtomicI32 = AtomicI32::new(0);
+/// How many runs in this process are watching for stop signals, and the handlers there before the first one.
+static WATCHERS: Mutex<(usize, [usize; 3])> = Mutex::new((0, [0; 3]));
+
+/// Only stores the number: an atomic store is all a signal handler may safely do here.
+extern "C" fn on_stop_signal(sig: i32) {
+    STOP.store(sig, Ordering::SeqCst);
+}
+
+/// While a job runs, SIGINT, SIGTERM and SIGHUP are caught instead of killing praxis, so praxis can kill the job's
+/// group and record the run. The job is in its own group, so without this it would outlive praxis at a terminal.
+/// A signal that was ignored before (`nohup`) stays ignored. Dropping the watch kills the job's group if it was
+/// never reaped (praxis is failing or panicking) and puts the previous handlers back.
+struct Watch {
+    child: Option<u32>,
+    released: bool,
+}
+
+impl Watch {
+    fn start() -> Watch {
+        let mut w = WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+        if w.0 == 0 {
+            STOP.store(0, Ordering::SeqCst);
+            for (i, (sig, _)) in STOP_SIGNALS.iter().enumerate() {
+                // SAFETY: signal(2) with a handler that only does an atomic store.
+                let prev = unsafe { signal(*sig, on_stop_signal as extern "C" fn(i32) as usize) };
+                if prev == SIG_IGN {
+                    unsafe { signal(*sig, SIG_IGN) };
+                }
+                w.1[i] = prev;
+            }
+        }
+        w.0 += 1;
+        Watch { child: None, released: false }
+    }
+
+    /// The stop signal praxis got since the watch started, if any.
+    fn stop_signal(&self) -> Option<i32> {
+        match STOP.load(Ordering::SeqCst) {
+            0 => None,
+            s => Some(s),
+        }
+    }
+
+    /// The child was reaped: nothing is left to kill, and praxis goes back to its previous handlers.
+    fn reaped(&mut self) {
+        self.child = None;
+        self.release();
+    }
+
+    fn release(&mut self) {
+        if std::mem::replace(&mut self.released, true) {
+            return;
+        }
+        let mut w = WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+        w.0 -= 1;
+        if w.0 == 0 {
+            for (i, (sig, _)) in STOP_SIGNALS.iter().enumerate() {
+                if w.1[i] != SIG_ERR {
+                    // SAFETY: puts back the handler signal(2) returned.
+                    unsafe { signal(*sig, w.1[i]) };
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if let Some(pid) = self.child.take() {
+            kill_group(pid);
+        }
+        self.release();
+    }
+}
+
+fn signal_name(sig: i32) -> String {
+    STOP_SIGNALS.iter().find(|(s, _)| *s == sig).map_or_else(|| format!("signal {sig}"), |(_, n)| n.to_string())
+}
+
 /// One output line as text with secret values scrubbed out.
 fn clean(bytes: &[u8], secrets: &BTreeMap<String, String>) -> String {
     crate::secrets::scrub(String::from_utf8_lossy(bytes).trim_end_matches(['\n', '\r']), secrets)
+}
+
+/// Reads one line, through its newline, keeping at most `cap` bytes of it. The bool says the line was longer.
+/// None at the end of the input (or when it cannot be read any more).
+fn read_line_capped(r: &mut impl BufRead, cap: usize) -> Option<(Vec<u8>, bool)> {
+    let (mut line, mut cut, mut any) = (vec![], false, false);
+    loop {
+        let buf = match r.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return any.then_some((line, cut)),
+        };
+        if buf.is_empty() {
+            return any.then_some((line, cut));
+        }
+        any = true;
+        let (text, used, done) = match buf.iter().position(|b| *b == b'\n') {
+            Some(i) => (&buf[..i], i + 1, true),
+            None => (buf, buf.len(), false),
+        };
+        let room = cap - line.len();
+        cut |= text.len() > room;
+        line.extend_from_slice(&text[..text.len().min(room)]);
+        r.consume(used);
+        if done {
+            return Some((line, cut));
+        }
+    }
 }
 
 fn log_line(stream: &str, text: &str) -> Vec<u8> {
@@ -150,8 +290,11 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
         c.arg(&script_path).env_clear().envs(&env);
         Ok((c, None))
     };
+    // Watching starts before the spawn, so a Ctrl-C in between is not lost; the job gets default handlers back at exec.
+    let mut watch = Watch::start();
     let spawned = built.and_then(|(mut cmd, payload)| {
-        cmd.current_dir(cwd).stdin(if payload.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Its own process group, so a timeout can kill everything the job started, not just its shell.
+        cmd.process_group(0).current_dir(cwd).stdin(if payload.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn()?;
         if let (Some(p), Some(mut si)) = (payload, child.stdin.take()) {
             // Written from its own thread so a big script cannot block on a full pipe; closing it ends `bash -s`.
@@ -179,17 +322,18 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
             return Ok(Outcome { run: Run { id: rid, job: job.id.clone(), started_at, ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: Some(e.to_string()), boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: 0, approval: req.approval.clone(), summary }, log, report: spawn_fail_report });
         }
     };
+    watch.child = Some(child.id());
 
-    let (tx, rx) = mpsc::channel::<(&'static str, Vec<u8>)>();
+    // Bounded: when praxis falls behind, the readers wait, the pipe fills and the job waits. Nothing piles up here.
+    let (tx, rx) = mpsc::sync_channel::<(&'static str, Vec<u8>, bool)>(256);
     let mut readers = vec![];
     for (name, pipe) in [("out", child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)), ("err", child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>))] {
         if let Some(p) = pipe {
             let tx = tx.clone();
             readers.push(std::thread::spawn(move || {
                 let mut r = BufReader::new(p);
-                let mut buf = vec![];
-                while let Ok(n) = r.read_until(b'\n', &mut buf) {
-                    if n == 0 || tx.send((name, std::mem::take(&mut buf))).is_err() {
+                while let Some((line, cut)) = read_line_capped(&mut r, MAX_LINE_BYTES) {
+                    if tx.send((name, line, cut)).is_err() {
                         break;
                     }
                 }
@@ -200,6 +344,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
 
     let deadline = Duration::from_secs(m.timeout_secs);
     let mut timed_out = false;
+    let mut interrupted: Option<i32> = None;
     let mut status = None;
     let mut exited_at: Option<Instant> = None;
     // Report facts. Resources are sampled only for local runs: a launcher's `ps` would measure ssh, not the job.
@@ -210,29 +355,59 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     let mut last_proc = started.checked_sub(Duration::from_secs(1)).unwrap_or(started);
     let mut last_sys = Instant::now();
     let (mut first_out, mut last_event, mut max_gap) = (None::<Instant>, started, 0.0f64);
+    let mut log_full = false;
+    // Once the log is full: the latest entries (at most TAIL_BYTES of them) and how many older ones were let go.
+    let (mut tail, mut tail_bytes, mut left_out) = (std::collections::VecDeque::<Vec<u8>>::new(), 0usize, 0u64);
+    let longest_secret = req.secrets.values().map(String::len).max().unwrap_or(0);
+    let mut take = |stream: &'static str, bytes: Vec<u8>, cut: bool| {
+        lines += 1;
+        let now = Instant::now();
+        max_gap = max_gap.max(now.duration_since(last_event).as_secs_f64());
+        last_event = now;
+        first_out.get_or_insert(now);
+        let mut text = clean(&bytes, req.secrets);
+        if cut {
+            // The cut may fall inside a secret, and part of a secret is not scrubbed: drop a secret's length from the end.
+            let keep = text.chars().count().saturating_sub(longest_secret);
+            text = text.chars().take(keep).collect();
+            text.push_str(&format!(" [praxis: line cut at {MAX_LINE_BYTES} bytes]"));
+        }
+        on_line(stream, &text);
+        let entry = log_line(stream, &text);
+        if !log_full && log.len() + entry.len() <= MAX_LOG_BYTES - TAIL_BYTES - NOTE_BYTES {
+            log.extend(entry);
+            return;
+        }
+        log_full = true;
+        tail_bytes += entry.len();
+        tail.push_back(entry);
+        while tail_bytes > TAIL_BYTES {
+            tail_bytes -= tail.pop_front().map_or(0, |e| e.len());
+            left_out += 1;
+        }
+    };
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok((stream, bytes)) => {
-                lines += 1;
-                let now = Instant::now();
-                max_gap = max_gap.max(now.duration_since(last_event).as_secs_f64());
-                last_event = now;
-                first_out.get_or_insert(now);
-                let text = clean(&bytes, req.secrets);
-                on_line(stream, &text);
-                log.extend(log_line(stream, &text));
-            }
+            Ok((stream, bytes, cut)) => take(stream, bytes, cut),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(20)),
         }
         if status.is_none() {
+            // Not reaped yet, so the pid (and its group) is still the job's: safe to kill, as for the timeout.
+            if interrupted.is_none() {
+                if let Some(s) = watch.stop_signal() {
+                    interrupted = Some(s);
+                    kill_group(child.id());
+                }
+            }
             status = child.try_wait()?;
             if status.is_some() {
                 exited_at = Some(Instant::now());
+                watch.reaped();
             } else {
                 if started.elapsed() > deadline && !timed_out {
                     timed_out = true;
-                    child.kill().ok();
+                    kill_group(child.id());
                 }
                 if let Some(a) = acc.as_mut() {
                     if last_proc.elapsed() >= Duration::from_secs(1) {
@@ -256,15 +431,18 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
             }
         }
     }
-    while let Ok((stream, bytes)) = rx.try_recv() {
-        lines += 1;
-        let now = Instant::now();
-        max_gap = max_gap.max(now.duration_since(last_event).as_secs_f64());
-        last_event = now;
-        first_out.get_or_insert(now);
-        let text = clean(&bytes, req.secrets);
-        on_line(stream, &text);
-        log.extend(log_line(stream, &text));
+    while let Ok((stream, bytes, cut)) = rx.try_recv() {
+        take(stream, bytes, cut);
+    }
+    // The grace ran out with a pipe still open (a grandchild holds it, or the output callback was slow): whatever was
+    // not read by now is not in the log, and the log says so instead of ending as if it were whole.
+    let unread = if readers.iter().all(|r| r.is_finished()) { "" } else { "; a pipe was still open 2 s after exit, later output is not here" };
+    if log_full {
+        let note = format!("[praxis: the log was full at {} MiB; {left_out} lines were left out here; the last {} lines follow{unread}]", MAX_LOG_BYTES >> 20, tail.len());
+        log.extend(log_line("err", &note));
+        log.extend(tail.into_iter().flatten());
+    } else if !unread.is_empty() {
+        log.extend(log_line("err", "[praxis: the job's output was still held open 2 s after it exited; anything written later is not here]"));
     }
     cleanup();
     // The silence between the last output and the end counts too.
@@ -276,8 +454,10 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     let run_report = report::build_report(&rid, &timing, acc.as_ref(), if acc.is_some() { report::mem_total_mb() } else { None });
     let status = status.expect("loop exits only after the child exited");
     let (exit, signal) = (status.code(), status.signal());
-    let nothing = if lines == 0 { " (no output at all)" } else { "" };
-    let summary = if timed_out {
+    let nothing = if lines == 0 { " (no output at all)".to_string() } else if log_full { format!(" ({left_out} lines left out of the middle of the log)") } else { String::new() };
+    let summary = if let Some(s) = interrupted {
+        format!("interrupted: praxis got {} and killed the job; {lines} lines of output{nothing}", signal_name(s))
+    } else if timed_out {
         format!("timed out after {}s and was killed; {lines} lines of output{nothing}", m.timeout_secs)
     } else if let Some(s) = signal {
         format!("killed by signal {s}; {lines} lines of output{nothing}")
@@ -450,6 +630,10 @@ mod tests {
     // Each launcher variable is set by exactly one test and never unset, so parallel tests cannot race on it.
     #[test]
     fn a_vm_job_runs_through_limactl_with_env_i_stdin_secrets_and_no_leaks() {
+        if !Path::new("/usr/bin/env").exists() {
+            eprintln!("skipped: no /usr/bin/env here (the fake launcher runs the remote command locally)");
+            return;
+        }
         let (t, job, bytes, mut caller) = remote_job(Boundary::Vm);
         caller.insert("OP_SERVICE_ACCOUNT_TOKEN".into(), "caller-token".into());
         let tools = t.path().join("tools");
@@ -460,6 +644,10 @@ mod tests {
 
     #[test]
     fn a_remote_job_runs_through_ssh_with_one_quoted_command_string() {
+        if !Path::new("/usr/bin/env").exists() {
+            eprintln!("skipped: no /usr/bin/env here (the fake launcher runs the remote command locally)");
+            return;
+        }
         let (t, job, bytes, mut caller) = remote_job(Boundary::Remote);
         caller.insert("OP_SERVICE_ACCOUNT_TOKEN".into(), "caller-token".into());
         let tools = t.path().join("tools");
@@ -483,6 +671,20 @@ mod tests {
         let extra: BTreeMap<String, String> = [("op-item".to_string(), "s3cret-value".to_string()), ("other".to_string(), "x".to_string())].into();
         let e = go_with_secrets(&t, &job, &bytes, &caller, &extra).err().unwrap().to_string();
         assert!(e.contains("other") && e.contains("refusing to pass"), "{e}");
+    }
+
+    #[test]
+    fn a_multi_line_secret_is_scrubbed_from_every_line_it_prints() {
+        // A key file is the usual multi-line secret; output is scrubbed line by line, so the whole value never matches.
+        let (t, job, bytes, caller) = secret_job("printf '%s\\n' \"$PRAXIS_SECRET_OP_ITEM\"");
+        let key = "-----BEGIN KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nbm90LWEtcmVhbC1rZXktanVzdC1ieXRlcw\n-----END KEY-----";
+        let secrets: BTreeMap<String, String> = [("op-item".to_string(), key.to_string())].into();
+        let o = go_with_secrets(&t, &job, &bytes, &caller, &secrets).unwrap();
+        assert!(o.run.succeeded(), "{}", o.run.summary);
+        let log = String::from_utf8_lossy(&o.log).to_string();
+        for part in key.lines() {
+            assert!(!log.contains(part), "{part:?} leaked into the log: {log}");
+        }
     }
 
     #[test]
@@ -553,6 +755,145 @@ mod tests {
         let o = go(&t, &job, &bytes, &caller, &BTreeMap::new()).unwrap();
         assert!(o.run.summary.starts_with("timed out after 1s"), "{}", o.run.summary);
         assert!(!o.run.succeeded());
+    }
+
+    #[test]
+    fn a_job_that_prints_without_end_cannot_grow_the_log_without_bound() {
+        // 9000 lines of 1000 characters: more than MAX_LOG_BYTES once logged.
+        let script = "x=aaaaaaaaaa; x=$x$x$x$x$x$x$x$x$x$x; x=$x$x$x$x$x$x$x$x$x$x\ni=0; while [ $i -lt 9000 ]; do echo $x; i=$((i+1)); done\necho the-end";
+        let (t, job, bytes, caller) = setup(script, &[]);
+        let work = t.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let mut streamed = 0u64;
+        let mut last = String::new();
+        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, secrets: &BTreeMap::new() }, &mut |_, l| {
+            streamed += 1;
+            last = l.to_string();
+        })
+        .unwrap();
+        assert_eq!(o.run.exit, Some(0), "the job is not killed for being loud: {}", o.run.summary);
+        assert!(o.log.len() <= MAX_LOG_BYTES, "the log is {} bytes, the limit is {MAX_LOG_BYTES}", o.log.len());
+        assert_eq!(o.run.output_bytes, o.log.len() as u64);
+        assert_eq!((streamed, last.as_str()), (9001, "the-end"), "every line is still streamed to whoever is watching");
+        assert!(o.run.summary.contains("9001 lines of output") && o.run.summary.contains("lines left out of the middle of the log"), "{}", o.run.summary);
+        let entries: Vec<String> = o.log.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| serde_json::from_slice::<serde_json::Value>(l).expect("still whole NDJSON lines")["line"].as_str().unwrap().to_string()).collect();
+        assert_eq!(entries.last().map(String::as_str), Some("the-end"), "the tail is kept, so the job's last words are on record");
+        assert!(entries.first().map_or(false, |l| l.starts_with("aaaa")), "the head is kept too");
+        let notes: Vec<&String> = entries.iter().filter(|l| l.starts_with("[praxis: the log was full")).collect();
+        assert_eq!(notes.len(), 1, "one note between head and tail");
+        let left_out: u64 = notes[0].split("; ").nth(1).and_then(|s| s.split(' ').next()).and_then(|n| n.parse().ok()).expect("the note says how many lines were left out");
+        assert!(left_out > 0);
+        assert_eq!(entries.len() as u64 - 1 + left_out, 9001, "kept lines and left-out lines add up to every line: {}", notes[0]);
+    }
+
+    #[test]
+    fn a_very_long_line_is_cut_and_a_secret_split_by_the_cut_does_not_leak() {
+        // 2^16 characters less five, then the secret: the cut at MAX_LINE_BYTES falls inside the secret.
+        assert_eq!(MAX_LINE_BYTES, 1 << 16, "the script below builds its line for this limit");
+        let (t, job, bytes, caller) = secret_job("x=a; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do x=$x$x; done\necho \"${x%?????}$PRAXIS_SECRET_OP_ITEM and more\"\necho short");
+        let secrets: BTreeMap<String, String> = [("op-item".to_string(), "s3cret-value".to_string())].into();
+        let o = go_with_secrets(&t, &job, &bytes, &caller, &secrets).unwrap();
+        assert_eq!(o.run.exit, Some(0), "{}", o.run.summary);
+        let lines: Vec<String> = String::from_utf8_lossy(&o.log).lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["line"].as_str().unwrap().to_string()).collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].len() <= MAX_LINE_BYTES + 100, "the long line was kept whole: {} bytes", lines[0].len());
+        assert!(lines[0].ends_with("bytes]") && lines[0].contains("[praxis: line cut at"), "the cut is marked: ...{}", &lines[0][lines[0].len() - 60..]);
+        assert!(!lines[0].contains("s3c"), "the half of the secret before the cut is not left in the log");
+        assert_eq!(lines[1], "short", "the next line is read normally");
+    }
+
+    #[test]
+    fn a_timeout_kills_what_the_job_started_too() {
+        // The subshell is a child of the job's shell; killing only the shell would leave it to do its work.
+        let sleep = real_sleep();
+        let (t, mut job, bytes, caller) = setup("(sleep 3; echo late > \"$HOME/late\")", &[("sleep", sleep.as_str())]);
+        job.manifest.timeout_secs = 1;
+        let o = go(&t, &job, &bytes, &caller, &BTreeMap::new()).unwrap();
+        assert!(o.run.summary.starts_with("timed out after 1s"), "{}", o.run.summary);
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!t.path().join("late").exists(), "a timed-out job's subshell kept running and did its work");
+    }
+
+    /// A fake `sleep` tool body that runs the real one from the test's PATH (a nix build has no /bin/sleep).
+    fn real_sleep() -> String {
+        let found = std::env::var("PATH").unwrap_or_default().split(':').map(|d| Path::new(d).join("sleep")).find(|p| p.is_file());
+        format!("exec {} \"$@\"", found.map_or("/bin/sleep".into(), |p| p.to_string_lossy().to_string()))
+    }
+
+    const INTERRUPT_DIR: &str = "PRAXIS_TEST_INTERRUPT_DIR";
+
+    /// Not a test by itself: `a_stop_signal_to_praxis_kills_the_job_and_ends_the_run` runs it in a child process
+    /// and signals that process. Without the variable it does nothing.
+    #[test]
+    #[ignore = "run by a_stop_signal_to_praxis_kills_the_job_and_ends_the_run in a child process"]
+    fn interrupted_run_helper() {
+        let Ok(dir) = std::env::var(INTERRUPT_DIR) else { return };
+        let sleep = real_sleep();
+        // The subshell says it started, so the signal comes while it is alive and has its work still to do.
+        let (t, mut job, bytes, mut caller) = setup("(echo started > \"$HOME/started\"; sleep 3; echo late > \"$HOME/late\")", &[("sleep", sleep.as_str())]);
+        job.manifest.timeout_secs = 30;
+        caller.insert("HOME".into(), dir.clone());
+        let o = go(&t, &job, &bytes, &caller, &BTreeMap::new()).unwrap();
+        fs::write(Path::new(&dir).join("summary"), &o.run.summary).unwrap();
+    }
+
+    #[test]
+    fn a_stop_signal_to_praxis_kills_the_job_and_ends_the_run() {
+        // The handlers are process-wide, so signalling this test process would hit every test running beside it
+        // (and kill the harness if nothing caught it). The run happens in a child copy of this test binary and only
+        // that child's pid is signalled.
+        let me = std::env::current_exe().unwrap();
+        let mut runs = vec![];
+        for (sig, name) in STOP_SIGNALS {
+            let d = tempfile::tempdir().unwrap();
+            let out = fs::File::create(d.path().join("out")).unwrap();
+            let mut cmd = Command::new(&me);
+            cmd.args(["run::tests::interrupted_run_helper", "--exact", "--ignored", "--nocapture", "--test-threads=1"]).env(INTERRUPT_DIR, d.path()).stdout(out.try_clone().unwrap()).stderr(out);
+            // The child starts with default handlers even if this process ignores a signal (as under nohup).
+            // SAFETY: signal(2) is async-signal-safe and allocates nothing.
+            unsafe {
+                cmd.pre_exec(|| {
+                    for (s, _) in STOP_SIGNALS {
+                        signal(s, 0);
+                    }
+                    Ok(())
+                });
+            }
+            runs.push((sig, name, d, cmd.spawn().unwrap()));
+        }
+        for (sig, name, d, c) in &mut runs {
+            let until = Instant::now() + Duration::from_secs(30);
+            while !d.path().join("started").exists() {
+                if Instant::now() > until {
+                    c.kill().ok();
+                    panic!("the job never started: {}", fs::read_to_string(d.path().join("out")).unwrap_or_default());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // SAFETY: kill(2) on the pid of our own unreaped child.
+            assert_eq!(unsafe { kill(c.id() as i32, *sig) }, 0, "could not send {name}");
+        }
+        for (_, name, d, c) in &mut runs {
+            let until = Instant::now() + Duration::from_secs(20);
+            let status = loop {
+                if let Some(s) = c.try_wait().unwrap() {
+                    break s;
+                }
+                if Instant::now() > until {
+                    c.kill().ok();
+                    panic!("praxis did not end the run after {name}");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let out = fs::read_to_string(d.path().join("out")).unwrap_or_default();
+            assert!(status.success(), "praxis died of {name} instead of ending the run ({status:?}): {out}");
+            let summary = fs::read_to_string(d.path().join("summary")).unwrap();
+            assert!(summary.starts_with(&format!("interrupted: praxis got {name}")), "{summary}");
+        }
+        std::thread::sleep(Duration::from_secs(4));
+        for (_, name, d, _) in &runs {
+            assert!(!d.path().join("late").exists(), "after {name} the job's subshell kept running and did its work");
+        }
     }
 
     #[test]
