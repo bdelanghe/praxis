@@ -267,6 +267,11 @@ impl Snapshot {
         page.apply(self.run_rows())
     }
 
+    /// How many runs the whole run list has (`q_runs` gives one page of it).
+    pub fn run_count(&self) -> usize {
+        self.run_rows().len()
+    }
+
     /// One run's row in the run list, by run id.
     pub fn run_row(&self, id: &str) -> Option<RunRow> {
         self.run_rows().into_iter().find(|r| r.id == id)

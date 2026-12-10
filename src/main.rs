@@ -1,5 +1,5 @@
-//! praxis: list | show <id> | run <id> | live <name> | runs | follow <run> | stop <run> | log <id> | queue | sitting | retire
-//! | resume | sync-node | node-serve | node | query | sync
+//! praxis: list | show <id> | run <id> | live <name> | runs | serve-runs | follow <run> | stop <run> | log <id> | queue | sitting
+//! | retire | resume | sync-node | node-serve | node | query | sync
 //! | import-fleet-run, and for jobs to call: gh | once | github | wait (injob)
 //! list, show, queue, node and sync-node take --json; query always prints JSON. Nothing here reads the caller's PATH.
 use anyhow::{anyhow, bail, Context, Result};
@@ -21,6 +21,9 @@ const USAGE: &str = "usage:
         it returns at once with one line (name, run id, log, how to check) and outlives the terminal
   praxis runs [--json] [--skip N]              every run, newest first, one plain line each: name, state, dry or apply,
                                                where, run id, last log line (the source of truth for a run's state)
+  praxis serve-runs                            the run list as a page on PRAXIS_RUNS_ADDR (default 127.0.0.1:8790):
+                                               GET / (newest runs, no scrolling, WebMCP tool praxis_runs), /runs.json
+                                               (the same as runs --json; ?skip=N), /events (server-sent, only on a change)
   praxis follow <run id|name>                  print a run's log as it grows until it ends, then its line from runs
   praxis stop <run id|name>                    stop a run (the newest open one of a name): only its owner, the seat
                                                (CHITIN_TITLE) or user that started it; the job's whole process group ends
@@ -300,7 +303,9 @@ fn real_main() -> Result<()> {
             let node = std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into());
             let rows = ops::runs(&j, &node, Page { skip, limit: 100 })?;
             if json {
-                return print_json(&rows);
+                // The same serializer as the page's GET /runs.json.
+                println!("{}", praxis::page::runs_json(&rows));
+                return Ok(());
             }
             if rows.is_empty() {
                 println!("No runs.");
@@ -308,6 +313,23 @@ fn real_main() -> Result<()> {
             for r in &rows {
                 println!("{}", ops::run_list_line(r));
             }
+        }
+        "serve-runs" => {
+            let j = journal()?;
+            let node = std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into());
+            let addr = std::env::var("PRAXIS_RUNS_ADDR").unwrap_or_else(|_| praxis::page::DEFAULT_ADDR.into());
+            let listener = std::net::TcpListener::bind(&addr).with_context(|| format!("listen on {addr}"))?;
+            // Subscribed before the first look, so no write after it is missed.
+            let changes = j.subscribe()?;
+            let wake = move || praxis::journal::wait_change(&changes);
+            let cfg = praxis::page::Config::default();
+            println!("serving the run list on http://{}/ (runs.json, events); it looks again only when the record changes", listener.local_addr()?);
+            // The same rows as `praxis runs` (stale runs on this node are marked first), and the whole list's size.
+            let source = move |page: Page| -> Result<(Vec<praxis::fold::RunRow>, usize)> {
+                let rows = ops::runs(&j, &node, page)?;
+                Ok((rows, Snapshot::from_events(&j.load()?).run_count()))
+            };
+            praxis::page::serve(listener, Box::new(source), Box::new(wake), cfg,Box::new(|line: &str| eprintln!("praxis serve-runs: {line}")))?;
         }
         "follow" => {
             let j = journal()?;
