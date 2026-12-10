@@ -1,0 +1,234 @@
+{
+  "source": "~/.local/state/fleet-decisions/PRAXIS-must-do-2026-12-10.md",
+  "asked_by": "Bobby, 2026-12-10: \"this is all switching to praxis\"; \"make sure praxis knows what it must be able to do\"",
+  "done_when": "every item is now, through Praxis, and nobody needs start-run.sh",
+  "statuses": {
+    "now": "Praxis does it; tests names the tests that show it",
+    "pr": "an open pull request adds it; pr links it",
+    "missing": "not done; praxis_has says what exists, gap says what is not"
+  },
+  "items": [
+    {
+      "id": 1,
+      "area": "names",
+      "must": "Every job has one declared name (`# job: <name>` near the top of the script, or the job spec). Praxis reads the shared job-name.spec.json and keeps no copy: the pattern, at most 64 characters, lowercase slash-separated segments.",
+      "runner_today": "job-name.sh",
+      "status": "pr",
+      "tests": [],
+      "pr": "https://github.com/bdelanghe/praxis/pull/21",
+      "praxis_has": "queue --name, checked against the shared spec file read at queue time; import reads `# job:`; the name is in the signed digest"
+    },
+    {
+      "id": 2,
+      "area": "names",
+      "must": "No duplicates: versions of a job share one name, an old version is retired, not renamed, and a start is refused while two unretired jobs have the name.",
+      "runner_today": "job_name_dupes, the retired/ folder",
+      "status": "pr",
+      "tests": [],
+      "pr": "https://github.com/bdelanghe/praxis/pull/21",
+      "praxis_has": "queue refuses a name held by an open job; the run gate refuses while two open jobs share it"
+    },
+    {
+      "id": 3,
+      "area": "names",
+      "must": "One live run per name: a second start of a running name is refused, and the refusal says which run is live.",
+      "runner_today": "job_live_pid",
+      "status": "pr",
+      "tests": [],
+      "pr": "https://github.com/bdelanghe/praxis/pull/21",
+      "praxis_has": "the run gate refuses and names the running job"
+    },
+    {
+      "id": 4,
+      "area": "starting",
+      "must": "Dry by default: a job changes nothing without --apply, and a dry run ends by printing the exact line that applies it.",
+      "runner_today": "feedback: dry by default",
+      "status": "missing",
+      "tests": [
+        "queue_then_sign_then_run_records_the_whole_story"
+      ],
+      "praxis_has": "nothing runs without Bobby's signed intent",
+      "gap": "no dry or apply mode: a signed run is always real, and nothing prints an apply line"
+    },
+    {
+      "id": 5,
+      "area": "starting",
+      "must": "A start returns within a second with one line (name, run id, log, how to check), and the run is detached: closing the tab, terminal or session does not end it.",
+      "runner_today": "start-run.sh, setsid",
+      "status": "missing",
+      "tests": [
+        "output_streams_while_it_runs_and_is_logged_as_ndjson"
+      ],
+      "praxis_has": "praxis run streams output and records the log",
+      "gap": "praxis run is in the foreground and ends with its caller; no detached start"
+    },
+    {
+      "id": 6,
+      "area": "starting",
+      "must": "A run gets what it needs and nothing else: no session or seat identity of its own; when it needs Bobby's key the key stays in his agent; only Bobby's own start carries his approval, never a session's.",
+      "runner_today": "SSH_AUTH_SOCK; only his start signs",
+      "status": "missing",
+      "tests": [
+        "a_job_cannot_see_the_callers_secrets",
+        "the_callers_path_never_reaches_a_job",
+        "only_named_caller_vars_are_inherited",
+        "authorize_consumes_once"
+      ],
+      "praxis_has": "a fixed env, caller secrets and the agent socket stripped, named secrets only after approval, approval only from his signed intent",
+      "gap": "a run cannot use his key through his agent (the socket is stripped), and nothing ties approval to who starts the run"
+    },
+    {
+      "id": 7,
+      "area": "starting",
+      "must": "Placement: Praxis chooses phobos, Planar or exe.dev, and keeps the phobos limits (no builds, compiles, tests, nix or large clones there; nice 10, -j2, one heavy job at a time).",
+      "runner_today": "feedback: phobos build limits",
+      "status": "missing",
+      "tests": [
+        "runs_on_is_signed_and_must_be_a_plain_node",
+        "a_node_says_exactly_which_requirements_it_misses",
+        "a_job_placed_on_another_node_does_not_run_here_and_nothing_is_consumed"
+      ],
+      "praxis_has": "signed manual placement (runs_on), declared requires, node facts, sync-node",
+      "gap": "no scheduler chooses a node, no Planar or exe.dev node kinds, no nice, -j or one-heavy-job limit"
+    },
+    {
+      "id": 8,
+      "area": "starting",
+      "must": "Bobby can start a job from his iPhone through an https sign URL (fleet-run:// does not open on iOS).",
+      "runner_today": "feedback: jobs via Praxis from iOS",
+      "status": "missing",
+      "tests": [
+        "queue_carries_effect_and_undo_and_runs_as_the_asker"
+      ],
+      "praxis_has": "queue sends a signing request over chitin",
+      "gap": "Praxis's own links are praxis://job/<id>; it gives no https sign URL and nothing starts the run after he signs"
+    },
+    {
+      "id": 9,
+      "area": "records",
+      "must": "Every run is registered: name, job, command, owner, pid or placement, log, start, and an end state of done, stopped, killed or stale; a run that died without writing its end is marked stale.",
+      "runner_today": "~/.local/state/runs/*.json, runs.sh",
+      "status": "missing",
+      "tests": [
+        "queue_then_sign_then_run_records_the_whole_story",
+        "a_spawn_failure_is_a_run_with_a_reason",
+        "a_timeout_kills_and_says_so",
+        "a_stop_signal_to_praxis_kills_the_job_and_ends_the_run"
+      ],
+      "praxis_has": "a run record at the end with times, exit, signal, log digest and approval; a stopped or timed-out run is recorded with its signal; the job is marked running at start; the name comes with PR 21",
+      "gap": "no pid, owner or placement on the record, no stale end, and a praxis that dies hard leaves the job running forever"
+    },
+    {
+      "id": 10,
+      "area": "records",
+      "must": "One list of runs, newest first, one plain line each, name first: state, dry or apply, where, last log line. It is the source of truth for a run's state and works with a screen reader (plain lines, no tables, no TUI).",
+      "runner_today": "runs.sh",
+      "status": "missing",
+      "tests": [
+        "recent_done_lists_finished_work_since"
+      ],
+      "praxis_has": "praxis list (waiting jobs), query job-runs (one job, JSON), query recent-done",
+      "gap": "no newest-first list of all runs with state and last log line"
+    },
+    {
+      "id": 11,
+      "area": "records",
+      "must": "Commands to follow a run's log and to stop it, by name or id; only the run's owner may stop it, and a stop ends the whole process group.",
+      "runner_today": "runs.sh tail and stop",
+      "status": "missing",
+      "tests": [
+        "a_timeout_kills_and_says_so",
+        "a_stop_signal_to_praxis_kills_the_job_and_ends_the_run"
+      ],
+      "praxis_has": "praxis log prints a finished run's output; a stop signal to praxis or a timeout kills the job's whole process group",
+      "gap": "no follow, no stop command by name or id, and no owner check (any signal to the praxis process stops it)"
+    },
+    {
+      "id": 12,
+      "area": "records",
+      "must": "The run list follows the tailnet page pattern: one concern, no scrolling, a JSON API, a CLI, WebMCP, and events that fire only on change, so sessions are woken and never poll.",
+      "runner_today": "feedback: tailnet pages",
+      "status": "missing",
+      "tests": [
+        "the_projection_carries_the_folded_state_and_is_idempotent"
+      ],
+      "praxis_has": "a facto projection of jobs and runs (praxis sync)",
+      "gap": "no page, API, WebMCP or change events"
+    },
+    {
+      "id": 13,
+      "area": "in-job",
+      "must": "A GitHub call that hits the rate limit waits and retries once a minute up to 30 times, logging each wait; on giving up it stops cleanly and says nothing was changed; a write that answered with an error reads GitHub's real state before calling it failed.",
+      "runner_today": "POST-signed-reviews gh_read; cake 10e",
+      "status": "missing",
+      "tests": [],
+      "gap": "Praxis gives jobs no library"
+    },
+    {
+      "id": 14,
+      "area": "in-job",
+      "must": "A job that would post or merge first checks whether its work is already done and skips it; re-running a job is always safe.",
+      "runner_today": "review dedupe by login; already has a pull request: skipped",
+      "status": "missing",
+      "tests": [],
+      "gap": "no idempotence helpers for jobs"
+    },
+    {
+      "id": 15,
+      "area": "in-job",
+      "must": "A run always says what it is doing: no silent waits; every wait is logged with its reason and when it will look again.",
+      "runner_today": "waiting for checks, next look in 60 s",
+      "status": "missing",
+      "tests": [
+        "silence_is_still_described"
+      ],
+      "praxis_has": "the run report measures the longest silent gap and says when nothing was printed",
+      "gap": "measured after the fact only: nothing makes a job log its waits"
+    },
+    {
+      "id": 16,
+      "area": "in-job",
+      "must": "GitHub batches go through cake or the gh proxy, never raw gh loops; GraphQL in batches; the shared 5000 an hour stays under half.",
+      "runner_today": "feedback: GitHub REST budget is shared",
+      "status": "missing",
+      "tests": [],
+      "gap": "nothing routes or meters a job's GitHub calls"
+    },
+    {
+      "id": 17,
+      "area": "in-job",
+      "must": "Signed work: a job that needs Bobby's signature makes an intent on the sign page; safe items are batched; widenings are signed one at a time; the job names what it left out.",
+      "runner_today": "feedback: signing fatigue",
+      "status": "missing",
+      "tests": [
+        "authorize_consumes_once",
+        "a_job_changed_after_signing_is_refused",
+        "a_sitting_runs_in_order_pauses_for_hands_and_resumes"
+      ],
+      "praxis_has": "each job is a single-use intent bound to its digest; sittings order steps",
+      "gap": "no batching of safe items into one signature, no widening rule, no left-out list"
+    },
+    {
+      "id": 18,
+      "area": "moving",
+      "must": "Every script in fleet-decisions becomes a Praxis job under the same name (land/*, post/*, publish/*, push/*, switch/*, runner/*); the old script is retired once its Praxis job has run once for real.",
+      "runner_today": "the scripts in fleet-decisions",
+      "status": "missing",
+      "tests": [
+        "import_is_once_and_unclassified_means_session"
+      ],
+      "praxis_has": "import-fleet-run DIR queues *.sh as legacy jobs at the session boundary; PR 21 names them from `# job:`",
+      "gap": "not run over fleet-decisions, and nothing retires a script after its first real Praxis run"
+    },
+    {
+      "id": 19,
+      "area": "moving",
+      "must": "Until then, start-run.sh and Praxis refuse each other's duplicates: one spec and one live-run check.",
+      "runner_today": "job-name.sh",
+      "status": "missing",
+      "tests": [],
+      "praxis_has": "PR 21 reads the same spec file",
+      "gap": "Praxis checks only its own journal and start-run only ~/.local/state/runs; neither sees the other's live runs"
+    }
+  ]
+}
