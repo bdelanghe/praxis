@@ -1,11 +1,12 @@
-//! praxis: list | show <id> | run <id> | live <name> | runs | serve-runs | follow <run> | stop <run> | log <id> | queue | sitting
-//! | retire | resume | sync-node | node-serve | node | query | sync
+//! praxis: list | show <id> | run <id> | start-script <script> | fleet-run | capabilities | live <name> | runs | serve-runs
+//! | follow <run> | stop <run> | log <id> | queue | sitting | retire | resume | sync-node | node-serve | node | query | sync
 //! | import-fleet-run, and for jobs to call: gh | once | github | wait (injob)
 //! list, show, queue, node and sync-node take --json; query always prints JSON. Nothing here reads the caller's PATH.
 use anyhow::{anyhow, bail, Context, Result};
 use praxis::fold::{Page, Snapshot};
 use praxis::journal::Journal;
-use praxis::model::{Boundary, InputKind, InputSpec, Mount, SittingRef};
+use praxis::approval::Refusal;
+use praxis::model::{Boundary, InputKind, InputSpec, Mode, Mount, SittingRef};
 use praxis::ops::{self, QueueSpec, RunCtx};
 use praxis::{chitin, facto, import};
 use std::collections::BTreeMap;
@@ -19,6 +20,12 @@ const USAGE: &str = "usage:
         dry by default: the job gets PRAXIS_MODE=dry, runs only if it declared --dry-mode, changes nothing,
         and the last line printed is the one that applies it; --apply does it (PRAXIS_MODE=apply), detached:
         it returns at once with one line (name, run id, log, how to check) and outlives the terminal
+  praxis start-script [--apply] <script> [args...]   start-run: the job the script declares (`# job: <name>`, else its
+        file name; the shared spec refuses a bad or duplicate name), queued once per script and arguments, signed like
+        any job (a new one asks Bobby over chitin); dry by default, --apply starts it detached: one line with its run id
+  praxis fleet-run [show <id> | <id> [--yes]]   fleet-run over its pending folder: imports it, then the list, show,
+        the review and a dry run, or with --yes the apply
+  praxis capabilities                          what this praxis can do, one verb per line (for wrappers)
   praxis runs [--json] [--skip N]              every run, newest first, one plain line each: name, state, dry or apply,
                                                where, run id, last log line (the source of truth for a run's state)
   praxis serve-runs                            the run list as a page on PRAXIS_RUNS_ADDR (default 127.0.0.1:8790):
@@ -38,6 +45,9 @@ const USAGE: &str = "usage:
         [--timeout SECS] [--sitting ID --ord N] [--hands TEXT] [--dry-mode] [--sign apply|dry] [--no-chitin] (<script-file> | -)
   praxis sitting new --title T --asker SEAT
   praxis retire <id|name> --reason R [--by WHO]
+  praxis retire [--dry-run|--apply]            imported fleet-decisions scripts whose job has had its first real run:
+                                               dry by default, it lists what would move into retired/ beside each and
+                                               why any stays; --apply moves them (never deletes) and records each move
   praxis resume <id|name>                      Bobby did what a hands step asked
   praxis sync-node <node> [--target HOST] [--no-report]   push jobs placed on <node> (anywhere jobs the chooser picks it for, too), pull its results (ssh out only)
   praxis node-serve                            the forced command on a node (PRAXIS_NODE, PRAXIS_NO_SECRETS)
@@ -47,8 +57,11 @@ const USAGE: &str = "usage:
   praxis query <waiting|awaiting-you|sitting-steps|job-runs|recent-done|nodes|job-reports|misfits> [PARAM] [--skip N]
         (PARAM: sitting id, job id, or an ISO time for recent-done and misfits)
   praxis sync [--facto URL]                    project the journal into facto (graph praxis)
-  praxis import-fleet-run [DIR]                read fleet-run's pending jobs (again is a no-op per script)
+  praxis import-fleet-run [DIR] [--declared]   read fleet-run's pending jobs (again is a no-op per script)
         show, run and log also take the fleet-run name of an imported job
+        --declared (a fleet-decisions folder): only scripts with a `# job: <name>` line become jobs, under exactly
+        that name; the rest are listed as skipped with the reason. A changed script is a new version of its job.
+        After a job's first real successful run its script moves into DIR/retired/ (see praxis retire)
 env: PRAXIS_JOB_NAME_SPEC (the shared fleet:job-name/1 spec; default ~/.local/state/fleet-decisions/job-name.spec.json), PRAXIS_NODE (this machine's node id, recorded on reports), PRAXIS_STATE (default ~/.local/state/praxis), RUNS_DIR (start-run.sh's run records; default ~/.local/state/runs), PRAXIS_CHITIN_JOBS (default ~/.local/state/chitin/jobs), FACTO_URL, PRAXIS_CHITIN";
 
 fn opt(a: &mut Vec<String>, name: &str) -> Result<Option<String>> {
@@ -168,6 +181,167 @@ fn start_detached(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, repo
     Ok(format!("started {label}, run {rid}, apply; log {}; check: praxis runs", log.display()))
 }
 
+/// What this praxis can do, for wrappers deciding whether to hand over to it (start-run.praxis.sh, fleet-run.praxis):
+/// a versioned first line, then one verb per line. A verb is listed only once its meaning is settled.
+const CAPABILITIES: &str = "praxis capabilities 1
+start-script
+fleet-run
+run
+live
+runs
+follow
+stop
+log
+list
+show
+retire
+import-fleet-run";
+
+/// The review of a job (or what a sitting or an unknown id is): `praxis show`.
+fn show(j: &Journal, arg: &str, json: bool) -> Result<()> {
+    let id = job_id(j, arg)?;
+    let snap = Snapshot::from_events(&j.load()?);
+    let Some(job) = snap.job(&id) else {
+        println!("{}", ops::describe(&snap, &id));
+        if let Some(s) = snap.sitting(&id) {
+            for st in snap.q_sitting_steps(&s.id, Page::first()) {
+                println!("  {}. {} [{}] {}", st.ord, st.title, st.state.as_str(), if st.hands { "(hands)" } else { "" });
+            }
+            return Ok(());
+        }
+        bail!("nothing to show");
+    };
+    if json {
+        return print_json(&serde_json::json!({ "job": job, "state": snap.state_of(&id), "note": snap.state_note(&id), "digest": job.digest(), "runs": snap.q_job_runs(&id, Page::first()) }));
+    }
+    println!("{}\n", ops::visible(&ops::describe(&snap, &id)));
+    println!("{}", ops::review(job));
+    let listing = |sha: &str| -> Result<()> {
+        for (n, l) in String::from_utf8_lossy(&j.get_blob(sha)?).lines().enumerate() {
+            println!("{:>4}  {}", n + 1, ops::visible(l));
+        }
+        Ok(())
+    };
+    if let Some(h) = &job.hands {
+        println!("hands step: {}", ops::visible(h));
+    } else if let Some(sha) = &job.script_sha256 {
+        listing(sha)?;
+    }
+    if let Some(sha) = &job.manifest.undo_script_sha256 {
+        println!("\nundo script:");
+        listing(sha)?;
+    }
+    Ok(())
+}
+
+/// Asks chitin for Bobby's apply signature on `job`, unless `skip`; one plain line on how it went.
+fn ask_signature(job: &praxis::model::Job, why: &str, skip: bool) -> String {
+    if skip {
+        return format!("{why}; not asked for one (--no-chitin)");
+    }
+    match chitin::queue_intent(&home().unwrap_or_default(), job, Mode::Apply) {
+        Ok(_) => format!("{why}; asked for over chitin: sign it (Touch ID on the sign page), then start it again with --apply"),
+        Err(e) => format!("{why}; chitin did not take the request: {e}"),
+    }
+}
+
+/// `praxis start-script [--apply] [--no-report] [--no-chitin] [--asker SEAT] <script> [args...]`, which is start-run's
+/// `start-run <script> [--apply] [args...]`. Praxis flags go before the script or right after it; from the first other
+/// word after the script (or after a `--`) on, everything is the script's own arguments, which are signed with it.
+/// Finds or queues the script's job (`import::job_for_script`: its `# job:` name, duplicates refused through the shared
+/// spec), asks for Bobby's signature when the job is new or its signature no longer holds, and says where the signature
+/// stands. Returns the arguments of the `praxis run` that follows: dry by default; with --apply a detached start, which
+/// prints its run id. There is no unsigned start: a script he names at his own terminal is signed like any other job.
+fn start_script(a: Vec<String>) -> Result<Vec<String>> {
+    let (mut flags, mut script, mut args, mut asker) = (vec![], None, vec![], None);
+    let mut it = a.into_iter();
+    while let Some(x) = it.next() {
+        match x.as_str() {
+            "--apply" | "--no-report" | "--no-chitin" => flags.push(x),
+            "--asker" => asker = Some(it.next().ok_or_else(|| anyhow!("--asker needs a value"))?),
+            "--" => {
+                if script.is_none() {
+                    script = it.next();
+                }
+                break;
+            }
+            _ if script.is_none() => script = Some(x),
+            _ => {
+                args.push(x);
+                break;
+            }
+        }
+    }
+    args.extend(it);
+    let script = script.ok_or_else(|| anyhow!("start-script <script> [--apply] [args...]"))?;
+    let no_chitin = flags.iter().any(|f| f == "--no-chitin");
+    let j = journal()?;
+    let c = ctx(BTreeMap::new(), false, false)?;
+    // A run that died without recording its end would hold its name for good.
+    ops::mark_stale(&j, &c.node_id)?;
+    let names = praxis::name::load(&praxis::name::spec_path(&home()?)).map_err(|e| anyhow!(e))?;
+    let asker = asker.or_else(|| std::env::var("CHITIN_TITLE").ok()).unwrap_or_else(|| "bobby".into());
+    let s = import::job_for_script(&j, &names, std::path::Path::new(&script), &args, &asker)?;
+    let job = &s.job;
+    if s.queued {
+        eprintln!("queued job {} for {}{}; review: praxis show {}", job.id, job.name, s.replaced.as_ref().map(|r| format!(", replacing job {r}")).unwrap_or_default(), job.id);
+    } else {
+        eprintln!("job {} for {}, already queued for this script{}; review: praxis show {}", job.id, job.name, if args.is_empty() { "" } else { " and these arguments" }, job.id);
+    }
+    let signing = match ops::signature(&j, job, &c.chitin_jobs_dir, Mode::Apply) {
+        Ok(_) => "signed: an apply starts it".to_string(),
+        Err(Refusal::NoApproval) if !s.queued => "awaiting Bobby's signature (asked for when it was queued); once signed, start it again with --apply".into(),
+        Err(Refusal::NoApproval) => ask_signature(job, "it needs Bobby's signature", no_chitin),
+        Err(e) => ask_signature(job, &format!("its signature does not hold ({e})"), no_chitin),
+    };
+    eprintln!("{signing}");
+    let mut run = vec![job.id.clone()];
+    run.extend(flags.into_iter().filter(|f| f != "--no-chitin"));
+    Ok(run)
+}
+
+/// fleet-run's verbs over its pending folder (`$FLEET_RUN_DIR/pending`, default ~/.local/state/fleet-run/pending) as
+/// Praxis jobs. Each pending script is imported first (again is a no-op per script). Then: nothing is `list`;
+/// `show <id>` is `show`; `<id>` is the review, a signature request while it has none, and a dry run whose last line
+/// applies it; `<id> --yes` is the apply, started detached once signed. Returns the command and its arguments.
+fn fleet_run(a: Vec<String>) -> Result<(String, Vec<String>)> {
+    let dir = std::env::var("FLEET_RUN_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(home().unwrap_or_default()).join(".local/state/fleet-run")).join("pending");
+    let j = journal()?;
+    if dir.is_dir() {
+        let names = praxis::name::load(&praxis::name::spec_path(&home()?)).map_err(|e| anyhow!(e))?;
+        match import::import_dir(&j, &dir, &names) {
+            Ok((jobs, _)) => {
+                for x in &jobs {
+                    eprintln!("imported {} as job {} ({})", import::legacy_name(x).unwrap_or(x.name.as_str()), x.id, x.name);
+                }
+            }
+            Err(e) => eprintln!("not every pending script could be imported: {e:#}"),
+        }
+    }
+    match a.as_slice() {
+        [] => Ok(("list".into(), vec![])),
+        [s, id] if s == "show" => Ok(("show".into(), vec![id.clone()])),
+        [id] => {
+            show(&j, id, false)?;
+            let jid = job_id(&j, id)?;
+            if let Some(job) = Snapshot::from_events(&j.load()?).job(&jid).cloned() {
+                let c = ctx(BTreeMap::new(), false, false)?;
+                eprintln!(
+                    "{}",
+                    match ops::signature(&j, &job, &c.chitin_jobs_dir, Mode::Apply) {
+                        Ok(_) => format!("signed: fleet-run {id} --yes starts it"),
+                        Err(Refusal::NoApproval) => ask_signature(&job, "it needs Bobby's signature", false),
+                        Err(e) => ask_signature(&job, &format!("its signature does not hold ({e})"), false),
+                    }
+                );
+            }
+            Ok(("run".into(), vec![id.clone()]))
+        }
+        [id, yes] if yes == "--yes" => Ok(("run".into(), vec![id.clone(), "--apply".into()])),
+        _ => bail!("fleet-run [show <id> | <id> [--yes]]"),
+    }
+}
+
 fn main() {
     if let Err(e) = real_main() {
         eprintln!("praxis: {e:#}");
@@ -181,12 +355,20 @@ fn real_main() -> Result<()> {
         println!("{USAGE}\n{}", praxis::injob::USAGE);
         return Ok(());
     }
-    let cmd = a.remove(0);
+    let mut cmd = a.remove(0);
     // The in-job verbs first: their arguments (gh's --json among them) pass through untouched.
     if let Some(code) = praxis::injob::command(&cmd, &a, &mut praxis::injob::System::from_env()) {
         std::process::exit(code);
     }
+    // start-script passes everything after the script to it, so it is read before any flag is taken out.
+    if cmd == "start-script" {
+        a = start_script(a)?;
+        cmd = "run".into();
+    }
     let json = flag(&mut a, "--json");
+    if cmd == "fleet-run" {
+        (cmd, a) = fleet_run(a)?;
+    }
     match cmd.as_str() {
         "list" => {
             let j = journal()?;
@@ -205,41 +387,8 @@ fn real_main() -> Result<()> {
                 println!("NEEDS YOU  {}  {}", s.job, s.title);
             }
         }
-        "show" => {
-            let j = journal()?;
-            let id = job_id(&j, a.first().ok_or_else(|| anyhow!("show <id>"))?)?;
-            let snap = Snapshot::from_events(&j.load()?);
-            let Some(job) = snap.job(&id) else {
-                println!("{}", ops::describe(&snap, &id));
-                if let Some(s) = snap.sitting(&id) {
-                    for st in snap.q_sitting_steps(&s.id, Page::first()) {
-                        println!("  {}. {} [{}] {}", st.ord, st.title, st.state.as_str(), if st.hands { "(hands)" } else { "" });
-                    }
-                    return Ok(());
-                }
-                bail!("nothing to show");
-            };
-            if json {
-                return print_json(&serde_json::json!({ "job": job, "state": snap.state_of(&id), "note": snap.state_note(&id), "digest": job.digest(), "runs": snap.q_job_runs(&id, Page::first()) }));
-            }
-            println!("{}\n", ops::visible(&ops::describe(&snap, &id)));
-            println!("{}", ops::review(job));
-            let listing = |sha: &str| -> Result<()> {
-                for (n, l) in String::from_utf8_lossy(&j.get_blob(sha)?).lines().enumerate() {
-                    println!("{:>4}  {}", n + 1, ops::visible(l));
-                }
-                Ok(())
-            };
-            if let Some(h) = &job.hands {
-                println!("hands step: {}", ops::visible(h));
-            } else if let Some(sha) = &job.script_sha256 {
-                listing(sha)?;
-            }
-            if let Some(sha) = &job.manifest.undo_script_sha256 {
-                println!("\nundo script:");
-                listing(sha)?;
-            }
-        }
+        "show" => show(&journal()?, a.first().ok_or_else(|| anyhow!("show <id>"))?, json)?,
+        "capabilities" => println!("{CAPABILITIES}"),
         // `__run` is the detached run itself, started by `run --apply` (see `start_detached`); not for people.
         "run" | "__run" => {
             let id = a.first().ok_or_else(|| anyhow!("run <id>"))?.clone();
@@ -281,6 +430,9 @@ fn real_main() -> Result<()> {
             };
             let r = ops::run_job(&j, &id, &c, &mut |stream, line| say(stream == "err", line))?;
             say(true, &format!("== {}", r.run.summary));
+            for line in &r.script {
+                say(true, line);
+            }
             if let Some(line) = &r.apply_line {
                 say(false, "dry run: nothing was applied. To apply:");
                 say(false, line);
@@ -573,7 +725,30 @@ fn real_main() -> Result<()> {
             println!("{}", s.id);
         }
         "retire" => {
-            let reason = opt(&mut a, "--reason")?.ok_or_else(|| anyhow!("--reason is required"))?;
+            let apply = flag(&mut a, "--apply");
+            let dry = flag(&mut a, "--dry-run");
+            let reason = opt(&mut a, "--reason")?;
+            if apply || dry || (reason.is_none() && a.is_empty()) {
+                // Imported scripts whose job has run for real: dry unless --apply.
+                if apply && dry {
+                    bail!("--dry-run or --apply, not both");
+                }
+                if reason.is_some() || !a.is_empty() {
+                    bail!("--dry-run and --apply retire imported scripts; retiring a job is: praxis retire <id|name> --reason R");
+                }
+                let done = import::retire_scripts(&journal()?, None, apply)?;
+                if done.is_empty() {
+                    println!("No imported script is waiting to be retired.");
+                }
+                for r in &done {
+                    println!("{}", r.line(apply));
+                }
+                if !apply && done.iter().any(|r| r.kept.is_none()) {
+                    println!("dry run: nothing was moved. To move them:\npraxis retire --apply");
+                }
+                return Ok(());
+            }
+            let reason = reason.ok_or_else(|| anyhow!("--reason is required"))?;
             let by = opt(&mut a, "--by")?.unwrap_or_else(|| std::env::var("CHITIN_TITLE").unwrap_or_else(|_| "bobby".into()));
             let j = journal()?;
             let id = &job_id(&j, a.first().ok_or_else(|| anyhow!("retire <id|name> --reason R"))?)?;
@@ -613,11 +788,18 @@ fn real_main() -> Result<()> {
             println!("graph {}: {v} vertices, {e} edges at {url}", facto::GRAPH);
         }
         "import-fleet-run" => {
-            let dir = a.first().map(PathBuf::from).unwrap_or_else(|| PathBuf::from(home().unwrap_or_default()).join(".local/state/fleet-run/pending"));
+            let declared = flag(&mut a, "--declared");
+            // A fleet-decisions folder is always named; without --declared the default is fleet-run's pending jobs.
+            let dir = match a.first() {
+                Some(d) => PathBuf::from(d),
+                None if declared => bail!("import-fleet-run DIR --declared names the folder"),
+                None => PathBuf::from(home().unwrap_or_default()).join(".local/state/fleet-run/pending"),
+            };
             let names = praxis::name::load(&praxis::name::spec_path(&home()?)).map_err(|e| anyhow!(e))?;
-            let (jobs, skipped) = import::import_dir(&journal()?, &dir, &names)?;
+            let (jobs, skipped) = if declared { import::import_declared(&journal()?, &dir, &names)? } else { import::import_dir(&journal()?, &dir, &names)? };
             for j in &jobs {
-                println!("imported {}  {}  (asker {})", j.id, j.title, j.asker);
+                let version = j.supersedes.as_ref().map(|old| format!(", a new version replacing job {old}")).unwrap_or_default();
+                println!("imported {}  {}  {}  (asker {}{version})", j.id, j.name, j.title, j.asker);
             }
             for s in skipped {
                 println!("skipped {s}");

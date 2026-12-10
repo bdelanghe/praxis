@@ -60,10 +60,16 @@ fn queue_signed(home: &Path, name: &str, script: &str, extra: &[&str]) -> String
     let q = praxis(home, &args);
     assert!(q.status.success(), "{}", text(&q));
     let v: serde_json::Value = serde_json::from_slice(&q.stdout).unwrap();
-    let (id, digest) = (v["id"].as_str().unwrap().to_string(), v["digest"].as_str().unwrap().to_string());
+    let id = v["id"].as_str().unwrap().to_string();
+    sign_apply(home, &id, v["digest"].as_str().unwrap());
+    id
+}
+
+/// Writes Bobby's apply signature for job `id` (digest `digest`) where chitin keeps signed intents.
+fn sign_apply(home: &Path, id: &str, digest: &str) {
+    fs::create_dir_all(home.join("chitin-jobs")).unwrap();
     let approval = serde_json::json!({ "id": "aabbccddeeff", "as": "bobby", "to": "seat-a", "text": format!("praxis-job: {id}\npraxis-digest: sha256:{digest}\npraxis-mode: apply\n"), "signed": { "at": praxis::clock::iso(praxis::clock::now_secs()), "verifier": "webauthn" }, "delivery": { "outcome": "written" }, "closed": null });
     fs::write(home.join("chitin-jobs/aabbccddeeff.json"), approval.to_string()).unwrap();
-    id
 }
 
 #[test]
@@ -315,4 +321,200 @@ fn serve_runs_serves_the_same_json_as_praxis_runs_json_and_the_page() {
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!((v[0]["name"].as_str(), v[0]["dry"].as_bool()), (Some("tidy/page"), Some(true)), "{v}");
     assert!(page.contains("<h1>Praxis runs</h1>") && page.contains("<li>tidy/page: done, dry, on unannounced (session), run "), "{page}");
+}
+
+#[test]
+fn praxis_retire_is_dry_by_default_and_an_imported_script_retires_after_its_first_real_run() {
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    // A fleet-decisions-shaped folder under this test's own HOME; never the real one.
+    let dir = t.path().join(".local/state/fleet-decisions");
+    let body = "#!/bin/sh\n# job: land/cli\n# from: seat-a\necho landed\n";
+    fs::write(dir.join("land-cli.sh"), body).unwrap();
+    fs::write(dir.join("switch-x.sh"), "#!/bin/sh\necho no name\n").unwrap();
+    // Its place in retired/ is taken, so the run's own retire keeps it and says why.
+    fs::create_dir_all(dir.join("retired")).unwrap();
+    fs::write(dir.join("retired/land-cli.sh"), "an older one\n").unwrap();
+
+    let dir_s = dir.to_string_lossy().to_string();
+    let imp = praxis(t.path(), &["import-fleet-run", &dir_s, "--declared"]);
+    assert!(imp.status.success(), "{}", text(&imp));
+    let out = String::from_utf8_lossy(&imp.stdout).to_string();
+    assert!(out.contains("land/cli") && out.contains("skipped switch-x.sh: no `# job: <name>` line"), "{out}");
+    let shown: serde_json::Value = serde_json::from_slice(&praxis(t.path(), &["show", "land/cli", "--json"]).stdout).unwrap();
+    let id = shown["job"]["id"].as_str().unwrap().to_string();
+    sign_apply(t.path(), &id, shown["digest"].as_str().unwrap());
+
+    let run = praxis(t.path(), &["run", "land/cli", "--apply", "--no-report"]);
+    assert!(run.status.success(), "{}", text(&run));
+    assert_eq!(wait_for_end(t.path(), &id), "done");
+    assert!(dir.join("land-cli.sh").exists(), "retired/ already had one; nothing is overwritten");
+    assert_eq!(fs::read_to_string(dir.join("retired/land-cli.sh")).unwrap(), "an older one\n");
+
+    // The test's own blocker goes; now praxis retire shows the move and makes it only with --apply.
+    fs::remove_file(dir.join("retired/land-cli.sh")).unwrap();
+    for args in [&["retire"][..], &["retire", "--dry-run"][..]] {
+        let dry = praxis(t.path(), args);
+        assert!(dry.status.success(), "{}", text(&dry));
+        let out = String::from_utf8_lossy(&dry.stdout).to_string();
+        assert!(out.contains("would retire ") && out.contains("land-cli.sh"), "{out}");
+        assert_eq!(out.trim_end().lines().last(), Some("praxis retire --apply"), "{out}");
+        assert!(dir.join("land-cli.sh").exists() && !dir.join("retired/land-cli.sh").exists(), "a dry retire moves nothing");
+    }
+    let applied = praxis(t.path(), &["retire", "--apply"]);
+    assert!(applied.status.success(), "{}", text(&applied));
+    assert!(String::from_utf8_lossy(&applied.stdout).starts_with("retired "), "{}", text(&applied));
+    assert!(!dir.join("land-cli.sh").exists());
+    assert_eq!(fs::read_to_string(dir.join("retired/land-cli.sh")).unwrap(), body, "moved, never deleted");
+    let again = praxis(t.path(), &["retire", "--apply"]);
+    assert_eq!(String::from_utf8_lossy(&again.stdout).trim(), "No imported script is waiting to be retired.", "{}", text(&again));
+    let both = praxis(t.path(), &["retire", "--apply", "--dry-run"]);
+    assert!(!both.status.success(), "{}", text(&both));
+}
+
+/// A stand-in for chitin that records what it was asked (`<home>/chitin-asked`) and succeeds; never the real one.
+fn fake_chitin(home: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let p = home.join("fake-chitin");
+    fs::write(&p, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\necho queued\n", home.join("chitin-asked").display())).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p.to_string_lossy().to_string()
+}
+
+fn praxis_with_chitin(home: &Path, args: &[&str]) -> Output {
+    cmd(home).args(args).env("PRAXIS_CHITIN", fake_chitin(home)).output().unwrap()
+}
+
+#[test]
+fn capabilities_lists_the_verbs_the_wrappers_hand_over_to() {
+    let t = tempfile::tempdir().unwrap();
+    let o = praxis(t.path(), &["capabilities"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.first(), Some(&"praxis capabilities 1"), "{out}");
+    for verb in ["start-script", "fleet-run", "run", "runs", "follow", "stop"] {
+        assert!(lines.contains(&verb), "{verb}: {out}");
+    }
+}
+
+#[test]
+fn start_script_is_start_run_dry_by_default_signed_and_started_detached_under_its_declared_name() {
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    let script = t.path().join("LAND-thing-2026-12-10.sh");
+    let marker = t.path().join("ran");
+    fs::write(&script, format!("#!/bin/sh\n# job: land/thing\nfor a in \"$@\"; do echo \"arg=$a\"; done\necho x > '{}'\n", marker.display())).unwrap();
+    let s = script.to_string_lossy().to_string();
+    let asked = t.path().join("chitin-asked");
+
+    // Dry by default: queued under its declared name with its arguments (a --json after the script is the script's),
+    // Bobby's signature asked for over chitin, and nothing run; the last line applies it.
+    let dry = praxis_with_chitin(t.path(), &["start-script", &s, "--json", "two words"]);
+    let err = String::from_utf8_lossy(&dry.stderr).to_string();
+    assert!(!dry.status.success(), "a job without a dry mode is not run dry: {}", text(&dry));
+    assert!(err.contains("queued job ") && err.contains(" for land/thing") && err.contains("asked for over chitin"), "{err}");
+    assert_eq!(err.trim_end().lines().last(), Some("praxis run land/thing --apply"), "{err}");
+    assert!(!marker.exists(), "a dry start ran the script");
+    assert!(fs::read_to_string(&asked).unwrap().contains("praxis-job: "), "the signature was asked for");
+    let shown: serde_json::Value = serde_json::from_slice(&praxis(t.path(), &["show", "land/thing", "--json"]).stdout).unwrap();
+    let id = shown["job"]["id"].as_str().unwrap().to_string();
+    assert_eq!(shown["job"]["manifest"]["args"], serde_json::json!(["--json", "two words"]), "{shown}");
+    assert_eq!(shown["state"], "waiting");
+
+    // Unsigned, an apply is refused, and the same script and arguments reuse the job without asking again.
+    fs::remove_file(&asked).unwrap();
+    let unsigned = praxis_with_chitin(t.path(), &["start-script", &s, "--apply", "--json", "two words"]);
+    let err = String::from_utf8_lossy(&unsigned.stderr).to_string();
+    assert!(!unsigned.status.success() && err.contains(&format!("job {id} for land/thing, already queued")) && err.contains("NOT-APPROVED"), "{err}");
+    assert!(!asked.exists() && !marker.exists());
+
+    // Another script declaring the same name is a duplicate while this one is open.
+    let other = t.path().join("other.sh");
+    fs::write(&other, "#!/bin/sh\n# job: land/thing\necho other\n").unwrap();
+    let dup = praxis(t.path(), &["start-script", &other.to_string_lossy(), "--no-chitin"]);
+    assert!(!dup.status.success() && text(&dup).contains("refused: land/thing is also held by open job"), "{}", text(&dup));
+
+    // Signed, the apply starts it detached: one line with its name and run id, logged, with its arguments.
+    sign_apply(t.path(), &id, shown["digest"].as_str().unwrap());
+    let applied = praxis(t.path(), &["start-script", "--no-chitin", &s, "--apply", "--no-report", "--json", "two words"]);
+    assert!(applied.status.success(), "{}", text(&applied));
+    assert!(String::from_utf8_lossy(&applied.stderr).contains("signed: an apply starts it"), "{}", text(&applied));
+    let stdout = String::from_utf8_lossy(&applied.stdout).to_string();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.starts_with("started land/thing, run ") && stdout.contains(".log"), "{stdout}");
+    assert_eq!(wait_for_end(t.path(), &id), "done");
+    let rid = stdout.split("run ").nth(1).unwrap().split(',').next().unwrap();
+    let log = fs::read_to_string(t.path().join("state/runs").join(format!("{rid}.log"))).unwrap();
+    assert!(log.contains("arg=--json") && log.contains("arg=two words"), "the signed arguments reach the script: {log}");
+    assert!(marker.exists());
+    assert!(script.exists(), "a start never moves the script");
+}
+
+#[test]
+fn fleet_run_through_praxis_imports_pending_lists_shows_asks_and_applies_once_signed() {
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    let fr = t.path().join("fleet-run");
+    fs::create_dir_all(fr.join("pending")).unwrap();
+    let marker = t.path().join("ran");
+    fs::write(fr.join("pending/tidy-up.sh"), format!("# title: tidy the thing\n# from: seat-a\necho x > '{}'\n", marker.display())).unwrap();
+    let fleet = |args: &[&str]| cmd(t.path()).arg("fleet-run").args(args).env("FLEET_RUN_DIR", &fr).env("PRAXIS_CHITIN", fake_chitin(t.path())).output().unwrap();
+
+    let list = fleet(&[]);
+    assert!(list.status.success(), "{}", text(&list));
+    assert!(String::from_utf8_lossy(&list.stdout).contains("tidy the thing"), "{}", text(&list));
+    assert!(String::from_utf8_lossy(&list.stderr).contains("imported tidy-up as job "), "{}", text(&list));
+    let again = fleet(&[]);
+    assert!(!String::from_utf8_lossy(&again.stderr).contains("imported"), "again imports nothing: {}", text(&again));
+
+    let show = fleet(&["show", "tidy-up"]);
+    assert!(show.status.success() && String::from_utf8_lossy(&show.stdout).contains("echo x >"), "{}", text(&show));
+
+    let review = fleet(&["tidy-up"]);
+    let err = String::from_utf8_lossy(&review.stderr).to_string();
+    assert!(String::from_utf8_lossy(&review.stdout).contains("echo x >"), "the review first: {}", text(&review));
+    assert!(err.contains("asked for over chitin") && err.trim_end().ends_with("--apply"), "{err}");
+    assert!(!marker.exists(), "fleet-run <id> runs nothing until it is signed and applied");
+
+    let shown: serde_json::Value = serde_json::from_slice(&praxis(t.path(), &["show", "tidy-up", "--json"]).stdout).unwrap();
+    let id = shown["job"]["id"].as_str().unwrap().to_string();
+    sign_apply(t.path(), &id, shown["digest"].as_str().unwrap());
+    let yes = fleet(&["tidy-up", "--yes"]);
+    assert!(yes.status.success() && String::from_utf8_lossy(&yes.stdout).starts_with("started tidy-up, run "), "{}", text(&yes));
+    assert_eq!(wait_for_end(t.path(), &id), "done");
+    assert!(marker.exists());
+}
+
+#[test]
+fn starting_a_running_name_again_is_refused_with_the_live_runs_status_line() {
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    let script = t.path().join("busy.sh");
+    fs::write(&script, format!("#!/bin/sh\n# job: land/busy\necho 'step one: waiting on CI'\n'{}' 3\necho finished\n", real_sleep())).unwrap();
+    let s = script.to_string_lossy().to_string();
+    assert!(praxis(t.path(), &["start-script", &s, "--no-chitin"]).stdout.is_empty(), "the dry start queues it");
+    let shown: serde_json::Value = serde_json::from_slice(&praxis(t.path(), &["show", "land/busy", "--json"]).stdout).unwrap();
+    let id = shown["job"]["id"].as_str().unwrap().to_string();
+    sign_apply(t.path(), &id, shown["digest"].as_str().unwrap());
+    let started = praxis(t.path(), &["start-script", &s, "--apply", "--no-report"]);
+    assert!(started.status.success(), "{}", text(&started));
+    let stdout = String::from_utf8_lossy(&started.stdout).to_string();
+    let rid = stdout.split("run ").nth(1).unwrap().split(',').next().unwrap().to_string();
+    let log = t.path().join("state/runs").join(format!("{rid}.log"));
+    let until = Instant::now() + Duration::from_secs(10);
+    while !fs::read_to_string(&log).unwrap_or_default().contains("step one") && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let now = format!("\n  now: land/busy: running, apply, on unannounced (session), run {rid}; last line: step one: waiting on CI");
+
+    // The same start again (Bobby re-ran his --apply line): refused, and the refusal says where the run is.
+    let again = praxis(t.path(), &["start-script", &s, "--apply", "--no-report"]);
+    let err = String::from_utf8_lossy(&again.stderr).to_string();
+    assert!(!again.status.success() && err.contains("refused: land/busy is already running") && err.contains(&now), "{err}");
+    // So does the run gate, asked directly.
+    let gate = praxis(t.path(), &["run", "land/busy", "--apply", "--no-report"]);
+    let err = String::from_utf8_lossy(&gate.stderr).to_string();
+    assert!(!gate.status.success() && err.contains(&format!("job {id} is already running")) && err.contains(&now), "{err}");
+    assert_eq!(wait_for_end(t.path(), &id), "done");
 }

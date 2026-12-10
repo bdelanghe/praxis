@@ -13,7 +13,8 @@
 //! - `approval`: bind a chitin-approved intent to a job by its digest.
 //! - `chitin`: argv for queueing an intent and reporting back (no shell strings).
 //! - `facto`: the graph projection and its HTTP sync.
-//! - `import`: the one-time read of fleet-run's pending jobs.
+//! - `import`: the one-time read of fleet-run's pending jobs, and of fleet-decisions scripts by their declared names,
+//!   each retired into retired/ after its job's first real run.
 //! - `sandbox`, `remote`: the sandbox-exec, Lima and ssh boundaries `run` launches.
 //! - `secrets`: 1Password items resolved per job and scrubbed from output.
 //! - `report`: node facts and execution reports.

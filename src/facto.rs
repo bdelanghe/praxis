@@ -159,6 +159,9 @@ pub fn payload(events: &[Event]) -> Value {
             }
             // The start is this node's bookkeeping for the run list; the Run vertex comes with its end.
             Event::RunStarted { .. } => {}
+            // Where a job's script came from and where it went are this node's files; the job and its runs are
+            // what the graph shows.
+            Event::ScriptImported { .. } | Event::ScriptRetired { .. } => {}
         }
     }
     // Edges may only join vertices in the batch.

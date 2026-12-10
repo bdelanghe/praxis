@@ -1,7 +1,7 @@
 //! Current state and the named queries, derived on read from the journal. Nothing here is stored:
 //! a sitting's state is computed from its steps, so finishing one step can never clear the whole row.
 use crate::journal::Event;
-use crate::model::{Boundary, Job, Run, RunStart, RunState, Sitting, State};
+use crate::model::{Boundary, Job, Run, RunStart, RunState, ScriptImport, ScriptRetirement, Sitting, State};
 use crate::report::{Assessment, ExecutionReport, Node};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -86,6 +86,9 @@ pub struct Snapshot {
     placements: HashMap<String, (String, String)>,
     /// Every run's registration as it started, oldest first (`Event::RunStarted`).
     pub starts: Vec<RunStart>,
+    /// Scripts that became jobs, oldest first, and the ones retired after their job's first real run.
+    pub imports: Vec<ScriptImport>,
+    pub retired_scripts: Vec<ScriptRetirement>,
 }
 
 #[derive(Serialize, Clone, PartialEq, Eq, Debug)]
@@ -134,6 +137,8 @@ impl Snapshot {
                     s.placements.entry(job.clone()).or_insert_with(|| (node.clone(), why.clone()));
                 }
                 Event::RunStarted { start, .. } => s.starts.push(start.clone()),
+                Event::ScriptImported { import, .. } => s.imports.push(import.clone()),
+                Event::ScriptRetired { retirement, .. } => s.retired_scripts.push(retirement.clone()),
             }
         }
         s
@@ -158,6 +163,10 @@ impl Snapshot {
 
     pub fn job(&self, id: &str) -> Option<&Job> {
         self.jobs.iter().find(|j| j.id == id)
+    }
+    /// The script run `id` retired, if it retired one (`import::retire_scripts`).
+    pub fn script_retired_by(&self, run: &str) -> Option<&ScriptRetirement> {
+        self.retired_scripts.iter().find(|r| r.run == run)
     }
     /// The recorded end of run `id`, if it has one.
     pub fn run_end(&self, id: &str) -> Option<&Run> {
@@ -401,7 +410,7 @@ pub mod tests {
     use std::collections::BTreeMap;
 
     pub fn manifest(b: Boundary) -> Manifest {
-        Manifest { boundary: b, reason: Some("test".into()), flake: None, path: vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None, runs_on: None, dry_mode: false }
+        Manifest { boundary: b, reason: Some("test".into()), flake: None, path: vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None, runs_on: None, dry_mode: false, args: vec![] }
     }
     pub fn job(id: &str, at: &str, sitting: Option<(&str, u32)>, hands: bool) -> Job {
         Job { id: id.into(), title: format!("job {id}"), why: "w".into(), asker: "seat-a".into(), kind: "claim".into(), created_at: at.into(), script_sha256: (!hands).then(|| "aa".repeat(32)), hands: hands.then(|| "approve on keeper".into()), manifest: manifest(Boundary::None), sitting: sitting.map(|(i, o)| SittingRef { id: i.into(), ord: o }), supersedes: None, name: format!("job-{id}") }

@@ -380,11 +380,11 @@ pub fn execute_with(req: &RunRequest, limits: &crate::place::Limits, on_line: &m
         }
         std::fs::write(&profile_path, crate::sandbox::profile(&sm, &home.to_string_lossy(), &canon(req.work_dir)))?;
         let mut c = Command::new(crate::sandbox::SANDBOX_EXEC);
-        c.arg("-f").arg(&profile_path).arg(req.interpreter).arg(&script_path).env_clear().envs(&env);
+        c.arg("-f").arg(&profile_path).arg(req.interpreter).arg(&script_path).args(&m.args).env_clear().envs(&env);
         Ok((c, None))
     } else {
         let mut c = Command::new(req.interpreter);
-        c.arg(&script_path).env_clear().envs(&env);
+        c.arg(&script_path).args(&m.args).env_clear().envs(&env);
         Ok((c, None))
     };
     // Watching starts before the spawn, so a Ctrl-C in between is not lost; the job gets default handlers back at exec.
@@ -594,7 +594,7 @@ mod tests {
             fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let m = Manifest { boundary: Boundary::Session, reason: Some("test".into()), flake: None, path: vec![bin.to_string_lossy().into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None, runs_on: None, dry_mode: false };
+        let m = Manifest { boundary: Boundary::Session, reason: Some("test".into()), flake: None, path: vec![bin.to_string_lossy().into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None, runs_on: None, dry_mode: false, args: vec![] };
         let bytes = script.as_bytes().to_vec();
         let job = Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "seat-a".into(), kind: "legacy-script".into(), created_at: "x".into(), script_sha256: Some(sha256_hex(&bytes)), hands: None, manifest: m, sitting: None, supersedes: None, name: "legacy/test".into() };
         let caller: BTreeMap<String, String> = [("HOME", t.path().to_str().unwrap()), ("USER", "u"), ("PATH", "")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
