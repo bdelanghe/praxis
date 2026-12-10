@@ -62,9 +62,9 @@ ORDER BY job_kind, node, run
 
 ## praxis.recent-done (param: since)
 ```
-MATCH (j:Job) WHERE j.state IN ['done','failed'] AND j.created_at >= $since
-RETURN j.job_id AS id, j.title AS title, j.state AS state, j.link AS link
-ORDER BY id
+MATCH (j:Job) WHERE j.state IN ['done','failed'] AND j.sitting IS NULL AND j.created_at >= $since
+RETURN j.job_id AS id, j.title AS title, j.state AS state, j.link AS link, j.created_at AS created_at
+ORDER BY created_at, id
 ```
 (`created_at` stands in for the finished time here; the journal query uses the State fact's time. Use the
 State vertices for an exact answer.)

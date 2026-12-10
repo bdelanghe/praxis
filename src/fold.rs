@@ -177,7 +177,7 @@ impl Snapshot {
         out
     }
 
-    // ---- the named queries (queries/*.cypher are the same questions for facto) ---------------------------------
+    // ---- the named queries (queries/README.md asks facto the same questions in cypher) ---------------------------------
 
     /// praxis.waiting: jobs and sittings still to do. Retired never appear, so a regenerated page has no dead links.
     pub fn q_waiting(&self, page: Page) -> Vec<Row> {
