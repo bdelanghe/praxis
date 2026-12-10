@@ -4,6 +4,9 @@
 //!   minute and tried again, up to 30 times; then it stops with 75 and says the call changed nothing.
 //! - `praxis gh --write <what> --read-back <check...> -- <gh args>`: a write whose error answer is checked against
 //!   GitHub's real state (the read-back) before it is called a failure.
+//! - `praxis once --what <what> --done-if <check...> -- <command...>`: runs the command only when the check says
+//!   the work is not done yet, so re-running a job that posts or merges is safe.
+//! - `praxis github merged|reviewed|pr-open ...`: the checks for that, read from GitHub through `gh`.
 //!
 //! A check is any command: exit 0 yes, 1 no, anything else cannot tell. Everything logged goes to stderr with the
 //! prefix `praxis: `, so `$(praxis gh -- ...)` captures only GitHub's answer. `PRAXIS_WAIT_SCALE` (for tests)
@@ -26,6 +29,11 @@ pub const USAGE: &str = "in a job (logs go to stderr, answers to stdout):
   praxis gh -- <gh args>                       gh, with GitHub's rate limit waited out (each wait logged)
   praxis gh --write WHAT --read-back <check...> -- <gh args>
         on an error answer, <check> reads GitHub's state: 0 done after all, 1 failed, 2 unknown
+  praxis once --what WHAT --done-if <check...> -- <command...>
+        0 skipped (already done), the command's own status when it ran, 2 when it could not tell (nothing done)
+  praxis github merged OWNER/REPO PR           the pull request is merged
+  praxis github reviewed OWNER/REPO PR LOGIN   it has a review by LOGIN (any case)
+  praxis github pr-open OWNER/REPO BRANCH      an open pull request has that head branch
   a check exits 0 yes, 1 no, anything else cannot tell; 75 means GitHub's rate limit refused every try";
 
 /// What a command answered.
@@ -52,6 +60,15 @@ impl Verdict {
             c => Verdict::Unknown(c),
         }
     }
+
+    /// The exit status that says this verdict: 0 yes, 1 no, else the check's own status.
+    pub fn code(self) -> i32 {
+        match self {
+            Verdict::Yes => 0,
+            Verdict::No => 1,
+            Verdict::Unknown(c) => c,
+        }
+    }
 }
 
 /// Everything a step touches, so its logic is tested without processes or time. `System` is the real one.
@@ -64,6 +81,8 @@ pub trait World {
     fn out(&mut self, bytes: &[u8]);
     /// Bytes for the job's stderr (its log).
     fn err(&mut self, bytes: &[u8]);
+    /// Runs argv to its end on the job's own stdout and stderr; its status.
+    fn exec(&mut self, argv: &[String]) -> i32;
 }
 
 /// One log line.
@@ -148,6 +167,130 @@ pub fn gh_write(w: &mut dyn World, what: &str, read_back: &[String], args: &[Str
     }
 }
 
+/// Runs `act` only when `done` says the work is not done yet, so a job that posts or merges is safe to run again.
+/// Status: 0 when it was already done (skipped), `act`'s own status when it ran, 2 when `done` could not tell
+/// (then nothing was done, so a re-run cannot do it twice).
+pub fn once(w: &mut dyn World, what: &str, done: &[String], act: &[String]) -> i32 {
+    match check(w, done) {
+        Verdict::Yes => {
+            say(w, &format!("{what}: already done; skipped"));
+            0
+        }
+        Verdict::No => {
+            say(w, &format!("{what}: not done yet; doing it"));
+            w.exec(act)
+        }
+        Verdict::Unknown(c) => {
+            say(w, &format!("{what}: could not tell whether it is already done (check exit {c}); not done, so a re-run cannot do it twice"));
+            2
+        }
+    }
+}
+
+fn strings(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|s| s.to_string()).collect()
+}
+
+/// The first line GitHub answered through `gh <args>`: Ok(None) for an empty answer, Err(verdict) when it could
+/// not be read (gh's error is logged).
+fn gh_line(w: &mut dyn World, args: &[String]) -> Result<Option<String>, Verdict> {
+    let a = gh(w, args).ok_or(Verdict::Unknown(GAVE_UP))?;
+    if a.code != 0 {
+        w.err(&a.stderr);
+        return Err(Verdict::Unknown(2));
+    }
+    Ok(String::from_utf8_lossy(&a.stdout).lines().map(str::trim).find(|l| !l.is_empty()).map(String::from))
+}
+
+/// The pull request is merged.
+pub fn merged(w: &mut dyn World, repo: &str, pr: &str) -> Verdict {
+    match gh_line(w, &strings(&["pr", "view", pr, "--repo", repo, "--json", "state", "--jq", ".state"])) {
+        Ok(Some(s)) if s == "MERGED" => {
+            say(w, &format!("{repo}#{pr} is merged"));
+            Verdict::Yes
+        }
+        Ok(Some(s)) if s == "OPEN" || s == "CLOSED" => Verdict::No,
+        Ok(_) => Verdict::Unknown(2),
+        Err(v) => v,
+    }
+}
+
+/// The pull request has a review by `login`, compared in any case (POST-signed-reviews: one review per login).
+pub fn reviewed(w: &mut dyn World, repo: &str, pr: &str, login: &str) -> Verdict {
+    if login.is_empty() || !login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        say(w, &format!("{login:?} is not a GitHub login"));
+        return Verdict::Unknown(2);
+    }
+    let jq = format!(".[] | select((.user.login | ascii_downcase) == \"{}\") | .html_url", login.to_ascii_lowercase());
+    match gh_line(w, &strings(&["api", "--paginate", &format!("repos/{repo}/pulls/{pr}/reviews"), "--jq", &jq])) {
+        Ok(Some(url)) => {
+            say(w, &format!("{repo}#{pr} already has a review by {login}: {url}"));
+            Verdict::Yes
+        }
+        Ok(None) => Verdict::No,
+        Err(v) => v,
+    }
+}
+
+/// An open pull request has `head` as its head branch (cake: "already has a pull request: skipped").
+pub fn pr_open(w: &mut dyn World, repo: &str, head: &str) -> Verdict {
+    match gh_line(w, &strings(&["pr", "list", "--repo", repo, "--head", head, "--state", "open", "--json", "url", "--jq", ".[0].url // empty"])) {
+        Ok(Some(url)) => {
+            say(w, &format!("{head} already has a pull request: {url}"));
+            Verdict::Yes
+        }
+        Ok(None) => Verdict::No,
+        Err(v) => v,
+    }
+}
+
+/// `praxis once --what WHAT --done-if <check...> -- <command...>`: the check ends at the first `--`, so the
+/// command may hold its own (`praxis gh --write ... -- ...`).
+fn cmd_once(args: &[String], w: &mut dyn World) -> Result<i32, String> {
+    let (mut what, mut done, mut i) = (None::<String>, vec![], 0);
+    let act = loop {
+        match args.get(i).map(String::as_str) {
+            Some("--") => break &args[i + 1..],
+            Some("--what") => {
+                what = Some(args.get(i + 1).ok_or("--what needs what the work is")?.clone());
+                i += 2;
+            }
+            Some("--done-if") => {
+                i += 1;
+                while let Some(a) = args.get(i).filter(|a| *a != "--") {
+                    done.push(a.clone());
+                    i += 1;
+                }
+            }
+            Some(other) => return Err(format!("praxis once: unknown option {other}; the command goes after --")),
+            None => return Err("praxis once needs -- before the command".into()),
+        }
+    };
+    let what = what.ok_or("praxis once needs --what")?;
+    if done.is_empty() || act.is_empty() {
+        return Err("praxis once needs a check after --done-if and a command after --".into());
+    }
+    Ok(once(w, &what, &done, act))
+}
+
+/// `praxis github merged|reviewed|pr-open ...`: a check's status.
+fn cmd_github(args: &[String], w: &mut dyn World) -> Result<i32, String> {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    fn repo_ok(r: &str) -> bool {
+        r.split('/').count() == 2 && r.split('/').all(|p| !p.is_empty())
+    }
+    fn pr_ok(p: &str) -> bool {
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
+    }
+    let v = match *a.as_slice() {
+        ["merged", repo, pr] if repo_ok(repo) && pr_ok(pr) => merged(w, repo, pr),
+        ["reviewed", repo, pr, login] if repo_ok(repo) && pr_ok(pr) => reviewed(w, repo, pr, login),
+        ["pr-open", repo, head] if repo_ok(repo) && !head.is_empty() => pr_open(w, repo, head),
+        _ => return Err("praxis github: merged OWNER/REPO PR | reviewed OWNER/REPO PR LOGIN | pr-open OWNER/REPO BRANCH".into()),
+    };
+    Ok(v.code())
+}
+
 /// `praxis gh [--write WHAT --read-back <check...>] -- <gh args>`.
 fn cmd_gh(args: &[String], w: &mut dyn World) -> Result<i32, String> {
     let (mut what, mut read_back, mut i) = (None::<String>, vec![], 0);
@@ -191,6 +334,8 @@ fn cmd_gh(args: &[String], w: &mut dyn World) -> Result<i32, String> {
 pub fn command(cmd: &str, args: &[String], w: &mut dyn World) -> Option<i32> {
     let r = match cmd {
         "gh" => cmd_gh(args, w),
+        "once" => cmd_once(args, w),
+        "github" => cmd_github(args, w),
         _ => return None,
     };
     Some(r.unwrap_or_else(|e| {
@@ -234,6 +379,18 @@ impl World for System {
         let mut e = std::io::stderr().lock();
         let _ = e.write_all(bytes).and_then(|_| e.flush());
     }
+    fn exec(&mut self, argv: &[String]) -> i32 {
+        let Some((program, rest)) = argv.split_first() else {
+            return BAD_USAGE;
+        };
+        match Command::new(program).args(rest).status() {
+            Ok(s) => s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0)),
+            Err(e) => {
+                say(self, &format!("could not start {program}: {e}"));
+                127
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +424,12 @@ mod tests {
         }
         fn err(&mut self, bytes: &[u8]) {
             self.err.extend_from_slice(bytes);
+        }
+        fn exec(&mut self, argv: &[String]) -> i32 {
+            let a = self.run(argv);
+            self.out.extend_from_slice(&a.stdout);
+            self.err.extend_from_slice(&a.stderr);
+            a.code
         }
     }
 
@@ -334,7 +497,7 @@ mod tests {
     fn merge() -> Vec<String> {
         argv("pr merge 7 --repo o/r --squash")
     }
-    fn merged() -> Vec<String> {
+    fn read_back() -> Vec<String> {
         argv("is-merged o/r 7")
     }
 
@@ -342,7 +505,7 @@ mod tests {
     fn a_write_that_answered_with_an_error_but_happened_is_done() {
         // cake 10e: 243 merged although the merge call answered with an error.
         let mut w = Fake::with(vec![ans(1, "", "HTTP 502: Bad Gateway\n"), ans(0, "", "praxis: o/r#7 is merged\n")]);
-        assert_eq!(gh_write(&mut w, "merge o/r#7", &merged(), &merge()), 0);
+        assert_eq!(gh_write(&mut w, "merge o/r#7", &read_back(), &merge()), 0);
         assert_eq!(w.calls, vec!["gh pr merge 7 --repo o/r --squash", "is-merged o/r 7"], "the state is read once, after the error");
         assert_eq!(w.log(), "HTTP 502: Bad Gateway\npraxis: merge o/r#7: GitHub answered with an error (gh exit 1); reading GitHub's state before calling it failed\npraxis: o/r#7 is merged\npraxis: merge o/r#7: done after all: GitHub's state shows it despite the error\n");
     }
@@ -350,28 +513,28 @@ mod tests {
     #[test]
     fn a_write_that_answered_with_an_error_and_did_not_happen_is_failed() {
         let mut w = Fake::with(vec![ans(1, "", "HTTP 502: Bad Gateway\n"), ans(1, "", "")]);
-        assert_eq!(gh_write(&mut w, "merge o/r#7", &merged(), &merge()), 1);
+        assert_eq!(gh_write(&mut w, "merge o/r#7", &read_back(), &merge()), 1);
         assert!(w.log().ends_with("praxis: merge o/r#7: failed: GitHub's state shows it was not done\n"), "{}", w.log());
     }
 
     #[test]
     fn a_write_whose_state_cannot_be_read_is_unknown_not_failed() {
         let mut w = Fake::with(vec![ans(1, "", "HTTP 502: Bad Gateway\n"), ans(2, "", "HTTP 500\n")]);
-        assert_eq!(gh_write(&mut w, "merge o/r#7", &merged(), &merge()), 2);
+        assert_eq!(gh_write(&mut w, "merge o/r#7", &read_back(), &merge()), 2);
         assert!(w.log().ends_with("praxis: merge o/r#7: unknown: GitHub answered with an error and its state could not be read (check exit 2); it may or may not have happened\n"), "{}", w.log());
     }
 
     #[test]
     fn a_write_that_succeeds_reads_nothing_back() {
         let mut w = Fake::with(vec![ans(0, "merged\n", "")]);
-        assert_eq!(gh_write(&mut w, "merge o/r#7", &merged(), &merge()), 0);
+        assert_eq!(gh_write(&mut w, "merge o/r#7", &read_back(), &merge()), 0);
         assert_eq!((w.calls.len(), w.out.as_slice(), w.err.as_slice()), (1, &b"merged\n"[..], &b""[..]));
     }
 
     #[test]
     fn a_write_the_rate_limit_always_refused_changed_nothing_and_is_not_read_back() {
         let mut w = Fake::with(vec![limited(); 31]);
-        assert_eq!(gh_write(&mut w, "merge o/r#7", &merged(), &merge()), GAVE_UP);
+        assert_eq!(gh_write(&mut w, "merge o/r#7", &read_back(), &merge()), GAVE_UP);
         assert!(w.calls.iter().all(|c| c.starts_with("gh pr merge")), "no read-back: a refused call did nothing");
         assert!(w.log().ends_with("praxis: merge o/r#7: not written; GitHub's rate limit refused every try, so nothing was changed\n"), "{}", w.log());
     }
@@ -385,5 +548,62 @@ mod tests {
             assert!(w.calls.is_empty(), "{bad:?} ran {:?}", w.calls);
         }
         assert_eq!(command("list", &[], &mut Fake::default()), None, "not an in-job verb");
+    }
+
+    #[test]
+    fn once_skips_work_that_is_already_done() {
+        let mut w = Fake::with(vec![ans(0, "", "praxis: o/r#7 is merged\n")]);
+        assert_eq!(once(&mut w, "merge o/r#7", &argv("is-merged o/r 7"), &argv("merge o/r 7")), 0);
+        assert_eq!(w.calls, vec!["is-merged o/r 7"], "the work is not run");
+        assert_eq!(w.log(), "praxis: o/r#7 is merged\npraxis: merge o/r#7: already done; skipped\n");
+    }
+
+    #[test]
+    fn once_does_work_that_is_not_done_and_returns_its_status() {
+        let mut w = Fake::with(vec![ans(1, "", ""), ans(3, "out\n", "")]);
+        assert_eq!(once(&mut w, "merge o/r#7", &argv("is-merged o/r 7"), &argv("merge o/r 7")), 3);
+        assert_eq!(w.calls, vec!["is-merged o/r 7", "merge o/r 7"]);
+        assert_eq!((w.out.as_slice(), w.log().as_str()), (&b"out\n"[..], "praxis: merge o/r#7: not done yet; doing it\n"));
+    }
+
+    #[test]
+    fn once_does_nothing_when_it_cannot_tell() {
+        let mut w = Fake::with(vec![ans(75, "", "")]);
+        assert_eq!(once(&mut w, "merge o/r#7", &argv("is-merged o/r 7"), &argv("merge o/r 7")), 2);
+        assert_eq!(w.calls.len(), 1, "the work is not run");
+        assert!(w.log().contains("merge o/r#7: could not tell whether it is already done (check exit 75); not done, so a re-run cannot do it twice"), "{}", w.log());
+    }
+
+    #[test]
+    fn the_github_checks_read_githubs_state() {
+        let view = "gh pr view 7 --repo o/r --json state --jq .state";
+        for (answer, want) in [(ans(0, "MERGED\n", ""), Verdict::Yes), (ans(0, "OPEN\n", ""), Verdict::No), (ans(0, "CLOSED\n", ""), Verdict::No), (ans(0, "", ""), Verdict::Unknown(2)), (ans(1, "", "HTTP 500\n"), Verdict::Unknown(2))] {
+            let mut w = Fake::with(vec![answer]);
+            assert_eq!(merged(&mut w, "o/r", "7"), want);
+            assert_eq!(w.calls, vec![view]);
+        }
+        let mut w = Fake::with(vec![ans(0, "https://github.com/o/r/pull/7#pullrequestreview-1\n", "")]);
+        assert_eq!(reviewed(&mut w, "o/r", "7", "BDelanghe"), Verdict::Yes);
+        assert_eq!(w.calls, vec!["gh api --paginate repos/o/r/pulls/7/reviews --jq .[] | select((.user.login | ascii_downcase) == \"bdelanghe\") | .html_url"], "any case");
+        assert_eq!(w.log(), "praxis: o/r#7 already has a review by BDelanghe: https://github.com/o/r/pull/7#pullrequestreview-1\n");
+        assert_eq!(reviewed(&mut Fake::with(vec![ans(0, "", "")]), "o/r", "7", "me"), Verdict::No);
+        let mut w = Fake::default();
+        assert_eq!(reviewed(&mut w, "o/r", "7", "x\") or (true"), Verdict::Unknown(2), "a login cannot change the query");
+        assert!(w.calls.is_empty());
+        let mut w = Fake::with(vec![ans(0, "https://github.com/o/r/pull/8\n", "")]);
+        assert_eq!(pr_open(&mut w, "o/r", "wip/x"), Verdict::Yes);
+        assert_eq!(w.calls, vec!["gh pr list --repo o/r --head wip/x --state open --json url --jq .[0].url // empty"]);
+        assert_eq!(pr_open(&mut Fake::with(vec![ans(0, "\n", "")]), "o/r", "wip/x"), Verdict::No);
+        assert_eq!(merged(&mut Fake::with(vec![limited(); 31]), "o/r", "7"), Verdict::Unknown(GAVE_UP), "the rate limit never let it read");
+    }
+
+    #[test]
+    fn once_and_github_command_lines_that_cannot_be_read_run_nothing() {
+        for (cmd, bad) in [("once", "--done-if c -- act"), ("once", "--what w -- act"), ("once", "--what w --done-if c --"), ("once", "--what w --done-if c"), ("github", "merged o/r x"), ("github", "merged or 7"), ("github", "closed o/r 7"), ("github", "reviewed o/r 7")] {
+            let mut w = Fake::default();
+            let args: Vec<String> = bad.split(' ').map(String::from).collect();
+            assert_eq!(command(cmd, &args, &mut w), Some(BAD_USAGE), "{cmd} {bad}");
+            assert!(w.calls.is_empty(), "{cmd} {bad} ran {:?}", w.calls);
+        }
     }
 }

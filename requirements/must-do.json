@@ -187,9 +187,18 @@
       "area": "in-job",
       "must": "A job that would post or merge first checks whether its work is already done and skips it; re-running a job is always safe.",
       "runner_today": "review dedupe by login; already has a pull request: skipped",
-      "status": "missing",
-      "tests": [],
-      "gap": "no idempotence helpers for jobs"
+      "status": "now",
+      "tests": [
+        "once_skips_work_that_is_already_done",
+        "once_does_work_that_is_not_done_and_returns_its_status",
+        "once_does_nothing_when_it_cannot_tell",
+        "the_github_checks_read_githubs_state",
+        "rerunning_a_merge_job_merges_once",
+        "rerunning_a_review_job_posts_once",
+        "rerunning_a_pull_request_job_opens_one",
+        "when_it_cannot_tell_whether_the_work_is_done_it_does_nothing"
+      ],
+      "praxis_has": "praxis once --done-if <check> -- <command> skips work already done and refuses when it cannot tell; praxis github merged|reviewed|pr-open are the checks for merges, reviews and pull requests"
     },
     {
       "id": 15,

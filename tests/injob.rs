@@ -9,6 +9,8 @@ use std::process::Command;
 /// - `limited`: this many calls in a row are refused for the rate limit before GitHub answers.
 /// - `fail_write`: `pr merge` answers with an error; `merges_anyway` makes that error come after the merge.
 /// - `state`: what `pr view` answers (a merge that goes through makes it MERGED); `unreadable`: `pr view` fails.
+/// - `reviews`: what the reviews read answers (a POST adds one); `pr`: what `pr list` answers (`pr create` sets it).
+///   The stub does not filter by login or head; it stands for GitHub after gh's --jq.
 const GH: &str = r#"#!/bin/sh
 s="$STUB_STATE"
 n=$(cat "$s/count" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$s/count"
@@ -28,6 +30,10 @@ case "$*" in
   "pr view"*)
     [ -f "$s/unreadable" ] && { echo "HTTP 500: Internal Server Error" >&2; exit 1; }
     cat "$s/state" 2>/dev/null || echo OPEN; exit 0 ;;
+  "api --paginate repos/o/r/pulls/7/reviews"*) cat "$s/reviews" 2>/dev/null; exit 0 ;;
+  "api -X POST repos/o/r/pulls/7/reviews"*) echo "https://github.com/o/r/pull/7#pullrequestreview-1" >> "$s/reviews"; echo '{"id":1}'; exit 0 ;;
+  "pr list"*) cat "$s/pr" 2>/dev/null; exit 0 ;;
+  "pr create"*) echo "https://github.com/o/r/pull/8" > "$s/pr"; cat "$s/pr"; exit 0 ;;
 esac
 printf 'answer\n\n'
 "#;
@@ -117,4 +123,60 @@ fn praxis_gh_with_a_bad_command_line_runs_nothing() {
     assert_eq!(o.code, Some(64), "{}", o.stderr);
     assert!(o.stderr.contains("gh's own arguments go after --; nothing was run"), "{}", o.stderr);
     assert!(gh.calls().is_empty());
+}
+
+const PRAXIS: &str = env!("CARGO_BIN_EXE_praxis");
+
+/// A merge step that is safe to run again: merge o/r#7 unless it is merged, reading GitHub's state back if the
+/// merge answers with an error.
+fn merge_once() -> Vec<&'static str> {
+    vec!["once", "--what", "merge o/r#7", "--done-if", PRAXIS, "github", "merged", "o/r", "7", "--", PRAXIS, "gh", "--write", "merge o/r#7", "--read-back", PRAXIS, "github", "merged", "o/r", "7", "--", "pr", "merge", "7", "--repo", "o/r", "--squash"]
+}
+
+#[test]
+fn rerunning_a_merge_job_merges_once() {
+    let gh = Gh::new();
+    let first = gh.praxis(&merge_once());
+    assert_eq!((first.code, first.stdout.as_str()), (Some(0), "merged\n"), "{}", first.stderr);
+    assert_eq!(first.stderr, "praxis: merge o/r#7: not done yet; doing it\n");
+    let again = gh.praxis(&merge_once());
+    assert_eq!((again.code, again.stdout.as_str()), (Some(0), ""), "{}", again.stderr);
+    assert_eq!(again.stderr, "praxis: o/r#7 is merged\npraxis: merge o/r#7: already done; skipped\n");
+    let view = "pr view 7 --repo o/r --json state --jq .state";
+    assert_eq!(gh.calls(), vec![view, "pr merge 7 --repo o/r --squash", view], "one merge in two runs");
+}
+
+#[test]
+fn rerunning_a_review_job_posts_once() {
+    // POST-signed-reviews: a pull request that already has a review by this login is skipped.
+    let gh = Gh::new();
+    let job = ["once", "--what", "review o/r#7", "--done-if", PRAXIS, "github", "reviewed", "o/r", "7", "BDelanghe", "--", PRAXIS, "gh", "--", "api", "-X", "POST", "repos/o/r/pulls/7/reviews", "-f", "event=COMMENT", "-f", "body=signed"];
+    let first = gh.praxis(&job);
+    assert_eq!((first.code, first.stdout.as_str()), (Some(0), "{\"id\":1}\n"), "{}", first.stderr);
+    let again = gh.praxis(&job);
+    assert_eq!((again.code, again.stdout.as_str()), (Some(0), ""), "{}", again.stderr);
+    assert_eq!(again.stderr, "praxis: o/r#7 already has a review by BDelanghe: https://github.com/o/r/pull/7#pullrequestreview-1\npraxis: review o/r#7: already done; skipped\n");
+    assert_eq!(gh.calls().iter().filter(|c| c.starts_with("api -X POST")).count(), 1);
+}
+
+#[test]
+fn rerunning_a_pull_request_job_opens_one() {
+    // cake: "already has a pull request: skipped".
+    let gh = Gh::new();
+    let job = ["once", "--what", "open a pull request for wip/x", "--done-if", PRAXIS, "github", "pr-open", "o/r", "wip/x", "--", PRAXIS, "gh", "--", "pr", "create", "--repo", "o/r", "--head", "wip/x", "--draft", "--title", "t", "--body", "b"];
+    assert_eq!(gh.praxis(&job).code, Some(0));
+    let again = gh.praxis(&job);
+    assert_eq!(again.code, Some(0), "{}", again.stderr);
+    assert_eq!(again.stderr, "praxis: wip/x already has a pull request: https://github.com/o/r/pull/8\npraxis: open a pull request for wip/x: already done; skipped\n");
+    assert_eq!(gh.calls().iter().filter(|c| c.starts_with("pr create")).count(), 1);
+}
+
+#[test]
+fn when_it_cannot_tell_whether_the_work_is_done_it_does_nothing() {
+    let gh = Gh::new();
+    gh.set("unreadable", "");
+    let o = gh.praxis(&merge_once());
+    assert_eq!(o.code, Some(2), "{}", o.stderr);
+    assert!(o.stderr.ends_with("praxis: merge o/r#7: could not tell whether it is already done (check exit 2); not done, so a re-run cannot do it twice\n"), "{}", o.stderr);
+    assert!(gh.calls().iter().all(|c| !c.starts_with("pr merge")), "no merge was tried");
 }
