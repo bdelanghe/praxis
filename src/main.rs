@@ -1,5 +1,5 @@
 //! praxis: list | show <id> | run <id> | live <name> | log <id> | queue | sitting | retire | resume | sync-node | node-serve | node
-//! | query | sync | import-fleet-run, and for jobs to call: gh (injob)
+//! | query | sync | import-fleet-run, and for jobs to call: gh | once | github (injob)
 //! list, show, queue, node and sync-node take --json; query always prints JSON. Nothing here reads the caller's PATH.
 use anyhow::{anyhow, bail, Context, Result};
 use praxis::fold::{Page, Snapshot};
