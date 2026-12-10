@@ -17,6 +17,15 @@ fn praxis(home: &Path, state: &Path, node: &str, extra: &[(&str, &str)], args: &
     c.output().unwrap()
 }
 
+/// The job-name spec where praxis looks by default ($HOME/.local/state/fleet-decisions). Written by the test with
+/// only the fields praxis reads; it is not a copy of the shared file.
+fn name_spec(home: &Path) {
+    let dir = home.join(".local/state/fleet-decisions");
+    fs::create_dir_all(&dir).unwrap();
+    let spec = serde_json::json!({ "$id": "fleet:job-name/1", "pattern": "^[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9-]*)*$", "maxLength": 64, "x-declare": { "line": "^# job: ([^ ]+) *$", "declareWithinLines": 20 }, "x-unique": true, "x-oneLivePerName": true });
+    fs::write(dir.join("job-name.spec.json"), spec.to_string()).unwrap();
+}
+
 fn text(o: &Output) -> String {
     format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
 }
@@ -40,8 +49,9 @@ fn a_job_placed_on_orthrus_runs_there_under_its_own_approval_and_the_result_come
     let script = t.path().join("job.sh");
     fs::write(&script, "echo hello-orthrus\n").unwrap();
 
-    // 1. queue on phobos, placed on orthrus
-    let q = praxis(&home, &phobos, "phobos", &[], &["queue", "--json", "--title", "ship it (really)", "--why", "because", "--asker", "seat-a", "--kind", "legacy-script", "--boundary", "session", "--reason", "test", "--effect", "prints a line", "--undo", "nothing to undo", "--runs-on", "orthrus", "--no-chitin", script.to_str().unwrap()]);
+    // 1. queue on phobos, placed on orthrus (orthrus has no spec file: it runs the signed name as is)
+    name_spec(&home);
+    let q = praxis(&home, &phobos, "phobos", &[], &["queue", "--json", "--name", "ship/it", "--title", "ship it (really)", "--why", "because", "--asker", "seat-a", "--kind", "legacy-script", "--boundary", "session", "--reason", "test", "--effect", "prints a line", "--undo", "nothing to undo", "--runs-on", "orthrus", "--no-chitin", script.to_str().unwrap()]);
     assert!(q.status.success(), "{}", text(&q));
     let id = serde_json::from_slice::<serde_json::Value>(&q.stdout).unwrap()["id"].as_str().unwrap().to_string();
 

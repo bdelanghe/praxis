@@ -13,18 +13,19 @@ use std::path::PathBuf;
 
 const USAGE: &str = "usage:
   praxis list [--json]                         what is waiting (and what needs you)
-  praxis show <id> [--json]                    the review: script, boundary, effect, undo, state
-  praxis run <id> [--input NAME=value]... [--no-report]
-  praxis log <id>                              the last run's output
-  praxis queue --title T --why W --asker SEAT --kind K --effect E (--undo T | --undo-script FILE)
+  praxis show <id|name> [--json]               the review: script, boundary, effect, undo, state
+  praxis run <id|name> [--input NAME=value]... [--no-report]
+  praxis log <id|name>                         the last run's output (for a name: its latest run, any version)
+        a name (fleet:job-name/1, e.g. land/home) means its open job, else its latest version
+  praxis queue --name NAME --title T --why W --asker SEAT --kind K --effect E (--undo T | --undo-script FILE)
         [--boundary session|none|sandbox|vm|remote] [--target LIMA_INSTANCE|[USER@]HOST] [--runs-on anywhere|NODE] [--reason R] [--flake REF] [--path DIR]... [--var K=V]...
         [--network] [--mount ro:/p|rw:/p]... [--secret ITEM]... [--input NAME:word|digits|text]...
         [--require-os macos|linux] [--require-arch aarch64|x86_64] [--require-mem-gb N] [--require-gui]
         [--require-capability C]... [--max-cost N] [--data-in BYTES] [--data-out BYTES]
         [--timeout SECS] [--sitting ID --ord N] [--hands TEXT] [--no-chitin] (<script-file> | -)
   praxis sitting new --title T --asker SEAT
-  praxis retire <id> --reason R [--by WHO]
-  praxis resume <id>                           Bobby did what a hands step asked
+  praxis retire <id|name> --reason R [--by WHO]
+  praxis resume <id|name>                      Bobby did what a hands step asked
   praxis sync-node <node> [--target HOST] [--no-report]   push jobs placed on <node>, pull its results (ssh out only)
   praxis node-serve                            the forced command on a node (PRAXIS_NODE, PRAXIS_NO_SECRETS)
   praxis node announce --id NAME [--tag T]... [--capability C]... [--gui]   record what this machine is
@@ -34,7 +35,7 @@ const USAGE: &str = "usage:
   praxis sync [--facto URL]                    project the journal into facto (graph praxis)
   praxis import-fleet-run [DIR]                read fleet-run's pending jobs (again is a no-op per script)
         show, run and log also take the fleet-run name of an imported job
-env: PRAXIS_NODE (this machine's node id, recorded on reports), PRAXIS_STATE (default ~/.local/state/praxis), PRAXIS_CHITIN_JOBS (default ~/.local/state/chitin/jobs), FACTO_URL, PRAXIS_CHITIN";
+env: PRAXIS_JOB_NAME_SPEC (the shared fleet:job-name/1 spec; default ~/.local/state/fleet-decisions/job-name.spec.json), PRAXIS_NODE (this machine's node id, recorded on reports), PRAXIS_STATE (default ~/.local/state/praxis), PRAXIS_CHITIN_JOBS (default ~/.local/state/chitin/jobs), FACTO_URL, PRAXIS_CHITIN";
 
 fn opt(a: &mut Vec<String>, name: &str) -> Result<Option<String>> {
     match a.iter().position(|x| x == name) {
@@ -73,10 +74,15 @@ fn journal() -> Result<Journal> {
     let dir = std::env::var("PRAXIS_STATE").map(PathBuf::from).or_else(|_| home().map(|h| PathBuf::from(h).join(".local/state/praxis")))?;
     Journal::open(dir)
 }
-/// A praxis job id, or a fleet-run name an import recorded (import::resolve). Anything else is passed
-/// through unchanged, so a sitting id or an unknown id gets the command's own answer.
+/// A praxis job id, a fleet-run name an import recorded (import::resolve), or a job's declared name
+/// (fleet:job-name/1: its open job, else its latest version). Anything else is passed through unchanged,
+/// so a sitting id or an unknown id gets the command's own answer.
 fn job_id(j: &Journal, arg: &str) -> Result<String> {
-    Ok(import::resolve(&Snapshot::from_events(&j.load()?), arg).unwrap_or_else(|| arg.to_string()))
+    let snap = Snapshot::from_events(&j.load()?);
+    if snap.sitting(arg).is_some() {
+        return Ok(arg.to_string());
+    }
+    Ok(import::resolve(&snap, arg).or_else(|| snap.job_named(arg).map(|x| x.id.clone())).unwrap_or_else(|| arg.to_string()))
 }
 fn caller_env() -> BTreeMap<String, String> {
     std::env::vars().collect()
@@ -206,11 +212,16 @@ fn real_main() -> Result<()> {
         }
         "log" => {
             let j = journal()?;
-            let id = job_id(&j, a.first().ok_or_else(|| anyhow!("log <id>"))?)?;
+            let arg = a.first().ok_or_else(|| anyhow!("log <id|name>"))?.clone();
+            let id = job_id(&j, &arg)?;
             let snap = Snapshot::from_events(&j.load()?);
-            let runs = snap.q_job_runs(&id, Page::first());
-            let r = runs.last().ok_or_else(|| anyhow!("{}", ops::describe(&snap, &id)))?;
-            println!("== run {}  {} -> {}  {}", r.id, r.started_at, r.ended_at, r.summary);
+            // A declared name gives its latest run, whichever version of the job made it; an id gives that job's last run.
+            let by_name = if snap.job(&arg).is_none() && import::resolve(&snap, &arg).is_none() { snap.latest_run_named(&arg).cloned() } else { None };
+            let r = match by_name {
+                Some(r) => r,
+                None => snap.q_job_runs(&id, Page::first()).pop().ok_or_else(|| anyhow!("{}", ops::describe(&snap, &id)))?,
+            };
+            println!("== run {}{}  {} -> {}  {}", r.id, if r.name.is_empty() { String::new() } else { format!(" ({})", r.name) }, r.started_at, r.ended_at, r.summary);
             if r.output_bytes > 0 {
                 for l in String::from_utf8_lossy(&j.get_blob(&r.output_digest)?).lines() {
                     let v: serde_json::Value = serde_json::from_str(l)?;
@@ -221,6 +232,7 @@ fn real_main() -> Result<()> {
         "queue" => {
             let mut s = QueueSpec::default();
             let need = |v: Option<String>, n: &str| v.ok_or_else(|| anyhow!("--{n} is required"));
+            s.name = need(opt(&mut a, "--name")?, "name")?;
             s.title = need(opt(&mut a, "--title")?, "title")?;
             s.why = need(opt(&mut a, "--why")?, "why")?;
             s.asker = need(opt(&mut a, "--asker")?, "asker")?;
@@ -286,7 +298,8 @@ fn real_main() -> Result<()> {
                 _ => bail!("give the script file (or - for stdin), or --hands TEXT with no script"),
             }
             let j = journal()?;
-            let job = ops::queue(&j, s)?;
+            let names = praxis::name::load(&praxis::name::spec_path(&home()?)).map_err(|e| anyhow!(e))?;
+            let job = ops::queue(&j, s, &names)?;
             // The job is journaled first; asking chitin for Bobby's signature may fail without losing it.
             let signing = if no_chitin { "not asked for a signature (--no-chitin)".to_string() } else {
                 match chitin::queue_intent(&home()?, &job) { Ok(o) => format!("signature requested over chitin ({o})"), Err(e) => format!("queued, but chitin did not take the signature request: {e}") }
@@ -382,13 +395,15 @@ fn real_main() -> Result<()> {
         "retire" => {
             let reason = opt(&mut a, "--reason")?.ok_or_else(|| anyhow!("--reason is required"))?;
             let by = opt(&mut a, "--by")?.unwrap_or_else(|| std::env::var("CHITIN_TITLE").unwrap_or_else(|_| "bobby".into()));
-            let id = a.first().ok_or_else(|| anyhow!("retire <id> --reason R"))?;
-            ops::retire(&journal()?, id, &by, &reason)?;
+            let j = journal()?;
+            let id = &job_id(&j, a.first().ok_or_else(|| anyhow!("retire <id|name> --reason R"))?)?;
+            ops::retire(&j, id, &by, &reason)?;
             println!("retired {id}");
         }
         "resume" => {
-            let id = a.first().ok_or_else(|| anyhow!("resume <id>"))?;
-            ops::resume(&journal()?, id, &ctx(BTreeMap::new(), false)?)?;
+            let j = journal()?;
+            let id = &job_id(&j, a.first().ok_or_else(|| anyhow!("resume <id|name>"))?)?;
+            ops::resume(&j, id, &ctx(BTreeMap::new(), false)?)?;
             println!("resumed {id}");
         }
         "query" => {
@@ -419,7 +434,8 @@ fn real_main() -> Result<()> {
         }
         "import-fleet-run" => {
             let dir = a.first().map(PathBuf::from).unwrap_or_else(|| PathBuf::from(home().unwrap_or_default()).join(".local/state/fleet-run/pending"));
-            let (jobs, skipped) = import::import_dir(&journal()?, &dir)?;
+            let names = praxis::name::load(&praxis::name::spec_path(&home()?)).map_err(|e| anyhow!(e))?;
+            let (jobs, skipped) = import::import_dir(&journal()?, &dir, &names)?;
             for j in &jobs {
                 println!("imported {}  {}  (asker {})", j.id, j.title, j.asker);
             }

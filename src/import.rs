@@ -20,12 +20,13 @@ pub fn asker_of(from: Option<&str>) -> String {
     if word.is_empty() { FALLBACK_ASKER.into() } else { word }
 }
 
-pub fn spec_of(name: &str, script: &str) -> QueueSpec {
+pub fn spec_of(names: &crate::name::Spec, name: &str, script: &str) -> QueueSpec {
     let title = header(script, "title").map(str::trim).filter(|t| !t.is_empty()).unwrap_or(name).to_string();
     let from = header(script, "from");
     // An "Undo:" note in the script's comments, if the author wrote one.
     let undo = script.lines().take(30).filter(|l| l.starts_with('#')).find_map(|l| l.split_once("Undo:").map(|(_, u)| u.trim().to_string())).filter(|u| !u.is_empty());
     QueueSpec {
+        name: names.declared(script, name),
         title,
         why: format!("{WHY_PREFIX}{name}); asked by {}.", from.unwrap_or("an unknown seat").trim()),
         asker: asker_of(from),
@@ -68,12 +69,12 @@ pub fn resolve(snap: &crate::fold::Snapshot, arg: &str) -> Option<String> {
 }
 
 /// Queues every `*.sh` in `dir` that is not already imported (matched by script hash). Returns (imported, skipped).
-pub fn import_dir(j: &Journal, dir: &Path) -> Result<(Vec<Job>, Vec<String>)> {
-    let mut names: Vec<_> = std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))?.filter_map(|e| e.ok()).filter(|e| e.path().extension().map_or(false, |x| x == "sh") && e.file_type().map_or(false, |t| t.is_file())).collect();
-    names.sort_by_key(|e| e.file_name());
+pub fn import_dir(j: &Journal, dir: &Path, names: &crate::name::Spec) -> Result<(Vec<Job>, Vec<String>)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))?.filter_map(|e| e.ok()).filter(|e| e.path().extension().map_or(false, |x| x == "sh") && e.file_type().map_or(false, |t| t.is_file())).collect();
+    files.sort_by_key(|e| e.file_name());
     let snap = crate::fold::Snapshot::from_events(&j.load()?);
     let (mut done, mut skipped) = (vec![], vec![]);
-    for e in names {
+    for e in files {
         let name = e.path().file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let bytes = std::fs::read(e.path())?;
         let sha = crate::digest::sha256_hex(&bytes);
@@ -81,7 +82,7 @@ pub fn import_dir(j: &Journal, dir: &Path) -> Result<(Vec<Job>, Vec<String>)> {
             skipped.push(format!("{name}: already imported"));
             continue;
         }
-        done.push(ops::queue(j, spec_of(&name, &String::from_utf8_lossy(&bytes)))?);
+        done.push(ops::queue(j, spec_of(names, &name, &String::from_utf8_lossy(&bytes)), names)?);
     }
     Ok((done, skipped))
 }
@@ -93,7 +94,7 @@ mod tests {
 
     #[test]
     fn a_parenthetical_in_the_from_header_does_not_break_the_import() {
-        let s = spec_of("x", "# title: do the thing (carefully)\n# from: personal-off-phobos-host-stint (the one that made this)\n# Undo: `ssh h sudo tailscale logout`\nset -e\n");
+        let s = spec_of(&crate::name::tests::spec(), "x", "# title: do the thing (carefully)\n# from: personal-off-phobos-host-stint (the one that made this)\n# Undo: `ssh h sudo tailscale logout`\nset -e\n");
         assert_eq!(s.title, "do the thing (carefully)");
         assert_eq!(s.asker, "personal-off-phobos-host-stint");
         assert!(s.why.contains("(the one that made this)"), "the original text is kept as data: {}", s.why);
@@ -105,7 +106,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let j = Journal::open(d.path().join("praxis")).unwrap();
         // A header that imitates the why prefix does not change the name.
-        let job = ops::queue(&j, spec_of("real-name", "# title: Imported from fleet-run (job evil)\n# from: x\necho\n")).unwrap();
+        let job = ops::queue(&j, spec_of(&crate::name::tests::spec(), "real-name", "# title: Imported from fleet-run (job evil)\n# from: x\necho\n"), &crate::name::tests::spec()).unwrap();
         assert_eq!(legacy_name(&job), Some("real-name"));
         let mut other = job.clone();
         other.kind = "claim".into();
@@ -114,14 +115,21 @@ mod tests {
 
     #[test]
     fn the_runs_on_anywhere_header_maps_to_the_signed_placement() {
-        assert_eq!(spec_of("a", "# title: t\n# runs-on: anywhere\necho\n").runs_on.as_deref(), Some("anywhere"));
-        assert_eq!(spec_of("a", "# title: t\n# runs-on: phobos\necho\n").runs_on, None, "only `anywhere` is honoured");
-        assert_eq!(spec_of("a", "echo\n").runs_on, None);
+        assert_eq!(spec_of(&crate::name::tests::spec(), "a", "# title: t\n# runs-on: anywhere\necho\n").runs_on.as_deref(), Some("anywhere"));
+        assert_eq!(spec_of(&crate::name::tests::spec(), "a", "# title: t\n# runs-on: phobos\necho\n").runs_on, None, "only `anywhere` is honoured");
+        assert_eq!(spec_of(&crate::name::tests::spec(), "a", "echo\n").runs_on, None);
+    }
+
+    #[test]
+    fn an_import_takes_the_name_the_script_declares() {
+        let names = crate::name::tests::spec();
+        assert_eq!(spec_of(&names, "LAND-home-2026-12-10", "#!/bin/sh\n# job: land/home\necho\n").name, "land/home");
+        assert_eq!(spec_of(&names, "LAND-home-2026-12-10", "echo\n").name, "land-home-2026-12-10");
     }
 
     #[test]
     fn missing_or_hostile_headers_fall_back_safely() {
-        let s = spec_of("fleet-node-start", "echo hi\n");
+        let s = spec_of(&crate::name::tests::spec(), "fleet-node-start", "echo hi\n");
         assert_eq!((s.title.as_str(), s.asker.as_str()), ("fleet-node-start", FALLBACK_ASKER));
         assert!(s.undo.unwrap().contains("not declared"));
         assert_eq!(asker_of(Some("$(rm -rf ~)")), FALLBACK_ASKER);
@@ -137,8 +145,9 @@ mod tests {
         fs::write(pending.join("notes.txt"), "not a job").unwrap();
         fs::write(pending.join("b.sh"), "echo b\n").unwrap();
         let j = Journal::open(d.path().join("praxis")).unwrap();
-        let (jobs, skipped) = import_dir(&j, &pending).unwrap();
+        let (jobs, skipped) = import_dir(&j, &pending, &crate::name::tests::spec()).unwrap();
         assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["b", "exe-host-join"], "no `# job:` line: the file name");
         assert!(skipped.is_empty());
         for job in &jobs {
             assert_eq!((job.kind.as_str(), job.manifest.boundary), ("legacy-script", Boundary::Session));
@@ -150,7 +159,7 @@ mod tests {
         assert_eq!(resolve(&snap, "exe-host-join").as_deref(), Some(join.id.as_str()), "a fleet-run name finds its import");
         assert_eq!(resolve(&snap, &join.id).as_deref(), Some(join.id.as_str()), "a praxis id is itself");
         assert_eq!(resolve(&snap, "nope"), None);
-        let (again, skipped) = import_dir(&j, &pending).unwrap();
+        let (again, skipped) = import_dir(&j, &pending, &crate::name::tests::spec()).unwrap();
         assert!(again.is_empty() && skipped.len() == 2, "a second import adds nothing");
         assert_eq!(fs::read_to_string(pending.join("b.sh")).unwrap(), "echo b\n", "the source is left untouched");
     }

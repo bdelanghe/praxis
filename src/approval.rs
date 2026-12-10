@@ -18,8 +18,11 @@ pub const TTL_SECS: u64 = 600;
 pub const SKEW_SECS: u64 = 60;
 
 /// The text the intent carries. Short, plain, one fact per line: Bobby reads it on the sign page.
+/// The name line is there so chitin's job record (which keeps this text) carries the job's name; the name is
+/// pattern-checked, so it cannot add a line, and it is inside the digest, so the signature binds it.
 pub fn intent_text(job: &Job) -> String {
-    format!("praxis-job: {}\npraxis-digest: sha256:{}\npraxis-boundary: {}\npraxis: {}", job.id, job.digest(), job.manifest.boundary.as_str(), one_line(&job.title))
+    let name = if job.name.is_empty() { String::new() } else { format!("\npraxis-name: {}", job.name) };
+    format!("praxis-job: {}\npraxis-digest: sha256:{}\npraxis-boundary: {}{name}\npraxis: {}", job.id, job.digest(), job.manifest.boundary.as_str(), one_line(&job.title))
 }
 
 fn one_line(s: &str) -> String {
@@ -214,6 +217,16 @@ mod tests {
         let mut net = j.clone();
         net.manifest.network = true;
         assert!(matches!(verify(&net, &i, 1100, false), Err(Refusal::Mismatch { .. })));
+    }
+
+    #[test]
+    fn the_signed_text_carries_the_name_for_chitins_record() {
+        let j = job("0123456789ab", "t", None, false);
+        assert_eq!(field(&intent_text(&j), "praxis-name"), Some("job-0123456789ab"));
+        let mut old = j.clone();
+        old.name = String::new();
+        assert_eq!(field(&intent_text(&old), "praxis-name"), None);
+        assert_eq!(field(&intent_text(&j), "praxis"), Some("job 0123456789ab"), "the title line is still found");
     }
 
     #[test]

@@ -264,6 +264,10 @@ pub struct SittingRef {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct Job {
     pub id: String,
+    /// The declared, stable name (fleet:job-name/1, read from the shared spec; see `name`): versions of one job share it, each run
+    /// keeps its own id. Required at queue; empty only on jobs queued before names existed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub title: String,
     pub why: String,
     pub asker: String,
@@ -300,6 +304,11 @@ impl Job {
         if self.asker.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
             return Err("asker is a seat name (letters, digits, - and _)".into());
         }
+        // The spec's pattern is checked at queue, against the shared file; a node without that file still
+        // runs a signed named job, so here only the structural guard applies.
+        if !crate::name::safe(&self.name) {
+            return Err("a job name is one word of printable ASCII".into());
+        }
         match (&self.script_sha256, &self.hands) {
             (Some(_), None) | (None, Some(_)) => {}
             _ => return Err("a job has exactly one of a script or a hands instruction".into()),
@@ -307,9 +316,10 @@ impl Job {
         self.manifest.validate(&self.kind)
     }
 
-    /// What the signature binds: everything the review shows. Not the id, time or sitting.
+    /// What the signature binds: everything the review shows, the name included. Not the id, time or sitting.
+    /// A job with no name digests as it did before names, so signatures on those jobs still hold.
     pub fn digest(&self) -> String {
-        canonical_digest(&json!({
+        let mut v = json!({
             "v": 1,
             "kind": self.kind,
             "title": self.title,
@@ -318,7 +328,11 @@ impl Job {
             "script_sha256": self.script_sha256,
             "hands": self.hands,
             "manifest": self.manifest,
-        }))
+        });
+        if !self.name.is_empty() {
+            v["name"] = json!(self.name);
+        }
+        canonical_digest(&v)
     }
 }
 
@@ -358,6 +372,9 @@ impl State {
 pub struct Run {
     pub id: String,
     pub job: String,
+    /// The job's name when it ran, so "the latest run of land/home" is one lookup across versions.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub started_at: String,
     pub ended_at: String,
     pub exit: Option<i32>,
@@ -413,7 +430,7 @@ mod tests {
 
     #[test]
     fn runs_on_is_signed_and_must_be_a_plain_node() {
-        let mk = |m: Manifest| Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: Some("aa".into()), hands: None, manifest: m, sitting: None, supersedes: None };
+        let mk = |m: Manifest| Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: Some("aa".into()), hands: None, manifest: m, sitting: None, supersedes: None, name: "claim/test".into() };
         let base = mk(manifest()).digest();
         let mut on = manifest();
         on.runs_on = Some("orthrus".into());
@@ -433,7 +450,7 @@ mod tests {
 
     #[test]
     fn requires_and_data_are_inside_the_digest_and_validated() {
-        let mk = |m: Manifest| Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: Some("aa".into()), hands: None, manifest: m, sitting: None, supersedes: None };
+        let mk = |m: Manifest| Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: Some("aa".into()), hands: None, manifest: m, sitting: None, supersedes: None, name: "claim/test".into() };
         let base = mk(manifest());
         let mut with = manifest();
         with.requires = Some(Requires { os: Some("macos".into()), arch: Some("aarch64".into()), min_mem_gb: Some(16), gui_session: true, capabilities: vec!["signing".into()], max_cost: 0 });
@@ -528,7 +545,7 @@ mod tests {
 
     #[test]
     fn digest_binds_script_and_containment_but_not_id() {
-        let j = Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "seat-a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: Some("aa".into()), hands: None, manifest: manifest(), sitting: None, supersedes: None };
+        let j = Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "seat-a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: Some("aa".into()), hands: None, manifest: manifest(), sitting: None, supersedes: None, name: "claim/test".into() };
         assert!(j.validate().is_ok());
         let d = j.digest();
         let mut other_id = j.clone();
@@ -547,8 +564,26 @@ mod tests {
     }
 
     #[test]
+    fn the_name_is_signed_and_an_unnamed_job_digests_as_before() {
+        let mut j = Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "seat-a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: Some("aa".into()), hands: None, manifest: manifest(), sitting: None, supersedes: None, name: String::new() };
+        let before_names = canonical_digest(&json!({ "v": 1, "kind": j.kind, "title": j.title, "why": j.why, "asker": j.asker, "script_sha256": j.script_sha256, "hands": j.hands, "manifest": j.manifest }));
+        assert_eq!(j.digest(), before_names, "signatures on jobs queued before names still hold");
+        assert!(j.validate().is_ok(), "an old unnamed job still loads and runs");
+        j.name = "land/home".into();
+        assert!(j.validate().is_ok());
+        assert_ne!(j.digest(), before_names);
+        let mut renamed = j.clone();
+        renamed.name = "land/chitin".into();
+        assert_ne!(renamed.digest(), j.digest(), "renaming is a new signature");
+        j.name = "Land Home".into();
+        assert!(j.validate().is_err());
+        let old: Job = serde_json::from_value(json!({ "id": "0123456789ab", "title": "t", "why": "w", "asker": "a", "kind": "claim", "created_at": "x", "script_sha256": "aa", "manifest": manifest() })).unwrap();
+        assert_eq!(old.name, "", "journal events from before names load");
+    }
+
+    #[test]
     fn a_job_is_a_script_xor_hands() {
-        let mut j = Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: None, hands: None, manifest: manifest(), sitting: None, supersedes: None };
+        let mut j = Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: None, hands: None, manifest: manifest(), sitting: None, supersedes: None, name: "claim/test".into() };
         assert!(j.validate().is_err());
         j.hands = Some("approve on keeper".into());
         assert!(j.validate().is_ok());
