@@ -326,14 +326,143 @@ pub fn mark_stale(j: &Journal, node: &str) -> Result<Vec<String>> {
         if Snapshot::from_events(&j.load()?).run_end(&s.id).is_some() {
             continue;
         }
-        let run = Run { id: s.id.clone(), job: s.job.clone(), name: s.name.clone(), started_at: s.started_at.clone(), ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: None, boundary_used: s.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary: format!("stale: its process (pid {}) is gone and never recorded an end", s.pid), dry: s.dry };
-        j.append(&Event::RunRecorded { at: clock::now_iso(), run })?;
-        if !s.dry && snap.state_of(&s.job) == State::Running {
-            set(j, &s.job, State::Failed, "praxis", &format!("run {} went stale", s.id))?;
-        }
+        end_open_run(j, s, format!("stale: its process (pid {}) is gone and never recorded an end", s.pid), "went stale")?;
         marked.push(s.id.clone());
     }
     Ok(marked)
+}
+
+/// Records the end of a started run whose process can no longer record it, and sets a job its apply left Running
+/// to Failed so it can be run again.
+fn end_open_run(j: &Journal, s: &RunStart, summary: String, what: &str) -> Result<()> {
+    let run = Run { id: s.id.clone(), job: s.job.clone(), name: s.name.clone(), started_at: s.started_at.clone(), ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: None, boundary_used: s.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary, dry: s.dry };
+    j.append(&Event::RunRecorded { at: clock::now_iso(), run })?;
+    if !s.dry && Snapshot::from_events(&j.load()?).state_of(&s.job) == State::Running {
+        set(j, &s.job, State::Failed, "praxis", &format!("run {} {what}", s.id))?;
+    }
+    Ok(())
+}
+
+/// The run `key` names: a run id, else the newest run of that name (or job id). With `open_only`, only a run with
+/// no end on the record counts for a name.
+pub fn find_start<'a>(snap: &'a Snapshot, key: &str, open_only: bool) -> Option<&'a RunStart> {
+    snap.starts.iter().rev().find(|s| s.id == key).or_else(|| snap.starts.iter().rev().filter(|s| !open_only || snap.run_end(&s.id).is_none()).find(|s| s.name == key || s.job == key))
+}
+
+/// A run id `praxis run --apply` just printed may not be registered yet: the started run checks its signature
+/// first. Its log file is already there, so wait up to 5 s for its start, or for the refusal it recorded instead.
+fn await_registration(j: &Journal, key: &str) -> Result<()> {
+    if !run_log_path(j, key).exists() {
+        return Ok(());
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let snap = Snapshot::from_events(&j.load()?);
+        if snap.starts.iter().any(|s| s.id == key) {
+            return Ok(());
+        }
+        if let Some(r) = snap.run_end(key) {
+            bail!("run {key} never started: {}", r.summary);
+        }
+        if std::time::Instant::now() > until {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Run `id`'s line from the run list.
+pub fn run_line_of(j: &Journal, id: &str) -> Result<String> {
+    let snap = Snapshot::from_events(&j.load()?);
+    let mut row = snap.run_row(id).ok_or_else(|| anyhow!("run {id} is not on the record"))?;
+    row.last_line = last_line(j, &snap, &row);
+    Ok(run_list_line(&row))
+}
+
+/// Stops run `key` (a run id, or the newest open run of that name). Only its owner may, the seat or user that
+/// started it (`owner_of`), and only on the node it runs on. Its praxis process gets SIGTERM, kills the job's whole
+/// process group and records the run as stopped. Waits up to 10 s for that and returns the run's line.
+pub fn stop(j: &Journal, key: &str, node: &str, caller_env: &BTreeMap<String, String>) -> Result<String> {
+    await_registration(j, key)?;
+    let snap = Snapshot::from_events(&j.load()?);
+    let s = match find_start(&snap, key, true) {
+        Some(s) if snap.run_end(&s.id).is_none() => s.clone(),
+        Some(s) => bail!("run {} has already ended: {}", s.id, run_line_of(j, &s.id)?),
+        None => match find_start(&snap, key, false) {
+            Some(s) => bail!("run {} has already ended: {}", s.id, run_line_of(j, &s.id)?),
+            None => bail!("no run has the id or name {key:?}; see praxis runs"),
+        },
+    };
+    let me = owner_of(caller_env);
+    if me != s.owner {
+        bail!("only its owner may stop run {}: {} started it, and you are {me}", s.id, s.owner);
+    }
+    if s.node != node {
+        bail!("run {} runs on {}, not on this node ({node}); stop it there", s.id, s.node);
+    }
+    if pid_alive(s.pid) {
+        // SAFETY: kill(2) takes plain integers and touches no memory of ours.
+        unsafe { kill(s.pid as i32, 15) };
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if Snapshot::from_events(&j.load()?).run_end(&s.id).is_some() {
+            break;
+        }
+        if !pid_alive(s.pid) {
+            // Gone before it could record its end (it was stopped before the job began): record it here.
+            if Snapshot::from_events(&j.load()?).run_end(&s.id).is_none() {
+                end_open_run(j, &s, format!("interrupted: stopped by {me}; its process (pid {}) ended before it recorded an end", s.pid), "was stopped")?;
+            }
+            break;
+        }
+        if std::time::Instant::now() > until {
+            bail!("sent SIGTERM to run {} (pid {}), but it has not ended after 10 s; check: praxis runs", s.id, s.pid);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    run_line_of(j, &s.id)
+}
+
+/// Follows run `key` (a run id, else the newest run of that name): passes each line of its log to `out` as it
+/// is written, until the run ends, then returns the run's line. A run on this node whose process is gone without
+/// an end is marked stale, so following never waits for good on a dead run.
+pub fn follow(j: &Journal, key: &str, node: &str, out: &mut dyn FnMut(&str)) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    await_registration(j, key)?;
+    let snap = Snapshot::from_events(&j.load()?);
+    let s = find_start(&snap, key, false).cloned().ok_or_else(|| anyhow!("no run has the id or name {key:?}; see praxis runs"))?;
+    if s.log.is_empty() {
+        out("this run has no log file (it ran in a terminal); praxis log shows its output");
+    }
+    let (mut at, mut partial) = (0u64, String::new());
+    loop {
+        // Look for the end before reading, so every line written before it is read.
+        let ended = Snapshot::from_events(&j.load()?).run_end(&s.id).is_some();
+        if let Ok(mut f) = std::fs::File::open(&s.log) {
+            let mut b = vec![];
+            if f.seek(SeekFrom::Start(at)).is_ok() && f.read_to_end(&mut b).is_ok() {
+                at += b.len() as u64;
+                partial.push_str(&String::from_utf8_lossy(&b));
+                while let Some(i) = partial.find('\n') {
+                    let line: String = partial.drain(..=i).collect();
+                    out(line.trim_end_matches(['\n', '\r']));
+                }
+            }
+        }
+        if ended {
+            if !partial.is_empty() {
+                out(&partial);
+            }
+            break;
+        }
+        if s.node == node && !pid_alive(s.pid) {
+            mark_stale(j, node)?;
+            continue;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    run_line_of(j, &s.id)
 }
 
 /// The run list, newest first: the source of truth for a run's state. Stale runs on this node are marked first,

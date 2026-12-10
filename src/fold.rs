@@ -264,6 +264,15 @@ impl Snapshot {
     /// praxis runs: every run, newest first. Each registered start with its end if it has one, and each recorded
     /// run without a start (from before runs were registered, or pulled from a node); refusals are left out.
     pub fn q_runs(&self, page: Page) -> Vec<RunRow> {
+        page.apply(self.run_rows())
+    }
+
+    /// One run's row in the run list, by run id.
+    pub fn run_row(&self, id: &str) -> Option<RunRow> {
+        self.run_rows().into_iter().find(|r| r.id == id)
+    }
+
+    fn run_rows(&self) -> Vec<RunRow> {
         let label = |job: &str, name: &str| if name.is_empty() { job.to_string() } else { name.to_string() };
         let mut rows: Vec<RunRow> = self
             .runs
@@ -308,7 +317,7 @@ impl Snapshot {
         // Newest first; runs started in the same second keep the journal's order, newest first.
         rows.reverse();
         rows.sort_by(|a, b| b.started_at.cmp(&a.started_at));
-        page.apply(rows)
+        rows
     }
 
     /// praxis.nodes: the latest fact per node, by id.

@@ -1,5 +1,6 @@
-//! praxis: list | show <id> | run <id> | live <name> | log <id> | queue | sitting | retire | resume | sync-node | node-serve
-//! | node | query | sync | import-fleet-run, and for jobs to call: gh | once | github | wait (injob)
+//! praxis: list | show <id> | run <id> | live <name> | runs | follow <run> | stop <run> | log <id> | queue | sitting | retire
+//! | resume | sync-node | node-serve | node | query | sync
+//! | import-fleet-run, and for jobs to call: gh | once | github | wait (injob)
 //! list, show, queue, node and sync-node take --json; query always prints JSON. Nothing here reads the caller's PATH.
 use anyhow::{anyhow, bail, Context, Result};
 use praxis::fold::{Page, Snapshot};
@@ -20,6 +21,9 @@ const USAGE: &str = "usage:
         it returns at once with one line (name, run id, log, how to check) and outlives the terminal
   praxis runs [--json] [--skip N]              every run, newest first, one plain line each: name, state, dry or apply,
                                                where, run id, last log line (the source of truth for a run's state)
+  praxis follow <run id|name>                  print a run's log as it grows until it ends, then its line from runs
+  praxis stop <run id|name>                    stop a run (the newest open one of a name): only its owner, the seat
+                                               (CHITIN_TITLE) or user that started it; the job's whole process group ends
   praxis log <id|name>                       the last run's output (for a name: its latest run, any version)
         a name (fleet:job-name/1, e.g. land/home) means its open job, else its latest version
   praxis live <name>                           is a run of <name> live, praxis's or start-run's? 0 and one line: yes; 1: no; 2: cannot tell
@@ -304,6 +308,22 @@ fn real_main() -> Result<()> {
             for r in &rows {
                 println!("{}", ops::run_list_line(r));
             }
+        }
+        "follow" => {
+            let j = journal()?;
+            let key = a.first().ok_or_else(|| anyhow!("follow <run id|name>"))?.clone();
+            let node = std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into());
+            use std::io::Write;
+            let line = ops::follow(&j, &key, &node, &mut |l| {
+                let _ = writeln!(std::io::stdout().lock(), "{l}");
+            })?;
+            println!("{line}");
+        }
+        "stop" => {
+            let j = journal()?;
+            let key = a.first().ok_or_else(|| anyhow!("stop <run id|name>"))?.clone();
+            let node = std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into());
+            println!("{}", ops::stop(&j, &key, &node, &caller_env())?);
         }
         "live" => {
             // For start-run.sh, which asks before it starts: 0 and one line when live, 1 when not, 2 when praxis cannot tell.

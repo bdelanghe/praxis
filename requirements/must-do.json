@@ -144,13 +144,12 @@
       "area": "records",
       "must": "Commands to follow a run's log and to stop it, by name or id; only the run's owner may stop it, and a stop ends the whole process group.",
       "runner_today": "runs.sh tail and stop",
-      "status": "missing",
+      "status": "now",
       "tests": [
-        "a_timeout_kills_and_says_so",
+        "only_its_owner_may_stop_a_run_and_a_stop_ends_its_whole_process_group",
+        "follow_prints_a_runs_log_as_it_grows_and_ends_with_its_line",
         "a_stop_signal_to_praxis_kills_the_job_and_ends_the_run"
-      ],
-      "praxis_has": "praxis log prints a finished run's output; a stop signal to praxis or a timeout kills the job's whole process group",
-      "gap": "no follow, no stop command by name or id, and no owner check (any signal to the praxis process stops it)"
+      ]
     },
     {
       "id": 12,
