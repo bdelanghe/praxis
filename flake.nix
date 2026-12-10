@@ -24,8 +24,15 @@
           default = praxis;
         });
 
-      # `nix flake check` builds the package, which runs `cargo test` in the nix build user.
-      checks = forAllSystems (system: { praxis = self.packages.${system}.praxis; });
+      # Installs praxis and sets the variables it reads (nix/home-module.nix). No daemon, unit, activation or secrets.
+      homeManagerModules.default = import ./nix/home-module.nix { inherit self; };
+      homeModules.default = self.homeManagerModules.default;
+
+      # `nix flake check` builds the package, which runs `cargo test` in the nix build user, and checks the module.
+      checks = forAllSystems (system: {
+        praxis = self.packages.${system}.praxis;
+        module = import ./nix/module-check.nix { inherit self system; pkgs = pkgsFor system; };
+      });
 
       devShells = forAllSystems (system:
         let pkgs = pkgsFor system; in {
