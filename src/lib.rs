@@ -9,6 +9,7 @@
 //! - `env`: the explicit environment a job gets (never the caller's PATH).
 //! - `run`: spawn a job, capture everything, never return an empty failure.
 //! - `approval`: bind a chitin-approved intent to a job by its digest.
+//! - `policy`: the closed list of read-only jobs that run without a signature.
 //! - `chitin`: argv for queueing an intent and reporting back (no shell strings).
 //! - `facto`: the graph projection and its HTTP sync.
 //! - `import`: the one-time read of fleet-run's pending jobs.
@@ -30,6 +31,7 @@ pub mod journal;
 pub mod model;
 pub mod nodesync;
 pub mod ops;
+pub mod policy;
 pub mod remote;
 pub mod report;
 pub mod run;

@@ -108,9 +108,14 @@ pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
             let j: Value = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
             let text = j.get("text")?.as_str()?.to_string();
             field(&text, "praxis-job").filter(|id| *id == job_id)?;
+            let id = j.get("id")?.as_str()?.to_string();
+            // `policy:` names belong to the read-only policy (src/policy.rs): an intent file may not take one.
+            if id.starts_with("policy:") {
+                return None;
+            }
             let signed = j.get("signed")?;
             Some(Intent {
-                id: j.get("id")?.as_str()?.to_string(),
+                id,
                 signed_at: clock::parse_iso(signed.get("at")?.as_str()?)?,
                 verifier: signed.get("verifier").and_then(Value::as_str).unwrap_or("unknown").to_string(),
                 closed: j.get("closed").map_or(false, |c| !c.is_null()),

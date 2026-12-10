@@ -7,6 +7,13 @@ claim-on-basis start/finish wrappers. Plan: `~/.lobby/ops/decisions/PLAN-2026-11
   effect, undo). Its digest is what Bobby signs through chitin; `praxis run` refuses any change since.
 - The journal (`~/.local/state/praxis/events.jsonl`) is the write-ahead record; `praxis sync` projects it
   into facto graph `praxis`. Current state and every named query are derived on read.
+- Read-only jobs on a closed list run without a signature (`src/policy.rs`). `PRAXIS_POLICY` names a JSON
+  file of entries; home renders it into the nix store and its wrapper sets the variable. A job runs on the
+  policy only when it matches one entry exactly: script sha256, boundary, target, PATH, variables, network
+  setting, and a timeout no longer than the entry allows. It must also have no secret, no read-write mount,
+  no inputs, no undo script, and no hands step. Anything else still needs a signature. The run records
+  `policy:<entry>` as its approval, and a policy approval is not used up. With no file named, nothing
+  changes. On a node, `praxis run` reads that node's own `PRAXIS_POLICY`, so a push still grants nothing.
 - A job never inherits the caller's environment. `sandbox` runs under sandbox-exec and is refused where
   sandbox-exec cannot run; `vm` (limactl) and `remote` (ssh) run on their `--target`.
 

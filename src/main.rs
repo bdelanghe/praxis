@@ -92,6 +92,8 @@ fn ctx(inputs: BTreeMap<String, String>, report: bool) -> Result<RunCtx> {
     Ok(RunCtx {
         secret_source,
         node_id: std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into()),
+        // The read-only list (src/policy.rs). home's wrapper names a file in the nix store; unset means none.
+        policy: praxis::policy::Policy::load(std::env::var_os("PRAXIS_POLICY").map(PathBuf::from).as_deref())?,
         chitin_jobs_dir: std::env::var("PRAXIS_CHITIN_JOBS").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(&home).join(".local/state/chitin/jobs")),
         home,
         caller_env: caller_env(),

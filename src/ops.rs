@@ -5,6 +5,7 @@ use crate::clock;
 use crate::digest::sha256_hex;
 use crate::fold::Snapshot;
 use crate::journal::{Event, Journal};
+use crate::policy::{self, Policy};
 use crate::model::{default_boundary, Boundary, InputSpec, Job, Manifest, Mount, Run, Sitting, SittingRef, State};
 use crate::run::{self, RunRequest};
 use crate::secrets::{self, SecretSource};
@@ -231,6 +232,8 @@ pub struct RunCtx {
     pub secret_source: Box<dyn SecretSource>,
     /// This machine's node id, recorded on every execution report.
     pub node_id: String,
+    /// The read-only jobs that run without a signature (`PRAXIS_POLICY`). None: every run needs a signature.
+    pub policy: Option<Policy>,
 }
 
 fn os_version() -> String {
@@ -276,7 +279,7 @@ fn set(j: &Journal, id: &str, st: State, by: &str, reason: &str) -> Result<()> {
 
 /// Common gate for `run` and `resume`: the job exists, is not retired or finished, its sitting is not retired, it is
 /// next in its sitting, and is signed. It picks the approval; the caller uses it up.
-fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool) -> Result<(Job, approval::Intent)> {
+fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool) -> Result<(Job, approval::Intent, bool)> {
     let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {id}"))?;
     match snap.state_of(id) {
         State::Retired => bail!("{}", describe(snap, id)),
@@ -300,8 +303,20 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool) 
     }
     let intents = approval::find_intents(&ctx.chitin_jobs_dir, id);
     let now = clock::now_secs();
-    let intent = approval::pick(&job, &intents, j, now).map_err(|e: Refusal| anyhow!("{e}"))?;
-    Ok((job, intent))
+    match approval::pick(&job, &intents, j, now) {
+        Ok(intent) => Ok((job, intent, false)),
+        Err(e) => {
+            // No usable signature: a job on the read-only list runs on the policy. A hands step never does.
+            let Some(p) = ctx.policy.as_ref().filter(|_| !want_hands) else { bail!("{e}") };
+            match p.admit(&job) {
+                Ok(entry) => {
+                    let intent = approval::Intent { id: format!("{}{}", policy::PREFIX, entry.name), text: approval::intent_text(&job), signed_at: now, verifier: "policy".into(), closed: false };
+                    Ok((job, intent, true))
+                }
+                Err(why) => bail!("{e} (not run on the read-only policy: {why})"),
+            }
+        }
+    }
 }
 
 /// A job placed on a node runs only there (`anywhere` runs wherever it is; None never leaves its node).
@@ -332,7 +347,7 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
         Err(e)
     };
     // 1. signed? (not used up yet) 2. only then fetch the secrets 3. still signed and runnable? 4. use the signature up 5. run.
-    let (job, _) = match gate(j, &snap, id, ctx, false) {
+    let (job, _, _) = match gate(j, &snap, id, ctx, false) {
         Ok(x) => x,
         Err(e) => return refuse(e),
     };
@@ -344,11 +359,13 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     // longer hold: the job may have been retired, started elsewhere, or the signature may have expired. Look again
     // at the journal as it is now, and use the approval that passes now.
     let snap = Snapshot::from_events(&j.load()?);
-    let (job, intent) = match gate(j, &snap, id, ctx, false) {
+    let (job, intent, by_policy) = match gate(j, &snap, id, ctx, false) {
         Ok(x) => x,
         Err(e) => return refuse(e),
     };
-    if !j.consume(&intent.id)? {
+    // A policy approval is not used up: the same declared read-only job may run again. Only the gate's own policy path sets
+    // by_policy; nothing read from a file can.
+    if !by_policy && !j.consume(&intent.id)? {
         return refuse(anyhow!("{}", Refusal::Replay));
     }
     j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: intent.id.clone(), job: id.into() })?;
@@ -377,7 +394,7 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
 pub fn resume(j: &Journal, id: &str, ctx: &RunCtx) -> Result<()> {
     let snap = Snapshot::from_events(&j.load()?);
     // Picked, not used up, until every check has passed: a refused resume must leave the signature usable.
-    let (job, intent) = gate(j, &snap, id, ctx, true)?;
+    let (job, intent, _) = gate(j, &snap, id, ctx, true)?;
     if snap.state_of(id) != State::AwaitingHands {
         bail!("step {id} is not waiting for hands yet (it is {})", snap.state_of(id).as_str());
     }
@@ -412,7 +429,7 @@ mod tests {
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
         let chitin = t.path().join("chitin-jobs");
         fs::create_dir_all(&chitin).unwrap();
-        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())) };
+        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), policy: None, secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())) };
         let j = Journal::open(t.path().join("praxis")).unwrap();
         World { bin: bin.to_string_lossy().into(), _t: t, j, ctx, chitin }
     }
@@ -453,6 +470,56 @@ mod tests {
         // the same signature cannot run it again
         let again = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(again.contains("already done"), "{again}");
+    }
+
+    /// A policy listing `script` with the test spec's boundary, PATH and timeout.
+    fn read_only(w: &World, name: &str, script: &str) -> Policy {
+        let v = serde_json::json!({"read_only": [{"name": name, "script_sha256": sha256_hex(script.as_bytes()), "boundary": "session", "path": [w.bin.clone()], "max_timeout_secs": 10}]});
+        Policy::parse(v.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_job_on_the_read_only_list_runs_unsigned_and_again_after_a_failure() {
+        let mut w = world();
+        w.ctx.policy = Some(read_only(&w, "flaky-read", "exit 1"));
+        let job = queue(&w.j, spec(&w, "flaky", "exit 1")).unwrap();
+        let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap();
+        assert!(!r.run.succeeded());
+        assert_eq!(r.run.approval.as_deref(), Some("policy:flaky-read"), "the record says the policy let it run");
+        // a policy approval is not used up: the failed job may run again without a signature
+        let again = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap();
+        assert_eq!(again.run.approval.as_deref(), Some("policy:flaky-read"));
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert_eq!(snap.consumed.iter().filter(|(a, j)| a == "policy:flaky-read" && *j == job.id).count(), 2);
+
+        w.ctx.policy = Some(read_only(&w, "listed", "echo listed"));
+        let ok = queue(&w.j, spec(&w, "listed", "echo listed")).unwrap();
+        let mut lines = vec![];
+        assert!(run_job(&w.j, &ok.id, &w.ctx, &mut |s, l| lines.push(format!("{s}:{l}"))).unwrap().run.succeeded());
+        assert_eq!(lines, vec!["out:listed"]);
+    }
+
+    #[test]
+    fn a_job_off_the_list_or_changed_still_needs_a_signature() {
+        let mut w = world();
+        w.ctx.policy = Some(read_only(&w, "listed", "echo listed"));
+        // another script
+        let other = queue(&w.j, spec(&w, "other", "echo other")).unwrap();
+        let e = run_job(&w.j, &other.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.starts_with("NOT-APPROVED") && e.contains("not on the read-only list"), "{e}");
+        // the listed script with a secret
+        let mut s = spec(&w, "listed with a secret", "echo listed");
+        s.secrets = vec!["op-item".into()];
+        let secret = queue(&w.j, s).unwrap();
+        let e = run_job(&w.j, &secret.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.starts_with("NOT-APPROVED") && e.contains("names a secret"), "{e}");
+        // an intent file cannot pose as the policy: a `policy:` id is skipped, so it neither approves nor escapes single use
+        sign(&w, &other, "policy:listed");
+        let e = run_job(&w.j, &other.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.starts_with("NOT-APPROVED"), "{e}");
+        // a signature still works for it
+        sign(&w, &secret, "aabbccddeeff");
+        assert_eq!(run_job(&w.j, &secret.id, &w.ctx, &mut |_, _| {}).unwrap().run.approval.as_deref(), Some("aabbccddeeff"));
     }
 
     #[test]
