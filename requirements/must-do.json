@@ -293,10 +293,14 @@
       "area": "starting",
       "must": "A job signed runs_on anywhere is sent to the node the chooser picked and runs there, once; placement follows through, not just a choice on the report.",
       "runner_today": "follow-up of item 7 (PR 33), added by the coordinator 2026-12-10",
-      "status": "missing",
-      "tests": ["the_chooser_takes_the_first_node_that_fits_in_a_fixed_order"],
-      "praxis_has": "the chooser picks a node for an anywhere job and records it (item 7); sync-node pushes jobs whose runs_on names that node",
-      "gap": "sync-node does not send an anywhere job to the node the chooser picked; that needs a change to the node-sync protocol"
+      "status": "now",
+      "tests": [
+        "an_anywhere_job_goes_to_the_node_the_chooser_picked_and_runs_there_once",
+        "another_node_offered_a_dispatched_job_refuses_it",
+        "phobos_refuses_heavy_work_even_when_sent",
+        "the_chooser_takes_the_first_node_that_fits_in_a_fixed_order"
+      ],
+      "praxis_has": "sync-node records the chooser's pick for a waiting anywhere job when it reaches that node (a JobPlaced fact, not signed; the first one per job is the claim) and sends the job there and nowhere else; the receiving node re-runs the chooser over its own facts and refuses unless it picks itself (so phobos refuses heavy work even when sent); every other node, the control plane included, refuses to run a job placed elsewhere and uses no signature; the run's report says it was dispatched and why"
     }
   ]
 }

@@ -25,8 +25,10 @@ but untested, and has only run against fake launchers. Not built yet: browser se
 
 Nodes (PLAN 8d): `Manifest.runs_on` (`anywhere` | node id | unset) is signed; `run` refuses on any other node.
 `praxis sync-node <node>` (phobos dials out) pushes jobs placed on the node and pulls its results over the
-forced command `praxis node-serve`. The node runs only what its OWN chitin holds an approval for; the push
-never grants execution. Example authorized_keys line on the node:
+forced command `praxis node-serve`. A job signed `anywhere` goes only to the node the chooser picks: sync-node
+records that pick when it reaches the node (the first pick per job is its claim), the node takes the job only if
+its own chooser picks it too, and every other node refuses to run it. The node runs only what its OWN chitin holds
+an approval for; the push never grants execution. Example authorized_keys line on the node:
 `command="env PRAXIS_NODE=orthrus PRAXIS_NO_SECRETS=1 /path/to/praxis node-serve",restrict ssh-ed25519 AAAA...`
 The cypher in `queries/` has not been run against a live facto.
 
