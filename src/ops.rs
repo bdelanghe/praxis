@@ -19,6 +19,8 @@ pub fn new_id(seed: &str) -> String {
 
 #[derive(Default, Clone)]
 pub struct QueueSpec {
+    /// Required: the job's declared name (fleet:job-name/1).
+    pub name: String,
     pub title: String,
     pub why: String,
     pub asker: String,
@@ -55,7 +57,7 @@ pub fn new_sitting(j: &Journal, title: &str, asker: &str) -> Result<Sitting> {
 }
 
 /// Validates, stores the script, and records the job as waiting. Nothing is signed or run.
-pub fn queue(j: &Journal, spec: QueueSpec) -> Result<Job> {
+pub fn queue(j: &Journal, spec: QueueSpec, names: &crate::name::Spec) -> Result<Job> {
     let boundary = match spec.boundary {
         Some(b) => b,
         None => default_boundary(&spec.kind).ok_or_else(|| anyhow!("unknown kind {:?}", spec.kind))?,
@@ -70,6 +72,11 @@ pub fn queue(j: &Journal, spec: QueueSpec) -> Result<Job> {
         None => None,
     };
     let snap = Snapshot::from_events(&j.load()?);
+    names.check(&spec.name).map_err(|e| anyhow!(e))?;
+    // No dupes: one open job per name. A new version of a job waits until the open one is done or retired.
+    if let Some(held) = snap.open_named(&spec.name).first() {
+        bail!("job name {} is held by open job {} ({}); retire it first (praxis retire {} --reason ...) or let it finish", spec.name, held.id, snap.state_of(&held.id).as_str(), held.id);
+    }
     if let Some(r) = &spec.sitting {
         if snap.sitting(&r.id).is_none() {
             bail!("no sitting {}", r.id);
@@ -77,6 +84,7 @@ pub fn queue(j: &Journal, spec: QueueSpec) -> Result<Job> {
     }
     let job = Job {
         id: new_id(&format!("{}|{}", spec.title, script_sha256.as_deref().unwrap_or("hands"))),
+        name: spec.name,
         title: spec.title,
         why: spec.why,
         asker: spec.asker,
@@ -188,7 +196,7 @@ pub fn visible(s: &str) -> String {
 pub fn review(job: &Job) -> String {
     let m = &job.manifest;
     let list = |v: Vec<String>, none: &str| if v.is_empty() { none.to_string() } else { v.join(", ") };
-    let mut rows: Vec<(&str, String)> = vec![("from", job.asker.clone()), ("why", job.why.clone()), ("kind", job.kind.clone())];
+    let mut rows: Vec<(&str, String)> = vec![("name", if job.name.is_empty() { "(none: queued before names)".into() } else { job.name.clone() }), ("from", job.asker.clone()), ("why", job.why.clone()), ("kind", job.kind.clone())];
     rows.push(("boundary", format!("{}{}", m.boundary.as_str(), m.reason.as_ref().map(|r| format!("  (why: {r})")).unwrap_or_default())));
     if let Some(t) = &m.target {
         rows.push(("target", t.clone()));
@@ -267,7 +275,7 @@ pub struct RunResult {
 
 fn refused_run(job: &Job, why: &str) -> Run {
     let now = clock::now_iso();
-    Run { id: new_id(&format!("refused|{}", job.id)), job: job.id.clone(), started_at: now.clone(), ended_at: now, exit: None, signal: None, spawn_error: None, boundary_used: job.manifest.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary: format!("refused: {why}") }
+    Run { id: new_id(&format!("refused|{}", job.id)), job: job.id.clone(), name: job.name.clone(), started_at: now.clone(), ended_at: now, exit: None, signal: None, spawn_error: None, boundary_used: job.manifest.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary: format!("refused: {why}") }
 }
 
 fn set(j: &Journal, id: &str, st: State, by: &str, reason: &str) -> Result<()> {
@@ -283,6 +291,17 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool) 
         State::Done => bail!("job {id} is already done"),
         State::Running => bail!("job {id} is already running"),
         State::Waiting | State::Failed | State::AwaitingHands => {}
+    }
+    // fleet:job-name/1: one live run per name, and no start of either while two open jobs share it
+    // (a sync from another node can bring a second one in; queue alone never makes one).
+    if !job.name.is_empty() {
+        let others: Vec<&Job> = snap.open_named(&job.name).into_iter().filter(|o| o.id != job.id).collect();
+        if let Some(live) = others.iter().find(|o| snap.state_of(&o.id) == State::Running) {
+            bail!("a run of {} is live (job {}); one live run per name", job.name, live.id);
+        }
+        if !others.is_empty() {
+            bail!("job name {} is held by {} open jobs ({}, {}); retire all but one", job.name, others.len() + 1, job.id, others.iter().map(|o| o.id.as_str()).collect::<Vec<_>>().join(", "));
+        }
     }
     if job.hands.is_some() != want_hands {
         let how = if want_hands { "has a script: use run, not resume" } else { "is a hands step: use resume, not run" };
@@ -417,8 +436,13 @@ mod tests {
         World { bin: bin.to_string_lossy().into(), _t: t, j, ctx, chitin }
     }
 
+    /// Tests queue against a spec they write (crate::name::tests), never the shared file.
+    fn queue(j: &Journal, s: QueueSpec) -> Result<Job> {
+        super::queue(j, s, &crate::name::tests::spec())
+    }
+
     fn spec(w: &World, title: &str, script: &str) -> QueueSpec {
-        QueueSpec { title: title.into(), why: "because".into(), asker: "seat-a".into(), kind: "legacy-script".into(), boundary: Some(Boundary::Session), reason: Some("test".into()), path: vec![w.bin.clone()], effect: "prints".into(), undo: Some("nothing to undo".into()), script: Some(script.as_bytes().to_vec()), timeout_secs: Some(10), ..Default::default() }
+        QueueSpec { name: crate::name::tests::fresh(), title: title.into(), why: "because".into(), asker: "seat-a".into(), kind: "legacy-script".into(), boundary: Some(Boundary::Session), reason: Some("test".into()), path: vec![w.bin.clone()], effect: "prints".into(), undo: Some("nothing to undo".into()), script: Some(script.as_bytes().to_vec()), timeout_secs: Some(10), ..Default::default() }
     }
 
     /// What chitin keeps after Bobby signs the queued intent.
@@ -511,6 +535,70 @@ mod tests {
         assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("retired"));
         assert_eq!(describe(&snap, "ffffffffffff"), "no job or sitting ffffffffffff");
         assert!(retire(&w.j, &job.id, "x", "again").is_err());
+    }
+
+    #[test]
+    fn a_job_needs_a_name_from_the_shared_spec() {
+        let w = world();
+        let mut s = spec(&w, "a", "echo");
+        s.name = String::new();
+        assert!(queue(&w.j, s.clone()).unwrap_err().to_string().contains("declares a name"));
+        s.name = "Land/Home".into();
+        assert!(queue(&w.j, s.clone()).unwrap_err().to_string().contains("does not match fleet:job-name/1"));
+        s.name = "land/home".into();
+        assert_eq!(queue(&w.j, s).unwrap().name, "land/home");
+    }
+
+    #[test]
+    fn names_are_unique_and_runs_carry_them_across_versions() {
+        let w = world();
+        let named = |title: &str, script: &str| {
+            let mut s = spec(&w, title, script);
+            s.name = "land/home".into();
+            s
+        };
+        let v1 = queue(&w.j, named("v1", "echo one")).unwrap();
+        // no dupes: a second open job under the name is refused, naming the holder
+        let e = queue(&w.j, named("v2", "echo two")).unwrap_err().to_string();
+        assert!(e.contains("held by open job") && e.contains(&v1.id), "{e}");
+        sign(&w, &v1, "aabbccddeeff");
+        let r1 = run_job(&w.j, &v1.id, &w.ctx, &mut |_, _| {}).unwrap().run;
+        assert_eq!(r1.name, "land/home", "the run record holds the name");
+        // done, the name is free for the next version; each run keeps its own id
+        let v2 = queue(&w.j, named("v2", "echo two")).unwrap();
+        sign(&w, &v2, "112233445566");
+        let r2 = run_job(&w.j, &v2.id, &w.ctx, &mut |_, _| {}).unwrap().run;
+        assert_ne!(r1.id, r2.id);
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert_eq!(snap.latest_run_named("land/home").map(|r| r.id.as_str()), Some(r2.id.as_str()));
+        assert_eq!(snap.job_named("land/home").map(|j| j.id.as_str()), Some(v2.id.as_str()), "no open job: the latest version");
+        // retiring an open version frees the name too, and the open one wins the lookup
+        let v3 = queue(&w.j, named("v3", "echo three")).unwrap();
+        assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).job_named("land/home").map(|j| j.id.as_str()), Some(v3.id.as_str()));
+        retire(&w.j, &v3.id, "seat-a", "wrong script").unwrap();
+        assert!(queue(&w.j, named("v4", "echo four")).is_ok());
+    }
+
+    #[test]
+    fn one_live_run_per_name_even_when_a_sync_brings_a_duplicate() {
+        let w = world();
+        let mut s = spec(&w, "here", "echo here");
+        s.name = "post/reviews".into();
+        let mine = queue(&w.j, s).unwrap();
+        sign(&w, &mine, "aabbccddeeff");
+        // A job with the same name arrives from another node's journal (queue alone never makes one).
+        let mut theirs = mine.clone();
+        theirs.id = "abcdef012345".into();
+        theirs.title = "there".into();
+        w.j.append(&Event::JobQueued { at: clock::now_iso(), job: theirs.clone() }).unwrap();
+        let e = run_job(&w.j, &mine.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.contains("held by 2 open jobs"), "{e}");
+        set(&w.j, &theirs.id, State::Running, "praxis", "run started").unwrap();
+        let e = run_job(&w.j, &mine.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.contains("is live") && e.contains(&theirs.id), "{e}");
+        assert!(!w.j.is_consumed("aabbccddeeff"), "a refused start does not use the signature");
+        set(&w.j, &theirs.id, State::Done, "praxis", "exit 0").unwrap();
+        assert!(run_job(&w.j, &mine.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
     }
 
     #[test]

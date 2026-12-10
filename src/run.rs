@@ -319,7 +319,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
             let spawn_fail_report = report::build_report(&rid, &Timing { wall_s: started.elapsed().as_secs_f64(), queue_wait_s: queue_wait_s(job), ..Default::default() }, None, None);
             let what = if remote { "the launcher (limactl or ssh)" } else { req.interpreter };
             let summary = format!("could not start {what} for job {}: {e} (PATH was {})", job.id, env.get("PATH").map_or("", String::as_str));
-            return Ok(Outcome { run: Run { id: rid, job: job.id.clone(), started_at, ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: Some(e.to_string()), boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: 0, approval: req.approval.clone(), summary }, log, report: spawn_fail_report });
+            return Ok(Outcome { run: Run { id: rid, job: job.id.clone(), name: job.name.clone(), started_at, ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: Some(e.to_string()), boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: 0, approval: req.approval.clone(), summary }, log, report: spawn_fail_report });
         }
     };
     watch.child = Some(child.id());
@@ -466,7 +466,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     } else {
         format!("exit {}; {lines} lines of output{nothing}", exit.unwrap_or(-1))
     };
-    Ok(Outcome { run: Run { id: rid, job: job.id.clone(), started_at, ended_at: clock::now_iso(), exit, signal, spawn_error: None, boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: log.len() as u64, approval: req.approval.clone(), summary }, log, report: run_report })
+    Ok(Outcome { run: Run { id: rid, job: job.id.clone(), name: job.name.clone(), started_at, ended_at: clock::now_iso(), exit, signal, spawn_error: None, boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: log.len() as u64, approval: req.approval.clone(), summary }, log, report: run_report })
 }
 
 #[cfg(test)]
@@ -488,7 +488,7 @@ mod tests {
         }
         let m = Manifest { boundary: Boundary::Session, reason: Some("test".into()), flake: None, path: vec![bin.to_string_lossy().into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None, runs_on: None };
         let bytes = script.as_bytes().to_vec();
-        let job = Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "seat-a".into(), kind: "legacy-script".into(), created_at: "x".into(), script_sha256: Some(sha256_hex(&bytes)), hands: None, manifest: m, sitting: None, supersedes: None };
+        let job = Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "seat-a".into(), kind: "legacy-script".into(), created_at: "x".into(), script_sha256: Some(sha256_hex(&bytes)), hands: None, manifest: m, sitting: None, supersedes: None, name: "legacy/test".into() };
         let caller: BTreeMap<String, String> = [("HOME", t.path().to_str().unwrap()), ("USER", "u"), ("PATH", "")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         (t, job, bytes, caller)
     }

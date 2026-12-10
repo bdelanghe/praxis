@@ -116,6 +116,23 @@ impl Snapshot {
         self.sittings.iter().find(|s| s.id == id)
     }
 
+    /// Open jobs hold their name: waiting, awaiting hands, running, or failed (a failed job can run again).
+    pub fn is_open(&self, id: &str) -> bool {
+        matches!(self.state_of(id), State::Waiting | State::AwaitingHands | State::Running | State::Failed)
+    }
+    /// The open jobs declared under a name, in queue order. More than one is a duplicate the run gate refuses.
+    pub fn open_named(&self, name: &str) -> Vec<&Job> {
+        self.jobs.iter().filter(|j| !name.is_empty() && j.name == name && self.is_open(&j.id)).collect()
+    }
+    /// What a name means on the command line: its open job, else its latest version.
+    pub fn job_named(&self, name: &str) -> Option<&Job> {
+        self.open_named(name).into_iter().last().or_else(|| self.jobs.iter().rev().find(|j| !name.is_empty() && j.name == name))
+    }
+    /// The latest run recorded under a name, whichever version of the job made it.
+    pub fn latest_run_named(&self, name: &str) -> Option<&Run> {
+        self.runs.iter().rev().find(|r| !name.is_empty() && r.name == name)
+    }
+
     /// Latest state fact for a job; a queued job with none is waiting.
     pub fn state_of(&self, id: &str) -> State {
         self.state.get(id).map(|s| s.0).unwrap_or(State::Waiting)
@@ -268,7 +285,7 @@ pub mod tests {
         Manifest { boundary: b, reason: Some("test".into()), flake: None, path: vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None, runs_on: None }
     }
     pub fn job(id: &str, at: &str, sitting: Option<(&str, u32)>, hands: bool) -> Job {
-        Job { id: id.into(), title: format!("job {id}"), why: "w".into(), asker: "seat-a".into(), kind: "claim".into(), created_at: at.into(), script_sha256: (!hands).then(|| "aa".repeat(32)), hands: hands.then(|| "approve on keeper".into()), manifest: manifest(Boundary::None), sitting: sitting.map(|(i, o)| SittingRef { id: i.into(), ord: o }), supersedes: None }
+        Job { id: id.into(), title: format!("job {id}"), why: "w".into(), asker: "seat-a".into(), kind: "claim".into(), created_at: at.into(), script_sha256: (!hands).then(|| "aa".repeat(32)), hands: hands.then(|| "approve on keeper".into()), manifest: manifest(Boundary::None), sitting: sitting.map(|(i, o)| SittingRef { id: i.into(), ord: o }), supersedes: None, name: format!("job-{id}") }
     }
     fn queued(j: Job) -> Event {
         Event::JobQueued { at: j.created_at.clone(), job: j }
@@ -366,7 +383,7 @@ pub mod tests {
     }
 
     fn run_of(id: &str, job: &str) -> Run {
-        Run { id: id.into(), job: job.into(), started_at: "t".into(), ended_at: "t".into(), exit: Some(0), signal: None, spawn_error: None, boundary_used: Boundary::None, env_digest: "e".into(), output_digest: "o".into(), output_bytes: 0, approval: None, summary: "s".into() }
+        Run { id: id.into(), job: job.into(), name: String::new(), started_at: "t".into(), ended_at: "t".into(), exit: Some(0), signal: None, spawn_error: None, boundary_used: Boundary::None, env_digest: "e".into(), output_digest: "o".into(), output_bytes: 0, approval: None, summary: "s".into() }
     }
     fn report_of(run: &str, node: &str, a: Assessment) -> ExecutionReport {
         ExecutionReport { run: run.into(), node: node.into(), placement_reason: "t".into(), queue_wait_s: None, start_to_first_output_s: None, wall_s: 1.0, cpu_s: None, peak_rss_mb: None, mem_limit_mb: None, mem_pressure_max: None, swap_out_mb: None, disk_free_min_gb: None, thermal_throttled: None, on_battery: None, events_per_s: None, longest_silent_gap_s: 0.0, bytes_in: None, bytes_out: None, transfer_s: None, rtt_ms_p50: None, loss_pct: None, sampled: true, assessment: a, assessment_reason: "r".into() }

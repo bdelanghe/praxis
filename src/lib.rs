@@ -28,6 +28,7 @@ pub mod fold;
 pub mod import;
 pub mod journal;
 pub mod model;
+pub mod name;
 pub mod nodesync;
 pub mod ops;
 pub mod remote;
