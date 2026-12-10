@@ -1,5 +1,5 @@
 # praxis as a home-manager module: installs praxis and sets the environment it reads. Install and configure only: no daemon, no
-# launchd or systemd unit, no activation step, no secrets.
+# launchd or systemd unit, no activation step, no port, no secrets.
 #
 # Each setting is one variable praxis reads today (src/main.rs, src/name.rs, src/chitin.rs). null, the default, leaves the
 # variable unset, so praxis uses its own built-in default, named in each description.
@@ -7,10 +7,18 @@
 # The variables go into a wrapper around bin/praxis (symlinkJoin + makeWrapper), not home.sessionVariables: jobs, launchd agents,
 # ssh forced commands and seats do not read a login shell's session variables, so only a wrapper reaches every caller. The wrapper
 # uses --set-default, so a caller can still override one for a single run (a throwaway PRAXIS_STATE, say).
+#
+# nodeServe (Linux only) lets a box, a Planar one say, take jobs placed on it. node-serve is not a daemon: it is the command sshd
+# forces for phobos's key, and it reads one request on stdin, answers and exits. So nodeServe adds nothing that runs; it only
+# derives authorizedKeysLine, the one authorized_keys line for phobos's key, forcing the wrapped praxis (so node-serve gets
+# PRAXIS_NODE) under `restrict`. The module never writes authorized_keys: the host's sshd or NixOS config installs the line.
+# phobos, the control plane, is a Mac and its line is set up elsewhere, so nodeServe asserts it is not on Darwin.
 { self }:
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, options, ... }:
 let
   cfg = config.programs.praxis;
+  serve = cfg.nodeServe;
+  keyDefined = options.programs.praxis.nodeServe.authorizedKey.isDefined;
   inherit (lib) mkOption types;
 
   setting = { var, builtin, example }: mkOption {
@@ -86,10 +94,45 @@ in
       readOnly = true;
       description = "The installed package: `package`, wrapped with `environment` when any setting is given.";
     };
+
+    nodeServe = {
+      enable = lib.mkEnableOption "the authorized_keys line that lets phobos place jobs on this (Linux) box over ssh, forcing `praxis node-serve`";
+
+      authorizedKey = mkOption {
+        type = types.singleLineStr;
+        example = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... phobos";
+        description = "phobos's public key, as one authorized_keys key (type, base64, optional comment). No default: required when nodeServe is on.";
+      };
+
+      authorizedKeysLine = mkOption {
+        type = types.nullOr types.str;
+        readOnly = true;
+        description = ''
+          `command="<finalPackage>/bin/praxis node-serve",restrict <authorizedKey>` when nodeServe is on, else null. restrict turns off
+          pty, port, agent and X11 forwarding, so the key can only run node-serve, which ignores the command the client sent.
+          This module does not write authorized_keys: install the line with the host's sshd or NixOS config
+          (users.users.<name>.openssh.authorizedKeys.keys, say).
+        '';
+      };
+    };
   };
 
   config = lib.mkMerge [
-    { programs.praxis = { environment = env; finalPackage = wrapped; }; }
+    {
+      programs.praxis = {
+        environment = env;
+        finalPackage = wrapped;
+        nodeServe.authorizedKeysLine =
+          if serve.enable && keyDefined then ''command="${wrapped}/bin/praxis node-serve",restrict ${serve.authorizedKey}'' else null;
+      };
+    }
     (lib.mkIf cfg.enable { home.packages = [ wrapped ]; })
+    (lib.mkIf serve.enable {
+      assertions = [
+        { assertion = keyDefined; message = "programs.praxis.nodeServe.authorizedKey must be set (phobos's public key) when nodeServe is enabled."; }
+        { assertion = cfg.node != null; message = "programs.praxis.nodeServe needs programs.praxis.node: node-serve refuses to start without PRAXIS_NODE."; }
+        { assertion = !pkgs.stdenv.hostPlatform.isDarwin; message = "programs.praxis.nodeServe is not for macOS: phobos is the control plane, and its node-serve line is set up elsewhere."; }
+      ];
+    })
   ];
 }
