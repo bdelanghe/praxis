@@ -127,12 +127,12 @@
       "area": "records",
       "must": "One list of runs, newest first, one plain line each, name first: state, dry or apply, where, last log line. It is the source of truth for a run's state and works with a screen reader (plain lines, no tables, no TUI).",
       "runner_today": "runs.sh",
-      "status": "missing",
+      "status": "now",
       "tests": [
-        "recent_done_lists_finished_work_since"
-      ],
-      "praxis_has": "praxis list (waiting jobs), query job-runs (one job, JSON), query recent-done",
-      "gap": "no newest-first list of all runs with state and last log line"
+        "runs_lists_every_run_newest_first_on_plain_lines_name_first",
+        "the_run_list_is_newest_first_one_plain_line_each_name_first",
+        "a_run_whose_process_died_without_an_end_is_marked_stale"
+      ]
     },
     {
       "id": 11,

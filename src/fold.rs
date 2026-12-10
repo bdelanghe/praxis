@@ -1,7 +1,7 @@
 //! Current state and the named queries, derived on read from the journal. Nothing here is stored:
 //! a sitting's state is computed from its steps, so finishing one step can never clear the whole row.
 use crate::journal::Event;
-use crate::model::{Boundary, Job, Run, RunStart, Sitting, State};
+use crate::model::{Boundary, Job, Run, RunStart, RunState, Sitting, State};
 use crate::report::{Assessment, ExecutionReport, Node};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -47,6 +47,28 @@ pub struct StepRow {
     pub hands: bool,
     pub state: State,
     pub link: String,
+}
+
+/// One run in the run list (`praxis runs`): its registration, and its end if it has one.
+#[derive(Serialize, Clone, PartialEq, Debug)]
+pub struct RunRow {
+    /// The job's name, else its id.
+    pub name: String,
+    pub id: String,
+    pub job: String,
+    pub state: RunState,
+    pub dry: bool,
+    /// Where it runs or ran: the node (empty when unknown) and the boundary there.
+    pub node: String,
+    pub boundary: Boundary,
+    pub owner: String,
+    pub pid: Option<u32>,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub exit: Option<i32>,
+    pub log: String,
+    /// Filled by `ops::runs`: the newest line of output, or what its end says.
+    pub last_line: String,
 }
 
 #[derive(Default)]
@@ -237,6 +259,56 @@ impl Snapshot {
     /// praxis.job-runs: run history, oldest first.
     pub fn q_job_runs(&self, job: &str, page: Page) -> Vec<Run> {
         page.apply(self.runs.iter().filter(|r| r.job == job).cloned().collect())
+    }
+
+    /// praxis runs: every run, newest first. Each registered start with its end if it has one, and each recorded
+    /// run without a start (from before runs were registered, or pulled from a node); refusals are left out.
+    pub fn q_runs(&self, page: Page) -> Vec<RunRow> {
+        let label = |job: &str, name: &str| if name.is_empty() { job.to_string() } else { name.to_string() };
+        let mut rows: Vec<RunRow> = self
+            .runs
+            .iter()
+            .filter(|r| !r.is_refusal() && !self.starts.iter().any(|s| s.id == r.id))
+            .map(|r| RunRow {
+                name: label(&r.job, &r.name),
+                id: r.id.clone(),
+                job: r.job.clone(),
+                state: r.end_state(),
+                dry: r.dry,
+                node: self.reports.iter().rev().find(|(_, x)| x.run == r.id).map(|(_, x)| x.node.clone()).unwrap_or_default(),
+                boundary: r.boundary_used,
+                owner: String::new(),
+                pid: None,
+                started_at: r.started_at.clone(),
+                ended_at: Some(r.ended_at.clone()),
+                exit: r.exit,
+                log: String::new(),
+                last_line: String::new(),
+            })
+            .collect();
+        for s in &self.starts {
+            let end = self.run_end(&s.id);
+            rows.push(RunRow {
+                name: label(&s.job, &s.name),
+                id: s.id.clone(),
+                job: s.job.clone(),
+                state: end.map_or(RunState::Running, Run::end_state),
+                dry: s.dry,
+                node: s.node.clone(),
+                boundary: s.boundary,
+                owner: s.owner.clone(),
+                pid: Some(s.pid),
+                started_at: s.started_at.clone(),
+                ended_at: end.map(|r| r.ended_at.clone()),
+                exit: end.and_then(|r| r.exit),
+                log: s.log.clone(),
+                last_line: String::new(),
+            });
+        }
+        // Newest first; runs started in the same second keep the journal's order, newest first.
+        rows.reverse();
+        rows.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        page.apply(rows)
     }
 
     /// praxis.nodes: the latest fact per node, by id.
