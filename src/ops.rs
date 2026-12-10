@@ -299,6 +299,42 @@ pub fn owner_of(env: &BTreeMap<String, String>) -> String {
     ["CHITIN_TITLE", "USER", "LOGNAME"].iter().find_map(|k| env.get(*k).filter(|v| !v.is_empty()).cloned()).unwrap_or_else(|| "unknown".into())
 }
 
+/// The start lock, `<state>/start.lock`: an exclusive flock held from a run's last gate until it is registered
+/// (`run_job`), so the checks that read the record (one live run per name, one heavy job at a time, the job's state)
+/// and the writes that make a run live happen as one step. Released when the returned file is dropped, or when the
+/// process ends. For start-run.sh to be held off too, it must hold the same file (flock) from its `praxis live`
+/// check until its own record is written; that change is in start-run.sh, not here.
+pub fn start_lock(j: &Journal) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let p = j.dir().join("start.lock");
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&p).map_err(|e| anyhow!("open {}: {e}", p.display()))?;
+    f.lock().map_err(|e| anyhow!("lock {}: {e}", p.display()))?;
+    Ok(f)
+}
+
+/// The start ticket a foreground `praxis run --apply` hands the detached run it starts, on that run's stdin (never
+/// in argv or the environment, which other processes can read): the run id, the job and its digest, its boundary,
+/// and a digest of its inputs, as the foreground checked them (`check_start`). The detached run (`praxis __run`)
+/// refuses to run without the ticket that matches (`check_detached_start_ticket`). This is how the foreground
+/// start's checks reach the detached run, which has no terminal of its own.
+pub fn detached_start_ticket(job: &Job, inputs: &BTreeMap<String, String>, run_id: &str) -> String {
+    let inputs = sha256_hex(serde_json::to_string(inputs).unwrap_or_default().as_bytes());
+    serde_json::json!({ "run": run_id, "job": job.id, "digest": job.digest(), "boundary": job.manifest.boundary.as_str(), "inputs": inputs }).to_string()
+}
+
+/// The detached run's side of `detached_start_ticket`: the ticket it was handed must name this run, this job as it
+/// is now, its boundary and these inputs. A run started any other way, or for anything else, is refused.
+pub fn check_detached_start_ticket(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, run_id: &str, ticket: &str) -> Result<()> {
+    let snap = Snapshot::from_events(&j.load()?);
+    let job = snap.job(id).ok_or_else(|| anyhow!("no job {id}"))?;
+    let want: serde_json::Value = serde_json::from_str(&detached_start_ticket(job, inputs, run_id))?;
+    match serde_json::from_str::<serde_json::Value>(ticket.trim()) {
+        Ok(got) if got == want => Ok(()),
+        Ok(_) => bail!("START: run {run_id} was handed a start ticket for another run, job, digest, boundary or inputs; nothing was run"),
+        Err(_) => bail!("START: run {run_id} was not handed a start ticket; a detached run starts only from praxis run --apply in the foreground; nothing was run"),
+    }
+}
+
 /// Where a detached run's output goes while it runs.
 pub fn run_log_path(j: &Journal, run_id: &str) -> PathBuf {
     j.dir().join("runs").join(format!("{run_id}.log"))
@@ -697,10 +733,20 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     // 1. signed? (not used up yet) 2. only then fetch the secrets 3. still signed and runnable? 4. use the signature up 5. run.
     let (job, script, work) = check(j, id, ctx)?;
     let refuse = |e: anyhow::Error| -> Result<RunResult> { Err(record_refusal(j, &job, ctx, e)) };
-    let resolved = match secrets::resolve(&job, ctx.secret_source.as_ref()) {
-        Ok(s) => s,
-        Err(e) => return refuse(e),
+    // A dry run gets no secret: it shows what an apply would do and must not act, so it gets the same empty
+    // placeholders preflight checks with, and never makes 1Password prompt.
+    let resolved: BTreeMap<String, String> = if dry {
+        job.manifest.secrets.iter().map(|s| (s.clone(), String::new())).collect()
+    } else {
+        match secrets::resolve(&job, ctx.secret_source.as_ref()) {
+            Ok(s) => s,
+            Err(e) => return refuse(e),
+        }
     };
+    // From the last gate until the run is registered, one start at a time on this record: the live check per name,
+    // the one-heavy-job limit and the job's state are read and written under one lock, so two starts cannot both
+    // pass (`start_lock`).
+    let hold = start_lock(j)?;
     // Fetching secrets can wait on a 1Password prompt for as long as it is left open. What step 1 saw may no
     // longer hold: the job may have been retired, started elsewhere, or the signature may have expired. Look again
     // at the journal as it is now, and use the approval that passes now.
@@ -714,14 +760,19 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
             return refuse(anyhow!("{}", Refusal::Replay));
         }
         j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: intent.id.clone(), job: id.into() })?;
-        set(j, id, State::Running, "praxis", "run started")?;
     }
-    // Registered as it starts: what, who, where, and the process and log to look at. Its end is the Run below.
+    // Registered as it starts, before the job is set Running: what, who, where, and the process and log to look at.
+    // A crash after this leaves an open start that `mark_stale` ends (and frees the job); a crash before the job is
+    // Running leaves nothing held. Its end is the Run below.
     let rid = ctx.run_id.clone().unwrap_or_else(|| new_id(&format!("run|{id}")));
     let log = run_log_path(j, &rid);
     let log = if log.exists() { log.to_string_lossy().to_string() } else { String::new() };
     let start = RunStart { id: rid.clone(), job: job.id.clone(), name: job.name.clone(), command: start_command(&snap, &job, !dry, &ctx.inputs), owner: owner_of(&ctx.caller_env), dry, node: ctx.node_id.clone(), boundary: job.manifest.boundary, pid: std::process::id(), log, started_at: clock::now_iso() };
-    j.append(&Event::RunStarted { at: clock::now_iso(), start })?;
+    j.append(&Event::RunStarted { at: clock::now_iso(), start: start.clone() })?;
+    if !dry {
+        set(j, id, State::Running, "praxis", "run started")?;
+    }
+    drop(hold);
     let limits = crate::place::limits_here(&snap, &ctx.node_id);
     let outcome = run::execute_with(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()), dry, run_id: Some(rid), secrets: &resolved }, &limits, on_line);
     let outcome = match outcome {
@@ -730,6 +781,8 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
             if !dry {
                 set(j, id, State::Failed, "praxis", &format!("could not run: {e}"))?;
             }
+            // Its start is ended too, so the record shows no live run of it.
+            end_open_run(j, &start, format!("could not run: {e}"), "could not run")?;
             return Err(e);
         }
     };
@@ -1373,6 +1426,65 @@ mod tests {
         assert_eq!(snap.state_of(&job.id), State::Failed, "the job is not left Running for good");
         assert!(snap.run_end("bbbbbbbbbbbb").is_none() && snap.run_end("cccccccccccc").is_none());
         assert!(mark_stale(&w.j, "test-node").unwrap().is_empty(), "marked once");
+    }
+
+    #[test]
+    fn a_run_is_registered_before_its_job_is_set_running() {
+        // A crash between the two must leave an open start that mark_stale ends, never a Running job with no start.
+        let w = world();
+        let job = queue(&w.j, spec(&w, "a", "echo hi")).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
+        let ev = w.j.load().unwrap();
+        let started = ev.iter().position(|e| matches!(e, Event::RunStarted { .. })).expect("registered");
+        let running = ev.iter().position(|e| matches!(e, Event::StateSet { state: State::Running, .. })).expect("set running");
+        assert!(started < running, "RunStarted at {started} must come before Running at {running}");
+    }
+
+    #[test]
+    fn a_start_waits_for_the_start_lock_so_two_starts_cannot_both_pass_the_gate() {
+        let w = world();
+        let job = queue(&w.j, spec(&w, "a", "echo hi")).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        let dir = w.j.dir().to_path_buf();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let j = Journal::open(dir).unwrap();
+            let held = start_lock(&j).unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            let registered_while_held = j.load().unwrap().iter().any(|e| matches!(e, Event::RunStarted { .. }));
+            drop(held);
+            registered_while_held
+        });
+        locked_rx.recv().unwrap();
+        assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
+        assert!(!holder.join().unwrap(), "a start registered itself while another start held the lock");
+    }
+
+    #[test]
+    fn a_dry_run_gets_no_secret_and_holds_its_name_while_it_runs() {
+        let mut w = world();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        w.ctx.secret_source = Box::new(Counting(calls.clone()));
+        let mut s = spec(&w, "needs a token", "echo \"tok=$PRAXIS_SECRET_OP_ITEM\"");
+        s.secrets = vec!["op-item".into()];
+        s.dry_mode = true;
+        let job = queue(&w.j, s).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        w.ctx.apply = false;
+        let mut lines = vec![];
+        let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
+        assert!(r.run.succeeded() && r.run.dry, "{}", r.run.summary);
+        assert_eq!(calls.get(), 0, "a dry run must not fetch a secret");
+        assert_eq!(lines, vec!["tok="], "a dry run sees an empty placeholder");
+        // A dry run still going (its process alive, no end) holds the name: an apply of it waits.
+        let st = RunStart { id: "dddddddddddd".into(), job: job.id.clone(), name: job.name.clone(), command: "praxis run x".into(), owner: "seat-a".into(), dry: true, node: "test-node".into(), boundary: Boundary::Session, pid: std::process::id(), log: String::new(), started_at: clock::now_iso() };
+        w.j.append(&Event::RunStarted { at: clock::now_iso(), start: st }).unwrap();
+        w.ctx.apply = true;
+        let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.contains("is live") && e.contains("dddddddddddd") && e.contains("dry"), "{e}");
+        assert!(!w.j.is_consumed("aabbccddeeff"), "a refused start does not use the signature");
     }
 
     #[test]

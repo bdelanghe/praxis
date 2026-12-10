@@ -3,8 +3,9 @@
 //! - `praxis gh [--write <what> --read-back <check...>] -- <gh args>`: refused with 69, sending nothing: cake has
 //!   no narrow verb for a raw gh call (see below). [`gh_write`] keeps the rule for a write through a cake write
 //!   verb: an error answer is checked against GitHub's real state (the read-back) before it is called a failure.
-//! - Every GitHub call is waited out on GitHub's rate limit: a refused call is logged, waited for a minute and
-//!   tried again, up to 30 times; then it stops with 75 and says the call changed nothing.
+//! - Every GitHub read is waited out on GitHub's rate limit: a refused call is logged, waited for a minute and
+//!   tried again, up to 30 times; then it stops with 75 and says the call changed nothing. A write is sent once:
+//!   its rate-limit refusal is read back like any error, because a verb that makes several calls may have made some.
 //! - `praxis once --what <what> --done-if <check...> -- <command...>`: runs the command only when the check says
 //!   the work is not done yet, so re-running a job that posts or merges is safe.
 //! - `praxis github merged|reviewed|pr-open ...`: the checks for that, read from GitHub through cake.
@@ -163,6 +164,14 @@ fn first_line(b: &[u8]) -> String {
 /// refused it for the shared budget (its 75 is passed on, never waited out), or the rate limit refused the first
 /// try and 30 retries a minute apart. Cake failing to read the rate limit is its own answer, not a refusal to wait.
 pub fn through_cake(w: &mut dyn World, cake_args: &[String], call: &str) -> Option<Answer> {
+    send(w, cake_args, call, true)
+}
+
+/// `through_cake`, where `retry_limited` says whether a rate-limit refusal is waited out and sent again. A write is not:
+/// one write verb can make several GitHub calls (create, then labels; merge, then delete the branch), and the limit
+/// may refuse a later one after earlier ones took effect, so sending it again could act twice. A write's rate-limit
+/// refusal is returned as its answer, and `gh_write` reads GitHub's state back instead.
+fn send(w: &mut dyn World, cake_args: &[String], call: &str, retry_limited: bool) -> Option<Answer> {
     if let Err(why) = w.count_call() {
         say(w, &format!("{call} refused: {why}; nothing was sent to GitHub"));
         return None;
@@ -193,7 +202,7 @@ pub fn through_cake(w: &mut dyn World, cake_args: &[String], call: &str) -> Opti
             say(w, &format!("{call} refused by cake for the shared hourly GitHub budget; nothing was sent to GitHub"));
             return None;
         }
-        if a.code == 0 || unread || !rate_limited(&a.stderr) {
+        if a.code == 0 || unread || !rate_limited(&a.stderr) || !retry_limited {
             return Some(a);
         }
         if retry >= GH_RETRIES {
@@ -264,12 +273,13 @@ pub fn check(w: &mut dyn World, argv: &[String]) -> Verdict {
 
 /// A write through a cake write verb (`cake_args`, e.g. `land ...`). A write GitHub answered with an error may
 /// still have happened (cake 10e: 243 merged despite an error), so before it is called failed, `read_back` reads
-/// GitHub's real state. Status: 0 done (at once, or after all), 1 failed (the state shows it not done), 2 unknown
-/// (the state could not be read), 75 when nothing reached GitHub (the rate limit refused every try, or cake or
-/// the loop guard refused it: nothing changed, so nothing is read back).
+/// GitHub's real state. A write is sent once: a rate-limit refusal is such an error too (the verb may have made
+/// some of its calls before the limit refused one), so it is read back, never sent again. Status: 0 done (at once,
+/// or after all), 1 failed (the state shows it not done), 2 unknown (the state could not be read), 75 when nothing
+/// reached GitHub (cake or the loop guard refused it: nothing changed, so nothing is read back).
 pub fn gh_write(w: &mut dyn World, what: &str, read_back: &[String], cake_args: &[String]) -> i32 {
     let call = format!("cake {}", cake_verb(cake_args));
-    let Some(a) = through_cake(w, cake_args, &call) else {
+    let Some(a) = send(w, cake_args, &call, false) else {
         say(w, &format!("{what}: not written; nothing reached GitHub, so nothing was changed"));
         return GAVE_UP;
     };
@@ -795,11 +805,17 @@ mod tests {
     }
 
     #[test]
-    fn a_write_the_rate_limit_always_refused_changed_nothing_and_is_not_read_back() {
-        let mut w = Fake::with(vec![limited(); 31]);
-        assert_eq!(gh_write(&mut w, "merge o/r#7", &read_back(), &merge()), GAVE_UP);
-        assert!(w.calls.iter().all(|c| c.starts_with("cake land ")), "no read-back: a refused call did nothing");
-        assert!(w.log().ends_with("praxis: merge o/r#7: not written; nothing reached GitHub, so nothing was changed\n"), "{}", w.log());
+    fn a_write_the_rate_limit_refused_is_read_back_and_never_sent_again() {
+        // `cake land` merged, then the limit refused its branch delete: sending it again could act twice.
+        let mut w = Fake::with(vec![limited(), ans(0, "", "praxis: o/r#7 is merged\n")]);
+        assert_eq!(gh_write(&mut w, "merge o/r#7", &read_back(), &merge()), 0);
+        assert_eq!(w.calls, vec!["cake land --github-repo o/r --prs 7 --apply", "is-merged o/r 7"], "sent once, then the state is read");
+        assert!(w.sleeps.is_empty(), "a write does not wait out the limit to send again");
+        assert!(w.log().ends_with("praxis: merge o/r#7: done after all: GitHub's state shows it despite the error\n"), "{}", w.log());
+        // the state shows it not done: failed, and still sent once
+        let mut w = Fake::with(vec![limited(), ans(1, "", "")]);
+        assert_eq!(gh_write(&mut w, "merge o/r#7", &read_back(), &merge()), 1);
+        assert_eq!(w.calls.iter().filter(|c| c.starts_with("cake land ")).count(), 1);
     }
 
     #[test]

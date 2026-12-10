@@ -180,6 +180,48 @@ fn an_apply_starts_detached_returns_at_once_with_one_line_and_outlives_its_calle
 }
 
 #[test]
+fn an_apply_says_started_only_once_the_run_has_passed_its_own_checks() {
+    // review M5: the detached run resolves secrets and gates again; a refusal there must reach the caller, not "started".
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    let marker = t.path().join("ran");
+    let id = queue_signed(t.path(), "tidy/secret", &format!("echo x > '{}'\n", marker.display()), &["--secret", "op-item"]);
+    // PRAXIS_NO_SECRETS (cmd): this node has no secret source, which only the detached run finds out
+    let o = praxis(t.path(), &["run", "tidy/secret", "--apply", "--no-report"]);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("started"), "{}", text(&o));
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(err.contains("did not start") && err.contains("no secret source"), "{err}");
+    assert_eq!(state(t.path(), &id), "waiting");
+    assert!(!marker.exists());
+}
+
+#[test]
+fn a_detached_run_without_its_foreground_start_ticket_runs_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    let marker = t.path().join("ran");
+    let id = queue_signed(t.path(), "tidy/ticket", &format!("echo x > '{}'\n", marker.display()), &[]);
+    // no ticket on stdin, then a ticket for another run id
+    let none = cmd(t.path()).args(["__run", &id, "--run-id", "0123456789ab", "--apply", "--no-report"]).stdin(Stdio::null()).output().unwrap();
+    assert!(!none.status.success() && text(&none).contains("was not handed a start ticket"), "{}", text(&none));
+    let mut c = cmd(t.path()).args(["__run", &id, "--run-id", "0123456789ab", "--apply", "--no-report"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    {
+        use std::io::Write;
+        let forged = format!("{{\"run\":\"ba9876543210\",\"job\":\"{id}\",\"digest\":\"x\",\"boundary\":\"session\",\"inputs\":\"x\"}}");
+        c.stdin.take().unwrap().write_all(forged.as_bytes()).unwrap();
+    }
+    let other = c.wait_with_output().unwrap();
+    assert!(!other.status.success() && text(&other).contains("start ticket for another run"), "{}", text(&other));
+    assert!(!marker.exists(), "the job ran without its ticket");
+    assert_eq!(state(t.path(), &id), "waiting");
+    // the foreground start hands it the ticket, and it runs
+    assert!(praxis(t.path(), &["run", "tidy/ticket", "--apply", "--no-report"]).status.success());
+    assert_eq!(wait_for_end(t.path(), &id), "done");
+    assert!(marker.exists());
+}
+
+#[test]
 fn a_dry_run_of_a_job_without_a_dry_mode_runs_nothing_and_still_prints_the_apply_line() {
     let t = tempfile::tempdir().unwrap();
     name_spec(t.path());
