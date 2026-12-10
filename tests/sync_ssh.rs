@@ -75,7 +75,20 @@ fn a_job_placed_on_orthrus_runs_there_under_its_own_approval_and_the_result_come
     fs::write(chitin.join("aabbccddeeff.json"), approval.to_string()).unwrap();
     let ran = praxis(&home, &orthrus, "orthrus", &run_env, &["run", &id, "--apply", "--no-report"]);
     assert!(ran.status.success(), "{}", text(&ran));
-    assert!(text(&ran).contains("hello-orthrus"), "{}", text(&ran));
+    assert!(text(&ran).starts_with("started ship/it, run "), "{}", text(&ran));
+    // the run is detached: wait for it to end, then read its output
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let s = praxis(&home, &orthrus, "orthrus", &[], &["show", &id, "--json"]);
+        let st = serde_json::from_slice::<serde_json::Value>(&s.stdout).unwrap()["state"].as_str().unwrap_or("").to_string();
+        if st == "done" || st == "failed" || std::time::Instant::now() > until {
+            assert_eq!(st, "done", "{}", text(&s));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let log = praxis(&home, &orthrus, "orthrus", &[], &["log", &id]);
+    assert!(text(&log).contains("hello-orthrus"), "{}", text(&log));
 
     // 4. the result comes home
     let s2 = praxis(&home, &phobos, "phobos", &[("PRAXIS_SSH", &ssh_s)], &["sync-node", "orthrus", "--no-report"]);

@@ -1,7 +1,9 @@
 //! `praxis run` through the real binary: dry unless --apply, and a dry run's last line is the one that applies it.
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_praxis");
 
@@ -75,8 +77,77 @@ fn run_is_dry_by_default_and_its_last_line_applies_it() {
     args.push("--no-report");
     let applied = praxis(t.path(), &args);
     assert!(applied.status.success(), "{}", text(&applied));
-    assert!(String::from_utf8_lossy(&applied.stdout).contains("mode=apply"), "{}", text(&applied));
-    assert_eq!(state(t.path(), &id), "done");
+    assert_eq!(wait_for_end(t.path(), &id), "done");
+    let log = praxis(t.path(), &["log", "tidy/dry"]);
+    assert!(String::from_utf8_lossy(&log.stdout).contains("mode=apply"), "{}", text(&log));
+}
+
+/// The state once the job's run has ended (done or failed), waiting up to 20 s for a detached run.
+fn wait_for_end(home: &Path, id: &str) -> String {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let s = state(home, id);
+        if s == "done" || s == "failed" || Instant::now() > until {
+            return s;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The real sleep, from this test's PATH (a nix build has no /bin/sleep).
+fn real_sleep() -> String {
+    let found = std::env::var("PATH").unwrap_or_default().split(':').map(|d| Path::new(d).join("sleep")).find(|p| p.is_file());
+    found.map_or("/bin/sleep".into(), |p| p.to_string_lossy().to_string())
+}
+
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+#[test]
+fn an_apply_starts_detached_returns_at_once_with_one_line_and_outlives_its_caller() {
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    let marker = t.path().join("finished");
+    let id = queue_signed(t.path(), "tidy/slow", &format!("'{}' 2\necho slow-done\necho x > '{}'\n", real_sleep(), marker.display()), &[]);
+
+    // The caller runs in a process group of its own, which stands for its tab or terminal.
+    let began = Instant::now();
+    let child = Command::new(BIN)
+        .args(["run", "tidy/slow", "--apply", "--no-report"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", t.path())
+        .env("PRAXIS_STATE", t.path().join("state"))
+        .env("PRAXIS_CHITIN_JOBS", t.path().join("chitin-jobs"))
+        .env("PRAXIS_INTERPRETER", "/bin/sh")
+        .env("PRAXIS_NO_SECRETS", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = child.id() as i32;
+    let out = child.wait_with_output().unwrap();
+    let took = began.elapsed();
+    assert!(out.status.success(), "{}", text(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(stdout.lines().count(), 1, "one line: {stdout}");
+    assert!(stdout.starts_with("started tidy/slow, run ") && stdout.contains("apply") && stdout.contains(".log") && stdout.contains("check:"), "{stdout}");
+    assert!(took < Duration::from_secs(1), "the start took {took:?}; the job itself sleeps 2 s");
+    assert_ne!(state(t.path(), &id), "done", "the start did not wait for the run");
+
+    // Close the caller: everything left in its process group gets a hangup, then a kill.
+    // SAFETY: kill(2) takes plain integers and touches no memory of ours.
+    unsafe {
+        kill(-group, 1);
+        kill(-group, 9);
+    }
+    assert_eq!(wait_for_end(t.path(), &id), "done", "the run outlived its caller");
+    assert!(marker.exists());
+    let rid = stdout.split("run ").nth(1).unwrap().split(',').next().unwrap();
+    let log = fs::read_to_string(t.path().join("state/runs").join(format!("{rid}.log"))).unwrap();
+    assert!(log.contains("slow-done"), "the run's output is in its log: {log}");
 }
 
 #[test]

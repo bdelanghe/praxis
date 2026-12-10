@@ -41,6 +41,8 @@ pub struct RunRequest<'a> {
     pub approval: Option<String>,
     /// A dry run: the job gets `PRAXIS_MODE=dry` instead of `apply`, and the Run says so.
     pub dry: bool,
+    /// The run's id when a start already gave one out (`praxis run` prints it before the run begins); else new.
+    pub run_id: Option<String>,
     /// Resolved secrets, item name -> value, for exactly the items the manifest names (see `secrets`).
     pub secrets: &'a BTreeMap<String, String>,
 }
@@ -271,7 +273,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     }
     let started_at = clock::now_iso();
     let started = Instant::now();
-    let rid = sha256_hex(format!("{}|{}|{}", job.id, started_at, std::process::id()).as_bytes())[..12].to_string();
+    let rid = req.run_id.clone().unwrap_or_else(|| sha256_hex(format!("{}|{}|{}", job.id, started_at, std::process::id()).as_bytes())[..12].to_string());
 
     let script_path = req.work_dir.join(format!("praxis-{}-{}.sh", job.id, std::process::id()));
     if !remote {
@@ -514,12 +516,12 @@ mod tests {
     fn go(t: &tempfile::TempDir, job: &Job, bytes: &[u8], caller: &BTreeMap<String, String>, inputs: &BTreeMap<String, String>) -> Result<Outcome> {
         let work = t.path().join("work");
         fs::create_dir_all(&work).unwrap();
-        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs, work_dir: &work, interpreter: "/bin/sh", approval: None, dry: false, secrets: &BTreeMap::new() }, &mut |_, _| {})
+        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs, work_dir: &work, interpreter: "/bin/sh", approval: None, dry: false, run_id: None, secrets: &BTreeMap::new() }, &mut |_, _| {})
     }
     fn go_with_secrets(t: &tempfile::TempDir, job: &Job, bytes: &[u8], caller: &BTreeMap<String, String>, secrets: &BTreeMap<String, String>) -> Result<Outcome> {
         let work = t.path().join("work");
         fs::create_dir_all(&work).unwrap();
-        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, dry: false, secrets }, &mut |_, _| {})
+        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, dry: false, run_id: None, secrets }, &mut |_, _| {})
     }
 
     #[test]
@@ -566,7 +568,7 @@ mod tests {
         let (t, job, bytes, caller) = setup("true", &[]);
         let work = t.path().join("work");
         fs::create_dir_all(&work).unwrap();
-        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/no/such/interpreter", approval: None, dry: false, secrets: &BTreeMap::new() }, &mut |_, _| {}).unwrap();
+        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/no/such/interpreter", approval: None, dry: false, run_id: None, secrets: &BTreeMap::new() }, &mut |_, _| {}).unwrap();
         assert_eq!((o.report.run.as_str(), o.report.sampled), (o.run.id.as_str(), false));
     }
 
@@ -597,7 +599,7 @@ mod tests {
         let (t, job, bytes, caller) = setup("true", &[]);
         let work = t.path().join("work");
         fs::create_dir_all(&work).unwrap();
-        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/no/such/interpreter", approval: None, dry: false, secrets: &BTreeMap::new() }, &mut |_, _| {}).unwrap();
+        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/no/such/interpreter", approval: None, dry: false, run_id: None, secrets: &BTreeMap::new() }, &mut |_, _| {}).unwrap();
         assert!(o.run.spawn_error.is_some() && o.run.exit.is_none() && !o.run.succeeded());
         assert!(o.run.summary.contains("/no/such/interpreter") && o.run.summary.contains("PATH was"));
     }
@@ -640,7 +642,7 @@ mod tests {
         fs::create_dir_all(&work).unwrap();
         let inputs: BTreeMap<String, String> = [("WHO".to_string(), "bobby".to_string())].into();
         let secrets: BTreeMap<String, String> = [("op-item".to_string(), "s3cret value".to_string())].into();
-        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs: &inputs, work_dir: &work, interpreter: "/bin/sh", approval: None, dry: false, secrets: &secrets }, &mut |_, _| {}).unwrap()
+        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs: &inputs, work_dir: &work, interpreter: "/bin/sh", approval: None, dry: false, run_id: None, secrets: &secrets }, &mut |_, _| {}).unwrap()
     }
 
     fn check_remote(o: &Outcome, t: &tempfile::TempDir, boundary: Boundary) {
@@ -798,7 +800,7 @@ mod tests {
         fs::create_dir_all(&work).unwrap();
         let mut streamed = 0u64;
         let mut last = String::new();
-        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, dry: false, secrets: &BTreeMap::new() }, &mut |_, l| {
+        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, dry: false, run_id: None, secrets: &BTreeMap::new() }, &mut |_, l| {
             streamed += 1;
             last = l.to_string();
         })
@@ -934,7 +936,7 @@ mod tests {
         let work = t.path().join("work");
         fs::create_dir_all(&work).unwrap();
         for dry in [true, false] {
-            let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, dry, secrets: &BTreeMap::new() }, &mut |_, _| {}).unwrap();
+            let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, dry, run_id: None, secrets: &BTreeMap::new() }, &mut |_, _| {}).unwrap();
             let want = if dry { "mode=dry" } else { "mode=apply" };
             assert!(String::from_utf8_lossy(&o.log).contains(want), "{}", String::from_utf8_lossy(&o.log));
             assert_eq!(o.run.dry, dry);
@@ -947,7 +949,7 @@ mod tests {
         let work = t.path().join("work");
         fs::create_dir_all(&work).unwrap();
         let mut seen = vec![];
-        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: Some("ap1".into()), dry: false, secrets: &BTreeMap::new() }, &mut |s, l| seen.push(format!("{s}:{l}"))).unwrap();
+        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: Some("ap1".into()), dry: false, run_id: None, secrets: &BTreeMap::new() }, &mut |s, l| seen.push(format!("{s}:{l}"))).unwrap();
         seen.sort();
         assert_eq!(seen, vec!["err:two", "out:no newline", "out:one"]);
         assert_eq!(o.log.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count(), 3);
