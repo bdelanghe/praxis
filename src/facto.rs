@@ -150,6 +150,8 @@ pub fn payload(events: &[Event]) -> Value {
                 b.vertex(&aid, "Approval", obj(vec![("approval_id", json!(approval)), ("consumed_at", json!(at))]));
                 b.edge(&aid, "approved_job", &format!("job:{job}"), at);
             }
+            // The start is this node's bookkeeping for the run list; the Run vertex comes with its end.
+            Event::RunStarted { .. } => {}
         }
     }
     // Edges may only join vertices in the batch.

@@ -113,15 +113,14 @@
       "area": "records",
       "must": "Every run is registered: name, job, command, owner, pid or placement, log, start, and an end state of done, stopped, killed or stale; a run that died without writing its end is marked stale.",
       "runner_today": "~/.local/state/runs/*.json, runs.sh",
-      "status": "missing",
+      "status": "now",
       "tests": [
-        "queue_then_sign_then_run_records_the_whole_story",
-        "a_spawn_failure_is_a_run_with_a_reason",
+        "every_run_is_registered_with_what_who_where_and_its_end",
+        "a_run_whose_process_died_without_an_end_is_marked_stale",
+        "a_run_ends_done_stopped_killed_or_stale",
         "a_timeout_kills_and_says_so",
         "a_stop_signal_to_praxis_kills_the_job_and_ends_the_run"
-      ],
-      "praxis_has": "a run record at the end with times, exit, signal, log digest and approval; a stopped or timed-out run is recorded with its signal; the job is marked running at start; the name comes with PR 21",
-      "gap": "no pid, owner or placement on the record, no stale end, and a praxis that dies hard leaves the job running forever"
+      ]
     },
     {
       "id": 10,

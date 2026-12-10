@@ -2,7 +2,7 @@
 //! ledger. Everything in it is a fact; current state is folded from it (`fold`). Facto is the projection
 //! (`facto`), so a job queued while facto is down is not lost.
 use crate::digest::sha256_hex;
-use crate::model::{Job, Run, Sitting, State};
+use crate::model::{Job, Run, RunStart, Sitting, State};
 use crate::report::{ExecutionReport, Node};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,8 @@ pub enum Event {
     StateSet { at: String, target: String, state: State, by: String, reason: String },
     RunRecorded { at: String, run: Run },
     ApprovalConsumed { at: String, approval: String, job: String },
+    /// A run is starting (who, what, where, which process and log). Its end is the RunRecorded with its id.
+    RunStarted { at: String, start: RunStart },
 }
 
 pub struct Journal {
