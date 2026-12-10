@@ -16,7 +16,8 @@ const USAGE: &str = "usage:
   praxis show <id|name> [--json]               the review: script, boundary, effect, undo, state
   praxis run <id|name> [--apply] [--input NAME=value]... [--no-report]
         dry by default: the job gets PRAXIS_MODE=dry, runs only if it declared --dry-mode, changes nothing,
-        and the last line printed is the one that applies it; --apply does it (PRAXIS_MODE=apply)
+        and the last line printed is the one that applies it; --apply does it (PRAXIS_MODE=apply), detached:
+        it returns at once with one line (name, run id, log, how to check) and outlives the terminal
   praxis log <id|name>                         the last run's output (for a name: its latest run, any version)
         a name (fleet:job-name/1, e.g. land/home) means its open job, else its latest version
   praxis live <name>                           is a run of <name> live, praxis's or start-run's? 0 and one line: yes; 1: no; 2: cannot tell
@@ -109,6 +110,7 @@ fn ctx(inputs: BTreeMap<String, String>, report: bool, apply: bool) -> Result<Ru
         interpreter: std::env::var("PRAXIS_INTERPRETER").unwrap_or_else(|_| praxis::run::DEFAULT_INTERPRETER.into()),
         report,
         apply,
+        run_id: None,
     })
 }
 
@@ -119,6 +121,41 @@ fn kv(s: &str) -> Result<(String, String)> {
 fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
     println!("{}", serde_json::to_string(v)?);
     Ok(())
+}
+
+extern "C" {
+    fn setsid() -> i32;
+}
+
+/// Starts the run of job `id` as `praxis __run` in a session of its own and returns the one line that says so.
+/// A new session has no controlling terminal, so closing the tab, terminal or session that started it sends it
+/// no hangup, and it is in no process group of the caller's. Its output goes to `<state>/runs/<run id>.log`.
+fn start_detached(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, report: bool) -> Result<String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
+    let rid = ops::new_id(&format!("run|{id}"));
+    let dir = j.dir().join("runs");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let log = dir.join(format!("{rid}.log"));
+    let out = std::fs::OpenOptions::new().create_new(true).append(true).mode(0o600).open(&log).with_context(|| format!("create {}", log.display()))?;
+    let mut c = std::process::Command::new(std::env::current_exe()?);
+    c.args(["__run", id, "--run-id", rid.as_str(), "--apply"]);
+    if !report {
+        c.arg("--no-report");
+    }
+    for (k, v) in inputs {
+        c.arg("--input").arg(format!("{k}={v}"));
+    }
+    c.stdin(std::process::Stdio::null()).stdout(out.try_clone()?).stderr(out);
+    // SAFETY: setsid(2) is async-signal-safe and touches no memory of ours; it runs in the child before exec.
+    unsafe {
+        c.pre_exec(|| if setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    c.spawn().context("start the run")?;
+    let snap = Snapshot::from_events(&j.load()?);
+    let label = snap.job(id).map(|x| if x.name.is_empty() { x.id.clone() } else { x.name.clone() }).unwrap_or_else(|| id.to_string());
+    Ok(format!("started {label}, run {rid}, apply; log {}; check: tail {}", log.display(), log.display()))
 }
 
 fn main() {
@@ -193,7 +230,8 @@ fn real_main() -> Result<()> {
                 listing(sha)?;
             }
         }
-        "run" => {
+        // `__run` is the detached run itself, started by `run --apply` (see `start_detached`); not for people.
+        "run" | "__run" => {
             let id = a.first().ok_or_else(|| anyhow!("run <id>"))?.clone();
             let mut inputs = BTreeMap::new();
             for s in opts(&mut a, "--input")? {
@@ -204,15 +242,30 @@ fn real_main() -> Result<()> {
             // Dry by default: without --apply the job runs with PRAXIS_MODE=dry (only if it declared a dry mode) and
             // nothing is used up or moved; the last line printed is the one that applies it.
             let apply = flag(&mut a, "--apply");
+            let run_id = opt(&mut a, "--run-id")?;
             let j = journal()?;
             let id = job_id(&j, &id)?;
+            let mut c = ctx(inputs.clone(), report, apply)?;
+            if cmd == "run" && apply {
+                // An apply starts detached and returns at once with one line. Refusals still come back here first.
+                ops::check_start(&j, &id, &c)?;
+                println!("{}", start_detached(&j, &id, &inputs, report)?);
+                return Ok(());
+            }
+            if cmd == "__run" {
+                let rid = run_id.ok_or_else(|| anyhow!("__run needs --run-id"))?;
+                if rid.len() != 12 || !rid.chars().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()) {
+                    bail!("run id {rid:?} is not 12 lowercase hex characters");
+                }
+                c.run_id = Some(rid);
+            }
             // Writes here never panic: after a hangup or a closed pipe (`praxis run x | head`) println! would panic on the
             // failed write, and the run would never be recorded, leaving the job Running. A lost line is the lesser harm.
             use std::io::Write;
             let say = |err: bool, line: &str| {
                 let _ = if err { writeln!(std::io::stderr().lock(), "{line}") } else { writeln!(std::io::stdout().lock(), "{line}") };
             };
-            let r = ops::run_job(&j, &id, &ctx(inputs, report, apply)?, &mut |stream, line| say(stream == "err", line))?;
+            let r = ops::run_job(&j, &id, &c, &mut |stream, line| say(stream == "err", line))?;
             say(true, &format!("== {}", r.run.summary));
             if let Some(line) = &r.apply_line {
                 say(false, "dry run: nothing was applied. To apply:");

@@ -245,6 +245,8 @@ pub struct RunCtx {
     pub node_id: String,
     /// `--apply`: do the job's effect. Without it the run is dry (see `run_job`).
     pub apply: bool,
+    /// The id a detached start already printed (`praxis run`); the run records under it.
+    pub run_id: Option<String>,
     /// start-run.sh's run records (crate::live::runs_dir): the gate refuses a name one of them is running.
     pub runs_dir: PathBuf,
 }
@@ -368,7 +370,22 @@ pub fn check_placement(job: &Job, node_id: &str) -> Result<()> {
     }
 }
 
-pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str, &str)) -> Result<RunResult> {
+/// A refusal is a fact too, so "why did nothing happen" has an answer in the record.
+fn record_refusal(j: &Journal, job: &Job, e: anyhow::Error) -> anyhow::Error {
+    match j.append(&Event::RunRecorded { at: clock::now_iso(), run: refused_run(job, &e.to_string()) }) {
+        Ok(()) => e,
+        Err(w) => w,
+    }
+}
+
+/// What a run checks before anything is used up: placement, the script, preflight, dry mode, and a signature
+/// (`gate`, whose refusal is recorded). `praxis run` asks this before it starts the detached run, so a refusal
+/// is answered at once; the run itself checks again (`run_job`).
+pub fn check_start(j: &Journal, id: &str, ctx: &RunCtx) -> Result<()> {
+    check(j, id, ctx).map(|_| ())
+}
+
+fn check(j: &Journal, id: &str, ctx: &RunCtx) -> Result<(Job, Vec<u8>, PathBuf)> {
     let snap = Snapshot::from_events(&j.load()?);
     let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {id}"))?;
     check_placement(&job, &ctx.node_id)?;
@@ -382,24 +399,26 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     let placeholders: BTreeMap<String, String> = job.manifest.secrets.iter().map(|s| (s.clone(), String::new())).collect();
     let mode = ctx.mode();
     let dry = mode == Mode::Dry;
-    run::preflight(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: None, dry, secrets: &placeholders })?;
+    run::preflight(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: None, dry, run_id: None, secrets: &placeholders })?;
     // Dry by default: a script that has not declared it honors PRAXIS_MODE=dry is not run dry at all, because
     // nothing then says it would change nothing.
     if dry && !job.manifest.dry_mode {
         bail!("job {id} declares no dry mode (queue --dry-mode), so a dry run would not be safe and its script was not run. Read it (praxis show {id}), then apply:\n{}", apply_line(&snap, &job, &ctx.inputs));
     }
-    let refuse = |e: anyhow::Error| -> Result<RunResult> {
-        // A refusal is a fact too, so "why did nothing happen" has an answer in the record.
-        j.append(&Event::RunRecorded { at: clock::now_iso(), run: refused_run(&job, &e.to_string()) })?;
-        Err(e)
-    };
-    // 1. signed? (not used up yet) 2. only then fetch the secrets 3. still signed and runnable? 4. use the signature up 5. run.
     // A dry run needs a signature that covers it too (the script still runs), but never uses one up, moves the
     // job's state or advances its sitting: the apply that follows is the run.
-    let (job, _) = match gate(j, &snap, id, ctx, false, mode) {
-        Ok(x) => x,
-        Err(e) => return refuse(e),
-    };
+    match gate(j, &snap, id, ctx, false, mode) {
+        Ok((job, _)) => Ok((job, script, work)),
+        Err(e) => Err(record_refusal(j, &job, e)),
+    }
+}
+
+pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str, &str)) -> Result<RunResult> {
+    let mode = ctx.mode();
+    let dry = mode == Mode::Dry;
+    // 1. signed? (not used up yet) 2. only then fetch the secrets 3. still signed and runnable? 4. use the signature up 5. run.
+    let (job, script, work) = check(j, id, ctx)?;
+    let refuse = |e: anyhow::Error| -> Result<RunResult> { Err(record_refusal(j, &job, e)) };
     let resolved = match secrets::resolve(&job, ctx.secret_source.as_ref()) {
         Ok(s) => s,
         Err(e) => return refuse(e),
@@ -419,7 +438,7 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
         j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: intent.id.clone(), job: id.into() })?;
         set(j, id, State::Running, "praxis", "run started")?;
     }
-    let outcome = run::execute(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()), dry, secrets: &resolved }, on_line);
+    let outcome = run::execute(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()), dry, run_id: ctx.run_id.clone(), secrets: &resolved }, on_line);
     let outcome = match outcome {
         Ok(o) => o,
         Err(e) => {
@@ -484,7 +503,7 @@ mod tests {
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
         let chitin = t.path().join("chitin-jobs");
         fs::create_dir_all(&chitin).unwrap();
-        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), runs_dir: t.path().join("runs"), secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())), apply: true };
+        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())), apply: true, run_id: None, runs_dir: t.path().join("runs") };
         let j = Journal::open(t.path().join("praxis")).unwrap();
         World { bin: bin.to_string_lossy().into(), _t: t, j, ctx, chitin }
     }
@@ -962,6 +981,23 @@ mod tests {
         assert!(lines.is_empty());
         assert!(!w.j.is_consumed("aabbccddeeff"));
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&job.id), State::Waiting);
+    }
+
+    #[test]
+    fn a_start_is_checked_at_once_and_the_run_keeps_the_id_it_was_given() {
+        let mut w = world();
+        let job = queue(&w.j, spec(&w, "a", "echo hi")).unwrap();
+        let e = check_start(&w.j, &job.id, &w.ctx).unwrap_err().to_string();
+        assert!(e.starts_with("NOT-APPROVED"), "{e}");
+        assert!(Snapshot::from_events(&w.j.load().unwrap()).q_job_runs(&job.id, crate::fold::Page::first())[0].is_refusal(), "the refusal is on the record");
+        sign(&w, &job, "aabbccddeeff");
+        check_start(&w.j, &job.id, &w.ctx).unwrap();
+        assert!(!w.j.is_consumed("aabbccddeeff"), "checking a start uses nothing up");
+        assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&job.id), State::Waiting);
+        w.ctx.run_id = Some("0123456789ab".into());
+        let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap();
+        assert_eq!(r.run.id, "0123456789ab", "the run records under the id its start printed");
+        assert!(Snapshot::from_events(&w.j.load().unwrap()).q_job_runs(&job.id, crate::fold::Page::first()).iter().any(|x| x.id == "0123456789ab"));
     }
 
     #[test]

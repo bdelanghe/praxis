@@ -60,12 +60,12 @@
       "area": "starting",
       "must": "A start returns within a second with one line (name, run id, log, how to check), and the run is detached: closing the tab, terminal or session does not end it.",
       "runner_today": "start-run.sh, setsid",
-      "status": "missing",
+      "status": "now",
       "tests": [
+        "an_apply_starts_detached_returns_at_once_with_one_line_and_outlives_its_caller",
+        "a_start_is_checked_at_once_and_the_run_keeps_the_id_it_was_given",
         "output_streams_while_it_runs_and_is_logged_as_ndjson"
-      ],
-      "praxis_has": "praxis run streams output and records the log",
-      "gap": "praxis run is in the foreground and ends with its caller; no detached start"
+      ]
     },
     {
       "id": 6,
