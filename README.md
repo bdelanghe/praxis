@@ -28,3 +28,23 @@ The cypher in `queries/` has not been run against a live facto.
 ## What Praxis must be able to do
 
 `requirements/must-do.json` is Bobby's list (2026-12-10) of what Praxis must do before it replaces the runner (start-run.sh, runs.sh). Each item is `now`, `pr` or `missing`, and `tests/must_do.rs` holds every claim to evidence: a `now` item names the tests that show it, a `pr` item links its pull request, and a `missing` item says what is missing. Praxis is done when every item is `now`.
+
+## Use from a flake
+
+Add `praxis.url = "github:bdelanghe/praxis";` to your inputs (with `inputs.nixpkgs.follows = "nixpkgs";`), import
+`praxis.homeManagerModules.default` (also `homeModules.default`) into home-manager, and turn it on:
+
+```nix
+programs.praxis = {
+  enable = true;
+  node = "orthrus";         # PRAXIS_NODE
+  noSecrets = true;         # PRAXIS_NO_SECRETS=1
+  tools.chitin = "/Users/me/.local/bin/chitin";  # PRAXIS_CHITIN
+};
+```
+
+The module installs praxis and nothing else: no daemon, unit, activation step or secret. Each setting is a variable praxis
+already reads (`stateDir`, `jobNameSpec`, `chitinJobsDir`, `node`, `opVault`, `noSecrets`, `interpreter`, `factoUrl`,
+`tools.<name>`); an unset one keeps praxis's own default. The variables go into a wrapper around `bin/praxis`, not session
+variables, so launchd agents, ssh forced commands and jobs see them too; a caller's own value still wins for one run.
+`checks.<system>.module` evaluates the module and runs the wrapper.
