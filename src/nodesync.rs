@@ -221,9 +221,9 @@ pub struct PullOutcome {
 }
 
 impl PullOutcome {
-    /// Runs this pull brought in, for reporting to the asker.
+    /// Runs this pull brought in, for reporting to the asker. A dry run is not one: it applied nothing.
     pub fn finished_runs(&self) -> Vec<&Run> {
-        self.added.iter().filter_map(|e| if let Event::RunRecorded { run, .. } = e { Some(run) } else { None }).filter(|r| !r.is_refusal()).collect()
+        self.added.iter().filter_map(|e| if let Event::RunRecorded { run, .. } = e { Some(run) } else { None }).filter(|r| !r.is_refusal() && !r.dry).collect()
     }
 }
 
@@ -567,7 +567,7 @@ mod tests {
 
     /// Fake what runs on the node: it ran the job, recorded the run, a report and the approval it used.
     fn orthrus_ran(w: &World, job_id: &str, ok: bool) -> String {
-        let run = Run { id: "abcdefabcdef".into(), job: job_id.into(), name: String::new(), started_at: "2026-11-07T10:00:00Z".into(), ended_at: "2026-11-07T10:00:05Z".into(), exit: Some(if ok { 0 } else { 3 }), signal: None, spawn_error: None, boundary_used: Boundary::Session, env_digest: "e".into(), output_digest: w.orthrus.put_blob(b"{\"stream\":\"out\",\"line\":\"hi\"}\n").unwrap(), output_bytes: 30, approval: Some("ap1".into()), summary: "exit 0; 1 lines of output".into() };
+        let run = Run { id: "abcdefabcdef".into(), job: job_id.into(), name: String::new(), started_at: "2026-11-07T10:00:00Z".into(), ended_at: "2026-11-07T10:00:05Z".into(), exit: Some(if ok { 0 } else { 3 }), signal: None, spawn_error: None, boundary_used: Boundary::Session, env_digest: "e".into(), output_digest: w.orthrus.put_blob(b"{\"stream\":\"out\",\"line\":\"hi\"}\n").unwrap(), output_bytes: 30, approval: Some("ap1".into()), summary: "exit 0; 1 lines of output".into(), dry: false };
         let rep = crate::report::build_report(&run.id, &crate::report::Timing { wall_s: 5.0, lines: 1, ..Default::default() }, None, None);
         let mut rep = rep;
         rep.node = "orthrus".into();
@@ -608,7 +608,7 @@ mod tests {
         let job = queue(&w.phobos, spec("job", "echo", Some("orthrus"))).unwrap();
         sync_node(&w.phobos, "orthrus", &local(&w, true, false)).unwrap();
         let now = "2026-11-07T10:00:00Z".to_string();
-        let refusal = Run { id: "111111111111".into(), job: job.id.clone(), name: job.name.clone(), started_at: now.clone(), ended_at: now.clone(), exit: None, signal: None, spawn_error: None, boundary_used: Boundary::Session, env_digest: String::new(), output_digest: crate::digest::sha256_hex(b""), output_bytes: 0, approval: None, summary: "refused: NOT-APPROVED: nothing signed for this job; approve it first".into() };
+        let refusal = Run { id: "111111111111".into(), job: job.id.clone(), name: job.name.clone(), started_at: now.clone(), ended_at: now.clone(), exit: None, signal: None, spawn_error: None, boundary_used: Boundary::Session, env_digest: String::new(), output_digest: crate::digest::sha256_hex(b""), output_bytes: 0, approval: None, summary: "refused: NOT-APPROVED: nothing signed for this job; approve it first".into(), dry: false };
         assert!(refusal.is_refusal());
         w.orthrus.append(&Event::RunRecorded { at: now, run: refusal }).unwrap();
         orthrus_ran(&w, &job.id, true);
@@ -670,7 +670,7 @@ mod tests {
         // from the node: a blob nothing refers to, and a run (with its log) for a job that was never placed there
         let before = stored(&w.phobos);
         let log = b"{\"stream\":\"out\",\"line\":\"x\"}\n";
-        let run = Run { id: "abcdefabcdef".into(), job: "ffffffffffff".into(), name: String::new(), started_at: "t".into(), ended_at: "t".into(), exit: Some(0), signal: None, spawn_error: None, boundary_used: Boundary::Session, env_digest: "e".into(), output_digest: sha256_hex(log), output_bytes: log.len() as u64, approval: None, summary: "exit 0".into() };
+        let run = Run { id: "abcdefabcdef".into(), job: "ffffffffffff".into(), name: String::new(), started_at: "t".into(), ended_at: "t".into(), exit: Some(0), signal: None, spawn_error: None, boundary_used: Boundary::Session, env_digest: "e".into(), output_digest: sha256_hex(log), output_bytes: log.len() as u64, approval: None, summary: "exit 0".into(), dry: false };
         let o = accept_pull(&w.phobos, &[blob(b"more filler"), blob(log), Line::Event { event: Event::RunRecorded { at: "t".into(), run } }], "orthrus").unwrap();
         assert!(o.added.is_empty() && o.rejected.len() == 1, "{:?}", o.rejected);
         assert_eq!(stored(&w.phobos), before, "a node cannot fill the control plane's blob store");

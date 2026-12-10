@@ -163,6 +163,35 @@ pub struct Manifest {
     /// signature. None = it runs where it was queued and is never pushed anywhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs_on: Option<String>,
+    /// The script honors `PRAXIS_MODE=dry`: run that way it changes nothing and says what an apply would do.
+    /// Signed like the rest. Without it a dry run does not run the script at all (`ops::run_job`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_mode: bool,
+}
+
+/// What a run is for: `Dry` changes nothing, `Apply` does the job's effect. `praxis run` is dry unless
+/// `--apply` is given, and the signed text says which mode Bobby signed (`approval::intent_text_for`).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Dry,
+    Apply,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Dry => "dry",
+            Mode::Apply => "apply",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Mode> {
+        match s {
+            "dry" => Some(Mode::Dry),
+            "apply" => Some(Mode::Apply),
+            _ => None,
+        }
+    }
 }
 
 /// A plain instance, host or node name: no leading dash, no shell or option syntax.
@@ -388,6 +417,9 @@ pub struct Run {
     pub approval: Option<String>,
     /// Never empty: says what happened even when the job printed nothing.
     pub summary: String,
+    /// A dry run (`PRAXIS_MODE=dry`): it changed nothing, used no signature and moved no job state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry: bool,
 }
 
 impl Run {
@@ -425,7 +457,20 @@ mod tests {
             requires: None,
             data: None,
             runs_on: None,
+            dry_mode: false,
         }
+    }
+
+    #[test]
+    fn a_dry_mode_is_signed_and_a_job_without_one_digests_as_before() {
+        let mk = |m: Manifest| Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: Some("aa".into()), hands: None, manifest: m, sitting: None, supersedes: None, name: "claim/test".into() };
+        let before = canonical_digest(&json!({ "v": 1, "kind": "claim", "title": "t", "why": "w", "asker": "a", "script_sha256": "aa", "hands": null, "manifest": manifest(), "name": "claim/test" }));
+        assert_eq!(mk(manifest()).digest(), before, "signatures on jobs queued before dry mode still hold");
+        assert!(!serde_json::to_string(&manifest()).unwrap().contains("dry_mode"));
+        let mut dry = manifest();
+        dry.dry_mode = true;
+        assert_ne!(mk(dry).digest(), before, "declaring a dry mode is part of what is signed");
+        assert_eq!((Mode::parse("dry"), Mode::parse("apply"), Mode::parse("x")), (Some(Mode::Dry), Some(Mode::Apply), None));
     }
 
     #[test]

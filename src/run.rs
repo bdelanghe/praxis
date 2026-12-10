@@ -39,6 +39,8 @@ pub struct RunRequest<'a> {
     pub work_dir: &'a Path,
     pub interpreter: &'a str,
     pub approval: Option<String>,
+    /// A dry run: the job gets `PRAXIS_MODE=dry` instead of `apply`, and the Run says so.
+    pub dry: bool,
     /// Resolved secrets, item name -> value, for exactly the items the manifest names (see `secrets`).
     pub secrets: &'a BTreeMap<String, String>,
 }
@@ -242,6 +244,9 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     let job = req.job;
     let m = &job.manifest;
     let mut env = build_env(m, req.caller_env, req.inputs);
+    // Every job is told which run this is. A manifest cannot set it: vars starting PRAXIS_ are refused.
+    let mode = if req.dry { "dry" } else { "apply" };
+    env.insert("PRAXIS_MODE".to_string(), mode.to_string());
     let sandboxed = m.boundary == Boundary::Sandbox;
     let remote = matches!(m.boundary, Boundary::Vm | Boundary::Remote);
     // A sandboxed job gets its own tmp dir (the only writable place besides its declared mounts).
@@ -333,7 +338,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
             let spawn_fail_report = report::build_report(&rid, &Timing { wall_s: started.elapsed().as_secs_f64(), queue_wait_s: queue_wait_s(job), ..Default::default() }, None, None);
             let what = if remote { "the launcher (limactl or ssh)" } else { req.interpreter };
             let summary = format!("could not start {what} for job {}: {e} (PATH was {})", job.id, env.get("PATH").map_or("", String::as_str));
-            return Ok(Outcome { run: Run { id: rid, job: job.id.clone(), name: job.name.clone(), started_at, ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: Some(e.to_string()), boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: 0, approval: req.approval.clone(), summary }, log, report: spawn_fail_report });
+            return Ok(Outcome { run: Run { id: rid, job: job.id.clone(), name: job.name.clone(), started_at, ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: Some(e.to_string()), boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: 0, approval: req.approval.clone(), summary, dry: req.dry }, log, report: spawn_fail_report });
         }
     };
     watch.child = Some(child.id());
@@ -480,7 +485,7 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     } else {
         format!("exit {}; {lines} lines of output{nothing}", exit.unwrap_or(-1))
     };
-    Ok(Outcome { run: Run { id: rid, job: job.id.clone(), name: job.name.clone(), started_at, ended_at: clock::now_iso(), exit, signal, spawn_error: None, boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: log.len() as u64, approval: req.approval.clone(), summary }, log, report: run_report })
+    Ok(Outcome { run: Run { id: rid, job: job.id.clone(), name: job.name.clone(), started_at, ended_at: clock::now_iso(), exit, signal, spawn_error: None, boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: log.len() as u64, approval: req.approval.clone(), summary, dry: req.dry }, log, report: run_report })
 }
 
 #[cfg(test)]
@@ -500,7 +505,7 @@ mod tests {
             fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let m = Manifest { boundary: Boundary::Session, reason: Some("test".into()), flake: None, path: vec![bin.to_string_lossy().into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None, runs_on: None };
+        let m = Manifest { boundary: Boundary::Session, reason: Some("test".into()), flake: None, path: vec![bin.to_string_lossy().into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None, runs_on: None, dry_mode: false };
         let bytes = script.as_bytes().to_vec();
         let job = Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "seat-a".into(), kind: "legacy-script".into(), created_at: "x".into(), script_sha256: Some(sha256_hex(&bytes)), hands: None, manifest: m, sitting: None, supersedes: None, name: "legacy/test".into() };
         let caller: BTreeMap<String, String> = [("HOME", t.path().to_str().unwrap()), ("USER", "u"), ("PATH", "")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
@@ -509,12 +514,12 @@ mod tests {
     fn go(t: &tempfile::TempDir, job: &Job, bytes: &[u8], caller: &BTreeMap<String, String>, inputs: &BTreeMap<String, String>) -> Result<Outcome> {
         let work = t.path().join("work");
         fs::create_dir_all(&work).unwrap();
-        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs, work_dir: &work, interpreter: "/bin/sh", approval: None, secrets: &BTreeMap::new() }, &mut |_, _| {})
+        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs, work_dir: &work, interpreter: "/bin/sh", approval: None, dry: false, secrets: &BTreeMap::new() }, &mut |_, _| {})
     }
     fn go_with_secrets(t: &tempfile::TempDir, job: &Job, bytes: &[u8], caller: &BTreeMap<String, String>, secrets: &BTreeMap<String, String>) -> Result<Outcome> {
         let work = t.path().join("work");
         fs::create_dir_all(&work).unwrap();
-        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, secrets }, &mut |_, _| {})
+        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, dry: false, secrets }, &mut |_, _| {})
     }
 
     #[test]
@@ -561,7 +566,7 @@ mod tests {
         let (t, job, bytes, caller) = setup("true", &[]);
         let work = t.path().join("work");
         fs::create_dir_all(&work).unwrap();
-        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/no/such/interpreter", approval: None, secrets: &BTreeMap::new() }, &mut |_, _| {}).unwrap();
+        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/no/such/interpreter", approval: None, dry: false, secrets: &BTreeMap::new() }, &mut |_, _| {}).unwrap();
         assert_eq!((o.report.run.as_str(), o.report.sampled), (o.run.id.as_str(), false));
     }
 
@@ -581,7 +586,10 @@ mod tests {
         let log = String::from_utf8_lossy(&o.log).to_string();
         let exe = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
         assert!(log.contains(&format!("bin={}\"", exe.to_string_lossy())), "{log}");
-        assert_eq!(o.run.env_digest, env_digest(&build_env(&job.manifest, &caller, &BTreeMap::new())), "the binary's path is not part of the environment's digest");
+        // The digest covers what the job was given (PRAXIS_MODE included), never the binary's path.
+        let mut given = build_env(&job.manifest, &caller, &BTreeMap::new());
+        given.insert("PRAXIS_MODE".to_string(), "apply".to_string());
+        assert_eq!(o.run.env_digest, env_digest(&given), "the binary's path is not part of the environment's digest");
     }
 
     #[test]
@@ -589,7 +597,7 @@ mod tests {
         let (t, job, bytes, caller) = setup("true", &[]);
         let work = t.path().join("work");
         fs::create_dir_all(&work).unwrap();
-        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/no/such/interpreter", approval: None, secrets: &BTreeMap::new() }, &mut |_, _| {}).unwrap();
+        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/no/such/interpreter", approval: None, dry: false, secrets: &BTreeMap::new() }, &mut |_, _| {}).unwrap();
         assert!(o.run.spawn_error.is_some() && o.run.exit.is_none() && !o.run.succeeded());
         assert!(o.run.summary.contains("/no/such/interpreter") && o.run.summary.contains("PATH was"));
     }
@@ -632,7 +640,7 @@ mod tests {
         fs::create_dir_all(&work).unwrap();
         let inputs: BTreeMap<String, String> = [("WHO".to_string(), "bobby".to_string())].into();
         let secrets: BTreeMap<String, String> = [("op-item".to_string(), "s3cret value".to_string())].into();
-        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs: &inputs, work_dir: &work, interpreter: "/bin/sh", approval: None, secrets: &secrets }, &mut |_, _| {}).unwrap()
+        execute(&RunRequest { job, script: bytes, caller_env: caller, inputs: &inputs, work_dir: &work, interpreter: "/bin/sh", approval: None, dry: false, secrets: &secrets }, &mut |_, _| {}).unwrap()
     }
 
     fn check_remote(o: &Outcome, t: &tempfile::TempDir, boundary: Boundary) {
@@ -790,7 +798,7 @@ mod tests {
         fs::create_dir_all(&work).unwrap();
         let mut streamed = 0u64;
         let mut last = String::new();
-        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, secrets: &BTreeMap::new() }, &mut |_, l| {
+        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, dry: false, secrets: &BTreeMap::new() }, &mut |_, l| {
             streamed += 1;
             last = l.to_string();
         })
@@ -921,12 +929,25 @@ mod tests {
     }
 
     #[test]
+    fn the_job_is_told_whether_it_is_a_dry_run() {
+        let (t, job, bytes, caller) = setup("echo \"mode=$PRAXIS_MODE\"", &[]);
+        let work = t.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        for dry in [true, false] {
+            let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, dry, secrets: &BTreeMap::new() }, &mut |_, _| {}).unwrap();
+            let want = if dry { "mode=dry" } else { "mode=apply" };
+            assert!(String::from_utf8_lossy(&o.log).contains(want), "{}", String::from_utf8_lossy(&o.log));
+            assert_eq!(o.run.dry, dry);
+        }
+    }
+
+    #[test]
     fn output_streams_while_it_runs_and_is_logged_as_ndjson() {
         let (t, job, bytes, caller) = setup("echo one; echo two >&2; printf 'no newline'", &[]);
         let work = t.path().join("work");
         fs::create_dir_all(&work).unwrap();
         let mut seen = vec![];
-        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: Some("ap1".into()), secrets: &BTreeMap::new() }, &mut |s, l| seen.push(format!("{s}:{l}"))).unwrap();
+        let o = execute(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: Some("ap1".into()), dry: false, secrets: &BTreeMap::new() }, &mut |s, l| seen.push(format!("{s}:{l}"))).unwrap();
         seen.sort();
         assert_eq!(seen, vec!["err:two", "out:no newline", "out:one"]);
         assert_eq!(o.log.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count(), 3);

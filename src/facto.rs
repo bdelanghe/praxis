@@ -236,7 +236,7 @@ mod tests {
     fn sample() -> Vec<Event> {
         let a = job("a00000000001", "2026-11-07T10:00:00Z", Some(("s00000000001", 0)), false);
         let b = job("a00000000002", "2026-11-07T10:00:00Z", Some(("s00000000001", 1)), true);
-        let run = Run { id: "r00000000001".into(), job: "a00000000001".into(), name: "job-a00000000001".into(), started_at: "2026-11-07T10:01:00Z".into(), ended_at: "2026-11-07T10:01:05Z".into(), exit: Some(0), signal: None, spawn_error: None, boundary_used: Boundary::None, env_digest: "e".into(), output_digest: "o".into(), output_bytes: 10, approval: Some("ap1".into()), summary: "exit 0; 1 lines of output".into() };
+        let run = Run { id: "r00000000001".into(), job: "a00000000001".into(), name: "job-a00000000001".into(), started_at: "2026-11-07T10:01:00Z".into(), ended_at: "2026-11-07T10:01:05Z".into(), exit: Some(0), signal: None, spawn_error: None, boundary_used: Boundary::None, env_digest: "e".into(), output_digest: "o".into(), output_bytes: 10, approval: Some("ap1".into()), summary: "exit 0; 1 lines of output".into(), dry: false };
         vec![
             Event::SittingQueued { at: "2026-11-07T10:00:00Z".into(), sitting: Sitting { id: "s00000000001".into(), title: "claim".into(), asker: "seat-a".into(), created_at: "2026-11-07T10:00:00Z".into() } },
             Event::JobQueued { at: a.created_at.clone(), job: a },

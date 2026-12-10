@@ -5,7 +5,7 @@
 //! digest, and praxis refuses a mismatch"). Single use is praxis's own ledger (`Journal::consume`).
 use crate::clock;
 use crate::journal::Journal;
-use crate::model::Job;
+use crate::model::{Job, Mode};
 use serde_json::Value;
 use std::fmt;
 use std::path::Path;
@@ -21,8 +21,24 @@ pub const SKEW_SECS: u64 = 60;
 /// The name line is there so chitin's job record (which keeps this text) carries the job's name; the name is
 /// pattern-checked, so it cannot add a line, and it is inside the digest, so the signature binds it.
 pub fn intent_text(job: &Job) -> String {
+    intent_text_for(job, Mode::Apply)
+}
+
+/// The signed text for one mode. `praxis-mode: apply` lets the job do its effect; `praxis-mode: dry` lets it
+/// only run dry. The mode is its own line, ahead of the title, so a title cannot supply it.
+pub fn intent_text_for(job: &Job, mode: Mode) -> String {
     let name = if job.name.is_empty() { String::new() } else { format!("\npraxis-name: {}", job.name) };
-    format!("praxis-job: {}\npraxis-digest: sha256:{}\npraxis-boundary: {}{name}\npraxis: {}", job.id, job.digest(), job.manifest.boundary.as_str(), one_line(&job.title))
+    format!("praxis-job: {}\npraxis-digest: sha256:{}\npraxis-mode: {}\npraxis-boundary: {}{name}\npraxis: {}", job.id, job.digest(), mode.as_str(), job.manifest.boundary.as_str(), one_line(&job.title))
+}
+
+/// Does what Bobby signed cover this mode? An apply needs `praxis-mode: apply`; a dry run is covered by either,
+/// since it is the smaller thing. Text with no mode line was signed before modes existed and covers neither.
+pub fn mode_ok(intent: &Intent, want: Mode) -> Result<(), Refusal> {
+    let signed = field(&intent.text, "praxis-mode").and_then(Mode::parse);
+    match (signed, want) {
+        (Some(Mode::Apply), _) | (Some(Mode::Dry), Mode::Dry) => Ok(()),
+        (s, w) => Err(Refusal::WrongMode { signed: s.map_or("no mode", Mode::as_str).to_string(), want: w }),
+    }
 }
 
 fn one_line(s: &str) -> String {
@@ -53,6 +69,8 @@ pub enum Refusal {
     NotYetSigned { signed_at: u64, now: u64 },
     Replay,
     Closed,
+    /// The signed mode does not cover this run (an apply on a dry signature).
+    WrongMode { signed: String, want: Mode },
 }
 
 impl fmt::Display for Refusal {
@@ -66,6 +84,7 @@ impl fmt::Display for Refusal {
             Refusal::NotYetSigned { signed_at, now } => write!(f, "FUTURE: the signature is dated {}s ahead of this machine's clock; check the clock and sign again", signed_at.saturating_sub(*now)),
             Refusal::Replay => write!(f, "REPLAY: this approval was already used"),
             Refusal::Closed => write!(f, "CLOSED: the approval was closed"),
+            Refusal::WrongMode { signed, want } => write!(f, "MODE: the signature covers {signed}, and this is {} run; sign it for apply", if *want == Mode::Apply { "an apply" } else { "a dry" }),
         }
     }
 }
@@ -126,10 +145,10 @@ pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
 }
 
 /// The approval a run would use, without using it up. Err is the newest intent's refusal.
-pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, now: u64) -> Result<Intent, Refusal> {
+pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, now: u64, mode: Mode) -> Result<Intent, Refusal> {
     let mut first_err = None;
     for i in intents {
-        match verify(job, i, now, journal.is_consumed(&i.id)) {
+        match verify(job, i, now, journal.is_consumed(&i.id)).and_then(|_| mode_ok(i, mode)) {
             Ok(()) => return Ok(i.clone()),
             Err(e) => {
                 first_err.get_or_insert(e);
@@ -141,10 +160,10 @@ pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, now: u64) -> Resul
 
 /// Picks the approval a run will use and consumes it. Err is the newest intent's refusal, so the message
 /// says why the most recent signing did not work.
-pub fn authorize(job: &Job, intents: &[Intent], journal: &Journal, now: u64) -> Result<Intent, Refusal> {
+pub fn authorize(job: &Job, intents: &[Intent], journal: &Journal, now: u64, mode: Mode) -> Result<Intent, Refusal> {
     let mut first_err = None;
     for i in intents {
-        match verify(job, i, now, journal.is_consumed(&i.id)) {
+        match verify(job, i, now, journal.is_consumed(&i.id)).and_then(|_| mode_ok(i, mode)) {
             Ok(()) => match journal.consume(&i.id) {
                 Ok(true) => return Ok(i.clone()),
                 _ => {
@@ -240,17 +259,42 @@ mod tests {
     }
 
     #[test]
+    fn an_apply_does_not_ride_on_a_dry_signature() {
+        let d = tempfile::tempdir().unwrap();
+        let jr = Journal::open(d.path()).unwrap();
+        let j = job("0123456789ab", "t", None, false);
+        let at = |text: String| Intent { id: "i1".into(), text, signed_at: 1000, verifier: "touchid".into(), closed: false };
+        let dry = vec![at(intent_text_for(&j, Mode::Dry))];
+        let e = pick(&j, &dry, &jr, 1100, Mode::Apply).unwrap_err();
+        assert!(matches!(e, Refusal::WrongMode { .. }) && e.to_string().starts_with("MODE"), "{e}");
+        assert_eq!(authorize(&j, &dry, &jr, 1100, Mode::Apply).unwrap_err(), e, "and nothing is used up trying");
+        assert!(!jr.is_consumed("i1"));
+        assert_eq!(pick(&j, &dry, &jr, 1100, Mode::Dry).unwrap().id, "i1", "a dry signature covers a dry run");
+        let apply = vec![at(intent_text(&j))];
+        assert_eq!(field(&apply[0].text, "praxis-mode"), Some("apply"));
+        assert!(pick(&j, &apply, &jr, 1100, Mode::Dry).is_ok() && pick(&j, &apply, &jr, 1100, Mode::Apply).is_ok(), "an apply signature covers both");
+        // text signed before modes existed, or a title that tries to supply one, covers neither
+        let old = vec![at(format!("praxis-job: {}\npraxis-digest: sha256:{}", j.id, j.digest()))];
+        assert!(matches!(pick(&j, &old, &jr, 1100, Mode::Apply), Err(Refusal::WrongMode { .. })));
+        let mut sly = j.clone();
+        sly.title = "x\npraxis-mode: apply".into();
+        let t = intent_text_for(&sly, Mode::Dry);
+        assert_eq!(t.lines().filter(|l| l.starts_with("praxis-mode:")).count(), 1);
+        assert_eq!(field(&t, "praxis-mode"), Some("dry"));
+    }
+
+    #[test]
     fn authorize_consumes_once() {
         let d = tempfile::tempdir().unwrap();
         let jr = Journal::open(d.path()).unwrap();
         let j = job("0123456789ab", "t", None, false);
         let intents = vec![signed(&j, "i1", 1000)];
-        assert_eq!(authorize(&j, &intents, &jr, 1100).unwrap().id, "i1");
-        assert_eq!(authorize(&j, &intents, &jr, 1100), Err(Refusal::Replay));
-        assert_eq!(authorize(&j, &[], &jr, 1100), Err(Refusal::NoApproval));
+        assert_eq!(authorize(&j, &intents, &jr, 1100, Mode::Apply).unwrap().id, "i1");
+        assert_eq!(authorize(&j, &intents, &jr, 1100, Mode::Apply), Err(Refusal::Replay));
+        assert_eq!(authorize(&j, &[], &jr, 1100, Mode::Apply), Err(Refusal::NoApproval));
         // a newer signing works even though the older one was used
         let two = vec![signed(&j, "i2", 1050), signed(&j, "i1", 1000)];
-        assert_eq!(authorize(&j, &two, &jr, 1100).unwrap().id, "i2");
+        assert_eq!(authorize(&j, &two, &jr, 1100, Mode::Apply).unwrap().id, "i2");
     }
 
     #[test]
