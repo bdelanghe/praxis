@@ -1,5 +1,5 @@
-//! Spawn a job and record what happened. Backends: `session`/`none` (local), `sandbox` (sandbox-exec).
-//! `vm` and `remote` are refused, never quietly run looser (PLAN slice f is not built yet).
+//! Spawn a job and record what happened. Backends: `session`/`none` (local), `sandbox` (sandbox-exec;
+//! refused where it cannot run, never quietly run looser), `vm` and `remote` (the launcher `remote::plan` builds).
 use crate::clock;
 use crate::digest::sha256_hex;
 use crate::env::{build_env, env_digest};
