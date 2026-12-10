@@ -239,6 +239,8 @@ pub struct RunCtx {
     pub secret_source: Box<dyn SecretSource>,
     /// This machine's node id, recorded on every execution report.
     pub node_id: String,
+    /// start-run.sh's run records (crate::live::runs_dir): the gate refuses a name one of them is running.
+    pub runs_dir: PathBuf,
 }
 
 fn os_version() -> String {
@@ -292,13 +294,13 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool) 
         State::Running => bail!("job {id} is already running"),
         State::Waiting | State::Failed | State::AwaitingHands => {}
     }
-    // fleet:job-name/1: one live run per name, and no start of either while two open jobs share it
-    // (a sync from another node can bring a second one in; queue alone never makes one).
+    // fleet:job-name/1: one live run per name, Praxis's or start-run.sh's (crate::live, the check both ask), and no
+    // start of either while two open jobs share it (a sync from another node can bring a second one in; queue alone never makes one).
     if !job.name.is_empty() {
-        let others: Vec<&Job> = snap.open_named(&job.name).into_iter().filter(|o| o.id != job.id).collect();
-        if let Some(live) = others.iter().find(|o| snap.state_of(&o.id) == State::Running) {
-            bail!("a run of {} is live (job {}); one live run per name", job.name, live.id);
+        if let Some(why) = crate::live::check(snap, &ctx.runs_dir, &job.name, &job.id) {
+            bail!("{why}");
         }
+        let others: Vec<&Job> = snap.open_named(&job.name).into_iter().filter(|o| o.id != job.id).collect();
         if !others.is_empty() {
             bail!("job name {} is held by {} open jobs ({}, {}); retire all but one", job.name, others.len() + 1, job.id, others.iter().map(|o| o.id.as_str()).collect::<Vec<_>>().join(", "));
         }
@@ -431,7 +433,7 @@ mod tests {
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
         let chitin = t.path().join("chitin-jobs");
         fs::create_dir_all(&chitin).unwrap();
-        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())) };
+        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), runs_dir: t.path().join("runs"), secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())) };
         let j = Journal::open(t.path().join("praxis")).unwrap();
         World { bin: bin.to_string_lossy().into(), _t: t, j, ctx, chitin }
     }
@@ -598,6 +600,24 @@ mod tests {
         assert!(e.contains("is live") && e.contains(&theirs.id), "{e}");
         assert!(!w.j.is_consumed("aabbccddeeff"), "a refused start does not use the signature");
         set(&w.j, &theirs.id, State::Done, "praxis", "exit 0").unwrap();
+        assert!(run_job(&w.j, &mine.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
+    }
+
+    #[test]
+    fn the_run_gate_refuses_a_name_start_run_is_running() {
+        let w = world();
+        let mut s = spec(&w, "here", "echo here");
+        s.name = "land/home".into();
+        let mine = queue(&w.j, s).unwrap();
+        sign(&w, &mine, "aabbccddeef0");
+        // start-run.sh is running land/home: its record says so and its pid is alive
+        let c = crate::live::tests::waiting_child();
+        crate::live::tests::record(&w.ctx.runs_dir, "20261210T120000Z-land-home", serde_json::json!({"name": "land/home", "kind": "LAND-home", "pid": c.id(), "state": "running"}));
+        let e = run_job(&w.j, &mine.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.contains("is live") && e.contains("start-run run 20261210T120000Z-land-home"), "{e}");
+        assert!(!w.j.is_consumed("aabbccddeef0"), "a refused start does not use the signature");
+        // the shell run ends without writing its end (its record still says running): it is stale, not live
+        crate::live::tests::end(c);
         assert!(run_job(&w.j, &mine.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
     }
 

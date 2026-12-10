@@ -225,10 +225,16 @@
       "area": "moving",
       "must": "Until then, start-run.sh and Praxis refuse each other's duplicates: one spec and one live-run check.",
       "runner_today": "job-name.sh",
-      "status": "missing",
-      "tests": [],
-      "praxis_has": "PR 21 reads the same spec file",
-      "gap": "Praxis checks only its own journal and start-run only ~/.local/state/runs; neither sees the other's live runs"
+      "status": "pr",
+      "tests": [
+        "a_running_start_run_record_with_a_live_pid_holds_its_name",
+        "a_record_without_a_name_is_named_by_its_fresh_sidecar_else_its_kind",
+        "the_run_gate_refuses_a_name_start_run_is_running",
+        "praxis_live_answers_start_run_for_praxis_runs_and_start_run_runs"
+      ],
+      "pr": "https://github.com/bdelanghe/praxis/pull/23",
+      "praxis_has": "PR 21 reads the same spec file; PR 23 has one live-run check (Praxis's journal and start-run's records) that the run gate refuses on and `praxis live <name>` answers",
+      "gap": "start-run.sh asks `praxis live` only once fleet-decisions/PATCH-start-run-praxis-live-check-2026-12-10.patch is applied; that half is outside this repo"
     }
   ]
 }

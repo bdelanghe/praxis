@@ -1,4 +1,4 @@
-//! praxis: list | show <id> | run <id> | log <id> | queue | sitting | retire | resume | sync-node | node-serve | node
+//! praxis: list | show <id> | run <id> | live <name> | log <id> | queue | sitting | retire | resume | sync-node | node-serve | node
 //! | query | sync | import-fleet-run
 //! list, show, queue, node and sync-node take --json; query always prints JSON. Nothing here reads the caller's PATH.
 use anyhow::{anyhow, bail, Context, Result};
@@ -17,6 +17,7 @@ const USAGE: &str = "usage:
   praxis run <id|name> [--input NAME=value]... [--no-report]
   praxis log <id|name>                         the last run's output (for a name: its latest run, any version)
         a name (fleet:job-name/1, e.g. land/home) means its open job, else its latest version
+  praxis live <name>                           is a run of <name> live, praxis's or start-run's? 0 and one line: yes; 1: no; 2: cannot tell
   praxis queue --name NAME --title T --why W --asker SEAT --kind K --effect E (--undo T | --undo-script FILE)
         [--boundary session|none|sandbox|vm|remote] [--target LIMA_INSTANCE|[USER@]HOST] [--runs-on anywhere|NODE] [--reason R] [--flake REF] [--path DIR]... [--var K=V]...
         [--network] [--mount ro:/p|rw:/p]... [--secret ITEM]... [--input NAME:word|digits|text]...
@@ -35,7 +36,7 @@ const USAGE: &str = "usage:
   praxis sync [--facto URL]                    project the journal into facto (graph praxis)
   praxis import-fleet-run [DIR]                read fleet-run's pending jobs (again is a no-op per script)
         show, run and log also take the fleet-run name of an imported job
-env: PRAXIS_JOB_NAME_SPEC (the shared fleet:job-name/1 spec; default ~/.local/state/fleet-decisions/job-name.spec.json), PRAXIS_NODE (this machine's node id, recorded on reports), PRAXIS_STATE (default ~/.local/state/praxis), PRAXIS_CHITIN_JOBS (default ~/.local/state/chitin/jobs), FACTO_URL, PRAXIS_CHITIN";
+env: PRAXIS_JOB_NAME_SPEC (the shared fleet:job-name/1 spec; default ~/.local/state/fleet-decisions/job-name.spec.json), PRAXIS_NODE (this machine's node id, recorded on reports), PRAXIS_STATE (default ~/.local/state/praxis), RUNS_DIR (start-run.sh's run records; default ~/.local/state/runs), PRAXIS_CHITIN_JOBS (default ~/.local/state/chitin/jobs), FACTO_URL, PRAXIS_CHITIN";
 
 fn opt(a: &mut Vec<String>, name: &str) -> Result<Option<String>> {
     match a.iter().position(|x| x == name) {
@@ -99,6 +100,7 @@ fn ctx(inputs: BTreeMap<String, String>, report: bool) -> Result<RunCtx> {
         secret_source,
         node_id: std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into()),
         chitin_jobs_dir: std::env::var("PRAXIS_CHITIN_JOBS").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(&home).join(".local/state/chitin/jobs")),
+        runs_dir: praxis::live::runs_dir(&home),
         home,
         caller_env: caller_env(),
         inputs,
@@ -208,6 +210,22 @@ fn real_main() -> Result<()> {
             }
             if !r.run.succeeded() {
                 std::process::exit(r.run.exit.filter(|c| *c != 0).unwrap_or(1));
+            }
+        }
+        "live" => {
+            // For start-run.sh, which asks before it starts: 0 and one line when live, 1 when not, 2 when praxis cannot tell.
+            let answer = (|| -> Result<Option<String>> {
+                let name = a.first().ok_or_else(|| anyhow!("live <name>"))?;
+                let snap = Snapshot::from_events(&journal()?.load()?);
+                Ok(praxis::live::check(&snap, &praxis::live::runs_dir(&home()?), name, ""))
+            })();
+            match answer {
+                Ok(Some(line)) => println!("{line}"),
+                Ok(None) => std::process::exit(1),
+                Err(e) => {
+                    eprintln!("praxis: {e:#}");
+                    std::process::exit(2);
+                }
             }
         }
         "log" => {
