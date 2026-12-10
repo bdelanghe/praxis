@@ -7,18 +7,26 @@ use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_praxis");
 
-fn praxis(home: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
-        .args(args)
-        .env_clear()
+/// praxis with a clean environment: only what it needs, all under `home`.
+fn cmd(home: &Path) -> Command {
+    let mut c = Command::new(BIN);
+    c.env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", home)
         .env("PRAXIS_STATE", home.join("state"))
         .env("PRAXIS_CHITIN_JOBS", home.join("chitin-jobs"))
         .env("PRAXIS_INTERPRETER", "/bin/sh")
-        .env("PRAXIS_NO_SECRETS", "1")
-        .output()
-        .unwrap()
+        .env("PRAXIS_NO_SECRETS", "1");
+    c
+}
+
+fn praxis(home: &Path, args: &[&str]) -> Output {
+    cmd(home).args(args).output().unwrap()
+}
+
+/// praxis as seat `seat` (CHITIN_TITLE), which is who owns the runs it starts.
+fn praxis_as(home: &Path, seat: &str, args: &[&str]) -> Output {
+    cmd(home).args(args).env("CHITIN_TITLE", seat).output().unwrap()
 }
 
 /// The job-name spec where praxis looks by default ($HOME/.local/state/fleet-decisions). Written by the test with
@@ -135,15 +143,8 @@ fn an_apply_starts_detached_returns_at_once_with_one_line_and_outlives_its_calle
 
     // The caller runs in a process group of its own, which stands for its tab or terminal.
     let began = Instant::now();
-    let child = Command::new(BIN)
+    let child = cmd(t.path())
         .args(["run", "tidy/slow", "--apply", "--no-report"])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", t.path())
-        .env("PRAXIS_STATE", t.path().join("state"))
-        .env("PRAXIS_CHITIN_JOBS", t.path().join("chitin-jobs"))
-        .env("PRAXIS_INTERPRETER", "/bin/sh")
-        .env("PRAXIS_NO_SECRETS", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
@@ -185,4 +186,76 @@ fn a_dry_run_of_a_job_without_a_dry_mode_runs_nothing_and_still_prints_the_apply
     assert_eq!(err.trim_end().lines().last(), Some("praxis run tidy/plain --apply"), "{err}");
     assert!(!marker.exists(), "the script ran on a dry run");
     assert_eq!(state(t.path(), &id), "waiting");
+}
+
+/// The first line of `praxis runs` once it contains `want`, waiting up to 20 s.
+fn wait_for_newest(home: &Path, want: &str) -> String {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let o = praxis(home, &["runs"]);
+        let first = String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").to_string();
+        if first.contains(want) || Instant::now() > until {
+            return first;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn only_its_owner_may_stop_a_run_and_a_stop_ends_its_whole_process_group() {
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    let late = t.path().join("late");
+    // The writer runs in the background, in the job's process group: ending only the shell would leave it running.
+    let script = format!("('{}' 3; echo x > '{}') &\necho began\nwait\n", real_sleep(), late.display());
+    let id = queue_signed(t.path(), "tidy/stop", &script, &[]);
+    let started = praxis_as(t.path(), "seat-a", &["run", "tidy/stop", "--apply", "--no-report"]);
+    assert!(started.status.success(), "{}", text(&started));
+    let first = wait_for_newest(t.path(), "last line: began");
+    assert!(first.starts_with("tidy/stop: running, apply"), "{first}");
+
+    let refused = praxis_as(t.path(), "seat-b", &["stop", "tidy/stop"]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(text(&refused).contains("only its owner may stop run") && text(&refused).contains("seat-a started it, and you are seat-b"), "{}", text(&refused));
+    assert!(wait_for_newest(t.path(), "").starts_with("tidy/stop: running"), "a refused stop stops nothing");
+
+    let stopped = praxis_as(t.path(), "seat-a", &["stop", "tidy/stop"]);
+    assert!(stopped.status.success(), "{}", text(&stopped));
+    let line = String::from_utf8_lossy(&stopped.stdout).to_string();
+    assert!(line.starts_with("tidy/stop: stopped, apply"), "{line}");
+    assert_eq!(wait_for_end(t.path(), &id), "failed", "a stopped job can be run again");
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!late.exists(), "the job's background writer outlived the stop");
+    assert!(wait_for_newest(t.path(), "").starts_with("tidy/stop: stopped, apply"));
+
+    let again = praxis_as(t.path(), "seat-a", &["stop", "tidy/stop"]);
+    assert!(!again.status.success() && text(&again).contains("has already ended"), "{}", text(&again));
+    let none = praxis_as(t.path(), "seat-a", &["stop", "tidy/nothing"]);
+    assert!(!none.status.success() && text(&none).contains("no run has the id or name"), "{}", text(&none));
+}
+
+#[test]
+fn follow_prints_a_runs_log_as_it_grows_and_ends_with_its_line() {
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    queue_signed(t.path(), "tidy/follow", &format!("echo one\n'{}' 1\necho two\n", real_sleep()), &[]);
+    let started = praxis(t.path(), &["run", "tidy/follow", "--apply", "--no-report"]);
+    assert!(started.status.success(), "{}", text(&started));
+    let stdout = String::from_utf8_lossy(&started.stdout).to_string();
+    let rid = stdout.split("run ").nth(1).unwrap().split(',').next().unwrap().to_string();
+
+    // By the id just printed, at once: it waits for the run to register, prints its log, and ends when the run does.
+    let followed = praxis(t.path(), &["follow", &rid]);
+    assert!(followed.status.success(), "{}", text(&followed));
+    let out = String::from_utf8_lossy(&followed.stdout).to_string();
+    let lines: Vec<&str> = out.lines().collect();
+    let (one, two) = (lines.iter().position(|l| *l == "one"), lines.iter().position(|l| *l == "two"));
+    assert!(one.is_some() && two > one, "{out}");
+    let last = lines.last().unwrap();
+    assert!(last.starts_with("tidy/follow: done, apply") && last.contains(&format!("run {rid};")), "{out}");
+
+    // By name, after it ended: the whole log and the same last line.
+    let again = praxis(t.path(), &["follow", "tidy/follow"]);
+    let again = String::from_utf8_lossy(&again.stdout).to_string();
+    assert!(again.lines().any(|l| l == "two") && again.lines().last() == Some(*last), "{again}");
 }
