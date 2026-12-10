@@ -31,6 +31,7 @@ pub const EDGE_TYPES: &[(&str, &str)] = &[
     ("undo_script", "undo_script_of"),
     ("report_of", "has_report_fact"),
     ("on_node", "ran_report"),
+    ("placed_on", "has_placed_job"),
 ];
 
 fn time_ms(iso: &str) -> u64 {
@@ -149,6 +150,12 @@ pub fn payload(events: &[Event]) -> Value {
                 let aid = format!("approval:{approval}");
                 b.vertex(&aid, "Approval", obj(vec![("approval_id", json!(approval)), ("consumed_at", json!(at))]));
                 b.edge(&aid, "approved_job", &format!("job:{job}"), at);
+            }
+            Event::JobPlaced { at, job, node, .. } => {
+                // Only the first placement of a job counts (`Snapshot::placement`); a later one adds no edge.
+                if snap.placement(job).map_or(false, |(n, _)| n == node.as_str()) {
+                    b.edge(&format!("job:{job}"), "placed_on", &format!("node:{node}"), at);
+                }
             }
             // The start is this node's bookkeeping for the run list; the Run vertex comes with its end.
             Event::RunStarted { .. } => {}

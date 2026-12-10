@@ -82,6 +82,8 @@ pub struct Snapshot {
     pub nodes: Vec<Node>,
     /// (recorded at, report)
     pub reports: Vec<(String, ExecutionReport)>,
+    /// job id -> (node, why): the first `JobPlaced` per job. Later ones never move it.
+    placements: HashMap<String, (String, String)>,
     /// Every run's registration as it started, oldest first (`Event::RunStarted`).
     pub starts: Vec<RunStart>,
 }
@@ -128,10 +130,30 @@ impl Snapshot {
                     s.nodes.push(node.clone());
                 }
                 Event::ReportRecorded { at, report } => s.reports.push((at.clone(), report.clone())),
+                Event::JobPlaced { job, node, why, .. } => {
+                    s.placements.entry(job.clone()).or_insert_with(|| (node.clone(), why.clone()));
+                }
                 Event::RunStarted { start, .. } => s.starts.push(start.clone()),
             }
         }
         s
+    }
+
+    /// The node the chooser placed an `anywhere` job on, and why; None until sync-node dispatches it.
+    pub fn placement(&self, job: &str) -> Option<(&str, &str)> {
+        self.placements.get(job).map(|(n, w)| (n.as_str(), w.as_str()))
+    }
+
+    /// The jobs that belong to `node`: signed for it, or signed `anywhere` and placed on it by the chooser.
+    pub fn placed_on(&self, node: &str) -> std::collections::BTreeSet<String> {
+        self.jobs
+            .iter()
+            .filter(|j| match j.manifest.runs_on.as_deref() {
+                Some("anywhere") => self.placement(&j.id).map_or(false, |(n, _)| n == node),
+                r => r == Some(node),
+            })
+            .map(|j| j.id.clone())
+            .collect()
     }
 
     pub fn job(&self, id: &str) -> Option<&Job> {

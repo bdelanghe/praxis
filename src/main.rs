@@ -39,7 +39,7 @@ const USAGE: &str = "usage:
   praxis sitting new --title T --asker SEAT
   praxis retire <id|name> --reason R [--by WHO]
   praxis resume <id|name>                      Bobby did what a hands step asked
-  praxis sync-node <node> [--target HOST] [--no-report]   push jobs placed on <node>, pull its results (ssh out only)
+  praxis sync-node <node> [--target HOST] [--no-report]   push jobs placed on <node> (anywhere jobs the chooser picks it for, too), pull its results (ssh out only)
   praxis node-serve                            the forced command on a node (PRAXIS_NODE, PRAXIS_NO_SECRETS)
   praxis node announce --id NAME [--kind phobos|planar|exe] [--tag T]... [--capability C]... [--gui]   record what this machine is
   praxis place <id|name>                       the node the chooser picks for a job, and why (changes nothing)
@@ -477,9 +477,10 @@ fn real_main() -> Result<()> {
             let job = snap.job(&id).ok_or_else(|| anyhow!("no job {id}"))?;
             match job.manifest.runs_on.as_deref() {
                 None => println!("{id}: not placed; it runs on the node it was queued on"),
-                Some("anywhere") => match praxis::place::choose(&snap.nodes, job) {
-                    Ok((node, why)) => println!("{id}: {node}  ({why})"),
-                    Err(e) => bail!("{id}: {e}"),
+                Some("anywhere") => match (snap.placement(&id), praxis::place::choose(&snap.nodes, job)) {
+                    (Some((node, why)), _) => println!("{id}: {node}  (dispatched by sync-node; {why})"),
+                    (None, Ok((node, why))) => println!("{id}: {node}  ({why}; sync-node {node} sends it there)"),
+                    (None, Err(e)) => bail!("{id}: {e}"),
                 },
                 Some(n) => println!("{id}: {n}  (signed: runs_on {n})"),
             }
@@ -552,7 +553,10 @@ fn real_main() -> Result<()> {
                 }
             }
             if json {
-                return print_json(&serde_json::json!({ "pushed_events": rep.pushed_events, "push_accepted": rep.push_accepted, "push_rejected": rep.push_rejected, "pulled": rep.pulled.added.len(), "pull_duplicate": rep.pulled.duplicate, "pull_rejected": rep.pulled.rejected }));
+                return print_json(&serde_json::json!({ "dispatched": rep.dispatched, "pushed_events": rep.pushed_events, "push_accepted": rep.push_accepted, "push_rejected": rep.push_rejected, "pulled": rep.pulled.added.len(), "pull_duplicate": rep.pulled.duplicate, "pull_rejected": rep.pulled.rejected }));
+            }
+            for id in &rep.dispatched {
+                println!("{node}: dispatched {id} (signed anywhere; the chooser picked {node})");
             }
             println!("{node}: pushed {} events ({} accepted, {} rejected); pulled {} new ({} already had, {} rejected)", rep.pushed_events, rep.push_accepted, rep.push_rejected.len(), rep.pulled.added.len(), rep.pulled.duplicate, rep.pulled.rejected.len());
             for r in rep.push_rejected.iter().chain(rep.pulled.rejected.iter()) {

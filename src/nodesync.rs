@@ -6,6 +6,8 @@
 //! - every blob is re-hashed on arrival (a bundle with an altered blob is refused whole), and only the blobs
 //!   an accepted event refers to are stored;
 //! - each side accepts only the event kinds that direction may carry, only for the jobs placed on that node;
+//! - a job signed `runs_on: anywhere` travels only to the node the chooser picked, with that pick (`JobPlaced`), and
+//!   the node takes it only if its own chooser picks it too (`place::picks_itself`);
 //! - events dedupe by the hash of their canonical line, so a re-sent bundle changes nothing;
 //! - the control plane never takes a result for a job it did not place there, or a report that claims
 //!   another node.
@@ -73,11 +75,29 @@ fn keep_blob(j: &Journal, blobs: &BTreeMap<String, Vec<u8>>, sha: &str) -> Resul
 
 // ---- control plane -> node -----------------------------------------------------------------------------------------
 
-/// Everything the node needs for the jobs placed on it: their `JobQueued`, the sittings they belong to, the
-/// initial `Waiting` and any `Retired` state (withdrawal), and the script blobs.
+/// The dispatch half of placement: every waiting job signed `runs_on: anywhere` that has no placement yet and that
+/// the chooser, over this journal's node facts, places on `node` gets its placement recorded here (`JobPlaced`).
+/// That record is the claim: from now on the job goes to `node` only, even if the chooser would later pick another.
+/// Returns the ids placed by this call.
+pub fn dispatch(j: &Journal, node: &str) -> Result<Vec<String>> {
+    let snap = Snapshot::from_events(&j.load()?);
+    let mut placed = vec![];
+    for job in snap.jobs.iter().filter(|x| x.manifest.runs_on.as_deref() == Some("anywhere") && snap.placement(&x.id).is_none() && snap.state_of(&x.id) == State::Waiting) {
+        if let Ok((id, why)) = crate::place::choose(&snap.nodes, job) {
+            if id == node {
+                j.append(&Event::JobPlaced { at: crate::clock::now_iso(), job: job.id.clone(), node: node.into(), why })?;
+                placed.push(job.id.clone());
+            }
+        }
+    }
+    Ok(placed)
+}
+
+/// Everything the node needs for the jobs placed on it: their `JobQueued`, the placement of an `anywhere` job, the
+/// sittings they belong to, the initial `Waiting` and any `Retired` state (withdrawal), and the script blobs.
 pub fn push_lines(j: &Journal, node: &str) -> Result<Vec<Line>> {
     let events = j.load()?;
-    let placed: BTreeSet<String> = events.iter().filter_map(|e| match e { Event::JobQueued { job, .. } if job.manifest.runs_on.as_deref() == Some(node) => Some(job.id.clone()), _ => None }).collect();
+    let placed = Snapshot::from_events(&events).placed_on(node);
     let sittings: BTreeSet<String> = events.iter().filter_map(|e| match e { Event::JobQueued { job, .. } if placed.contains(&job.id) => job.sitting.as_ref().map(|s| s.id.clone()), _ => None }).collect();
     let mut out = vec![];
     let mut blobs = BTreeSet::new();
@@ -87,6 +107,8 @@ pub fn push_lines(j: &Journal, node: &str) -> Result<Vec<Line>> {
                 blobs.extend(job.script_sha256.iter().cloned().chain(job.manifest.undo_script_sha256.iter().cloned()));
                 true
             }
+            // Only the placement that counts (the first) travels, and only to the node it names.
+            Event::JobPlaced { job, node: n, .. } => placed.contains(job) && n == node && !out.iter().any(|l| matches!(l, Line::Event { event: Event::JobPlaced { job: o, .. } } if o == job)),
             Event::SittingQueued { sitting, .. } => sittings.contains(&sitting.id),
             Event::StateSet { target, state, .. } => (placed.contains(target) || sittings.contains(target)) && matches!(state, State::Waiting | State::Retired),
             _ => false,
@@ -113,13 +135,25 @@ pub fn accept_push(j: &Journal, lines: &[Line], node: &str, allow_secrets: bool)
     let scripts = |job: &crate::model::Job| -> Vec<String> { job.script_sha256.iter().chain(job.manifest.undo_script_sha256.iter()).cloned().collect() };
     let have: BTreeSet<String> = j.load()?.iter().map(event_hash).collect();
     let snap = Snapshot::from_events(&j.load()?);
-    let mut placed: BTreeSet<String> = snap.jobs.iter().filter(|x| x.manifest.runs_on.as_deref() == Some(node)).map(|x| x.id.clone()).collect();
+    let mut placed = snap.placed_on(node);
+    // Where the control plane placed each `anywhere` job: what this node already holds, else the bundle's first.
+    let mut placement: BTreeMap<String, String> = BTreeMap::new();
+    for l in lines {
+        if let Line::Event { event: Event::JobPlaced { job, node: n, .. } } = l {
+            placement.entry(job.clone()).or_insert_with(|| snap.placement(job).map_or_else(|| n.clone(), |(held, _)| held.to_string()));
+        }
+    }
     let mut sittings: BTreeSet<String> = snap.sittings.iter().map(|s| s.id.clone()).collect();
     let mut seen = have.clone();
+    // Placements appended ahead of their job: counted as accepted then, not as duplicates when their line comes up.
+    let mut early: BTreeSet<String> = BTreeSet::new();
     let mut out = PushOutcome::default();
     for l in lines {
         let Line::Event { event } = l else { continue };
         let h = event_hash(event);
+        if early.remove(&h) {
+            continue;
+        }
         if seen.contains(&h) {
             // A job this node already holds may be sent again with its scripts, which restores one that went missing.
             if let Event::JobQueued { job, .. } = event {
@@ -134,8 +168,16 @@ pub fn accept_push(j: &Journal, lines: &[Line], node: &str, allow_secrets: bool)
         }
         let why: Option<String> = match event {
             Event::JobQueued { job, .. } => {
-                if job.manifest.runs_on.as_deref() != Some(node) {
+                let anywhere = job.manifest.runs_on.as_deref() == Some("anywhere");
+                let at = placement.get(&job.id).map(String::as_str).or_else(|| snap.placement(&job.id).map(|(n, _)| n));
+                if anywhere && at.is_none() {
+                    Some(format!("job {} is signed runs_on anywhere and came with no placement; sync-node sends it only to the node the chooser picked", job.id))
+                } else if anywhere && at != Some(node) {
+                    Some(format!("job {} was placed by the chooser on {}, not {node}; it runs there, once", job.id, at.unwrap_or_default()))
+                } else if !anywhere && job.manifest.runs_on.as_deref() != Some(node) {
                     Some(format!("job {} is not placed on {node}", job.id))
+                } else if let Some(why) = anywhere.then(|| crate::place::picks_itself(&snap, job, node).err()).flatten() {
+                    Some(format!("job {} was sent to {node}, which refuses it: {why}", job.id))
                 } else if let Err(e) = job.validate() {
                     Some(format!("job {} does not validate: {e}", job.id))
                 } else if !allow_secrets && !job.manifest.secrets.is_empty() {
@@ -147,10 +189,25 @@ pub fn accept_push(j: &Journal, lines: &[Line], node: &str, allow_secrets: bool)
                     for sha in scripts(job) {
                         keep_blob(j, &blobs, &sha)?;
                     }
+                    // The claim goes on the record before the job, so an `anywhere` job here always has its placement.
+                    let claim = lines.iter().find_map(|l| match l {
+                        Line::Event { event: e @ Event::JobPlaced { job: o, node: n, .. } } if *o == job.id && n == node => Some(e),
+                        _ => None,
+                    });
+                    if let Some(e) = claim.filter(|_| anywhere) {
+                        let ch = event_hash(e);
+                        if seen.insert(ch.clone()) {
+                            j.append(e)?;
+                            out.accepted += 1;
+                            early.insert(ch);
+                        }
+                    }
                     placed.insert(job.id.clone());
                     None
                 }
             }
+            // Every placement this node takes went on the record with its job, above.
+            Event::JobPlaced { job, node: n, .. } => Some(if n != node { format!("a placement of job {job} on {n} does not travel to {node}") } else { format!("a placement of job {job}, which {node} did not take") }),
             Event::SittingQueued { sitting, .. } => {
                 sittings.insert(sitting.id.clone());
                 None
@@ -181,6 +238,7 @@ fn kind_of(e: &Event) -> &'static str {
         Event::ReportRecorded { .. } => "report-recorded",
         Event::ApprovalConsumed { .. } => "approval-consumed",
         Event::NodeSeen { .. } => "node-seen",
+        Event::JobPlaced { .. } => "job-placed",
         Event::RunStarted { .. } => "run-started",
     }
 }
@@ -233,7 +291,7 @@ pub fn accept_pull(j: &Journal, lines: &[Line], node: &str) -> Result<PullOutcom
     let blobs = checked_blobs(lines)?;
     let events = j.load()?;
     let snap = Snapshot::from_events(&events);
-    let placed: BTreeSet<String> = snap.jobs.iter().filter(|x| x.manifest.runs_on.as_deref() == Some(node)).map(|x| x.id.clone()).collect();
+    let placed = snap.placed_on(node);
     let mut runs: BTreeSet<String> = snap.runs.iter().filter(|r| placed.contains(&r.job)).map(|r| r.id.clone()).collect();
     let mut seen: BTreeSet<String> = events.iter().map(event_hash).collect();
     let mut out = PullOutcome::default();
@@ -401,17 +459,21 @@ pub struct SyncReport {
     pub pushed_events: usize,
     pub push_accepted: usize,
     pub push_rejected: Vec<String>,
+    /// `anywhere` jobs this pass placed on the node (the chooser's pick, now its claim) and sent there.
+    pub dispatched: Vec<String>,
     pub pulled: PullOutcome,
 }
 
-/// One pass: push what is placed on `node`, then pull its results. The cursor moves only after the results
-/// are safely appended, so a crash re-pulls (and dedupes) rather than loses.
+/// One pass: place on `node` the `anywhere` jobs the chooser picks it for, push what is placed on it, then pull its
+/// results. The cursor moves only after the results are safely appended, so a crash re-pulls (and dedupes) rather
+/// than loses.
 pub fn sync_node(local: &Journal, node: &str, t: &dyn Transport) -> Result<SyncReport> {
     if !target_ok(node) {
         bail!("node id {node:?} is not a plain name");
     }
     let mut rep = SyncReport::default();
 
+    rep.dispatched = dispatch(local, node)?;
     let lines = push_lines(local, node)?;
     rep.pushed_events = lines.iter().filter(|l| matches!(l, Line::Event { .. })).count();
     let mut body = format!("{}\n", serde_json::to_string(&Request::Push)?).into_bytes();
@@ -514,7 +576,7 @@ mod tests {
         assert_eq!((rep.push_accepted, rep.push_rejected.len()), (2, 0), "{rep:?}: the job and its initial Waiting state");
         let far = Snapshot::from_events(&w.orthrus.load().unwrap());
         assert_eq!(far.jobs.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), vec![on.id.as_str()]);
-        assert!(far.job(&stay.id).is_none() && far.job(&any.id).is_none(), "`None` and `anywhere` are never pushed");
+        assert!(far.job(&stay.id).is_none() && far.job(&any.id).is_none(), "`None` is never pushed, and `anywhere` only to the node the chooser picks (none is known here)");
         assert_eq!(w.orthrus.get_blob(on.script_sha256.as_ref().unwrap()).unwrap(), b"echo on-orthrus");
         // a second pass sends the same bundle and changes nothing
         let again = sync_node(&w.phobos, "orthrus", &local(&w, true, false)).unwrap();
@@ -675,6 +737,189 @@ mod tests {
         let o = accept_pull(&w.phobos, &[blob(b"more filler"), blob(log), Line::Event { event: Event::RunRecorded { at: "t".into(), run } }], "orthrus").unwrap();
         assert!(o.added.is_empty() && o.rejected.len() == 1, "{:?}", o.rejected);
         assert_eq!(stored(&w.phobos), before, "a node cannot fill the control plane's blob store");
+    }
+
+    // ---- dispatch: an `anywhere` job goes to the node the chooser picked, and runs there once -------------------
+
+    use crate::place::NodeKind;
+
+    /// A control plane and three fake nodes, each a journal in a temp dir with its own chitin, behind `serve`.
+    struct Fleet {
+        t: tempfile::TempDir,
+        home: Journal,
+    }
+    impl Fleet {
+        fn node(&self, id: &str) -> Journal {
+            Journal::open(self.t.path().join(id)).unwrap()
+        }
+        fn to(&self, id: &str) -> Local {
+            Local { far: self.node(id), cfg: ServeCfg { node: id.into(), allow_secrets: true }, tamper: false }
+        }
+        fn chitin(&self, id: &str) -> PathBuf {
+            let d = self.t.path().join(format!("{id}-chitin"));
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+        /// Bobby's one signature, as chitin keeps it, copied to `node`'s chitin.
+        fn sign_on(&self, node: &str, job: &crate::model::Job, approval: &str) {
+            let v = serde_json::json!({"id": approval, "as": "bobby", "to": job.asker, "text": crate::approval::intent_text(job), "signed": {"at": crate::clock::iso(crate::clock::now_secs()), "verifier": "touchid"}, "delivery": {"outcome": "written"}, "closed": null});
+            std::fs::write(self.chitin(node).join(format!("{approval}.json")), v.to_string()).unwrap();
+        }
+        fn run_on(&self, node: &str, j: &Journal, id: &str) -> Result<crate::ops::RunResult> {
+            let ctx = crate::ops::RunCtx { home: self.t.path().to_str().unwrap().into(), caller_env: [("HOME".to_string(), self.t.path().to_str().unwrap().to_string()), ("USER".to_string(), "u".to_string())].into(), inputs: BTreeMap::new(), chitin_jobs_dir: self.chitin(node), interpreter: "/bin/sh".into(), report: false, node_id: node.into(), runs_dir: self.t.path().join("runs"), secret_source: Box::new(crate::secrets::tests::Fake(BTreeMap::new())), apply: true, run_id: None };
+            crate::ops::run_job(j, id, &ctx, &mut |_, _| {})
+        }
+    }
+    fn seen(id: &str, kind: NodeKind) -> Event {
+        Event::NodeSeen { at: "2026-12-10T10:00:00Z".into(), node: crate::report::Node { id: id.into(), os: "linux".into(), os_version: "1".into(), arch: "x86_64".into(), mem_gb: 16, tags: vec![], has_gui_session: false, capabilities: vec![], last_seen: "t".into(), online: true, kind: Some(kind) } }
+    }
+    /// The control plane knows phobos, planar-1 and exe-1; each node has announced itself in its own journal.
+    fn fleet() -> Fleet {
+        let t = tempfile::tempdir().unwrap();
+        let home = Journal::open(t.path().join("home")).unwrap();
+        let f = Fleet { home, t };
+        for (id, k) in [("phobos", NodeKind::Phobos), ("planar-1", NodeKind::Planar), ("exe-1", NodeKind::Exe)] {
+            f.home.append(&seen(id, k)).unwrap();
+            f.node(id).append(&seen(id, k)).unwrap();
+        }
+        f
+    }
+    fn anywhere(f: &Fleet, title: &str, work: &[&str]) -> crate::model::Job {
+        let mut s = spec(title, &format!("echo {title}"), Some("anywhere"));
+        s.requires = Some(crate::model::Requires { work: work.iter().map(|w| w.to_string()).collect(), ..Default::default() });
+        queue(&f.home, s).unwrap()
+    }
+    fn holds(j: &Journal, id: &str) -> bool {
+        Snapshot::from_events(&j.load().unwrap()).job(id).is_some()
+    }
+
+    #[test]
+    fn an_anywhere_job_goes_to_the_node_the_chooser_picked_and_runs_there_once() {
+        let f = fleet();
+        let job = anywhere(&f, "nix-work", &["nix"]);
+        // the chooser passes over phobos (no nix work) and picks planar-1: a pass to exe-1 sends nothing
+        let rep = sync_node(&f.home, "exe-1", &f.to("exe-1")).unwrap();
+        assert!(rep.dispatched.is_empty() && rep.pushed_events == 0, "{rep:?}");
+        assert!(Snapshot::from_events(&f.home.load().unwrap()).placement(&job.id).is_none(), "nothing is claimed until the picked node is reached");
+        let rep = sync_node(&f.home, "planar-1", &f.to("planar-1")).unwrap();
+        assert_eq!(rep.dispatched, vec![job.id.clone()]);
+        assert_eq!((rep.push_accepted, rep.push_rejected.len()), (3, 0), "the job, its placement and its Waiting state: {rep:?}");
+        let (node, why) = Snapshot::from_events(&f.home.load().unwrap()).placement(&job.id).map(|(n, w)| (n.to_string(), w.to_string())).unwrap();
+        assert_eq!(node, "planar-1");
+        assert!(why.starts_with("chosen: planar-1 (planar)") && why.contains("passed over phobos (a phobos node takes no nix work)"), "{why}");
+        assert!(holds(&f.node("planar-1"), &job.id) && !holds(&f.node("exe-1"), &job.id) && !holds(&f.node("phobos"), &job.id), "it went to planar-1 only");
+        assert_eq!(f.node("planar-1").get_blob(job.script_sha256.as_ref().unwrap()).unwrap(), b"echo nix-work");
+
+        // Bobby signed once, for `anywhere`; the same signature is on both machines. The control plane refuses it and
+        // uses nothing up: the job is planar-1's now.
+        f.sign_on("planar-1", &job, "a00000000001");
+        f.sign_on("home", &job, "a00000000001");
+        let e = f.run_on("home", &f.home, &job.id).unwrap_err().to_string();
+        assert!(e.contains("placed by the chooser on planar-1 and this node is home; it runs there, once"), "{e}");
+        assert!(!f.home.is_consumed("a00000000001"));
+
+        // it runs on planar-1, once
+        let planar = f.node("planar-1");
+        let r = f.run_on("planar-1", &planar, &job.id).unwrap();
+        assert!(r.run.succeeded(), "{}", r.run.summary);
+        assert!(planar.is_consumed("a00000000001"), "the single-use approval is used up where it ran");
+        assert!(f.run_on("planar-1", &planar, &job.id).unwrap_err().to_string().contains("already done"));
+        let reps = Snapshot::from_events(&planar.load().unwrap()).q_job_reports(&job.id, crate::fold::Page::first());
+        assert_eq!(reps.len(), 1);
+        assert!(reps[0].placement_reason.starts_with("dispatched: sync-node sent it to planar-1 only, and planar-1 re-ran the chooser over its own facts and picked itself when it took the job; chosen: planar-1 (planar)"), "the report says how it was placed and dispatched: {}", reps[0].placement_reason);
+
+        // the result comes home; the job is never sent again, even when planar-1 goes offline and the chooser would
+        // now pick exe-1, and a later placement on the record does not move it
+        let back = sync_node(&f.home, "planar-1", &f.to("planar-1")).unwrap();
+        assert!(back.pulled.rejected.is_empty() && back.pulled.finished_runs().len() == 1, "{:?}", back.pulled.rejected);
+        let snap = Snapshot::from_events(&f.home.load().unwrap());
+        assert_eq!(snap.state_of(&job.id), State::Done);
+        assert_eq!(snap.q_job_reports(&job.id, crate::fold::Page::first())[0].node, "planar-1");
+        let mut off = seen("planar-1", NodeKind::Planar);
+        if let Event::NodeSeen { node, .. } = &mut off {
+            node.online = false;
+        }
+        f.home.append(&off).unwrap();
+        f.home.append(&Event::JobPlaced { at: "t".into(), job: job.id.clone(), node: "exe-1".into(), why: "a second pick".into() }).unwrap();
+        assert_eq!(Snapshot::from_events(&f.home.load().unwrap()).placement(&job.id).map(|p| p.0), Some("planar-1"), "the first placement is the claim");
+        let rep = sync_node(&f.home, "exe-1", &f.to("exe-1")).unwrap();
+        assert!(rep.dispatched.is_empty() && rep.pushed_events == 0 && !holds(&f.node("exe-1"), &job.id), "{rep:?}");
+        // the second try on planar-1 is on the record as a refusal; there was one execution across the fleet
+        let runs = Snapshot::from_events(&f.home.load().unwrap()).q_job_runs(&job.id, crate::fold::Page::first());
+        assert_eq!(runs.iter().filter(|r| !r.is_refusal()).count(), 1, "one run across the fleet: {runs:?}");
+        assert!(runs.iter().filter(|r| r.is_refusal()).all(|r| r.summary.contains("already done")), "{runs:?}");
+
+        // a job with no runs_on stays where it was queued; one signed for a node goes only there
+        let stay = queue(&f.home, spec("stays", "echo stays", None)).unwrap();
+        let signed = queue(&f.home, spec("for exe", "echo exe", Some("exe-1"))).unwrap();
+        for n in ["phobos", "planar-1", "exe-1"] {
+            assert!(sync_node(&f.home, n, &f.to(n)).unwrap().dispatched.is_empty());
+            assert!(!holds(&f.node(n), &stay.id));
+            assert_eq!(holds(&f.node(n), &signed.id), n == "exe-1");
+        }
+    }
+
+    #[test]
+    fn another_node_offered_a_dispatched_job_refuses_it() {
+        let f = fleet();
+        let job = anywhere(&f, "nix-work", &["nix"]);
+        sync_node(&f.home, "planar-1", &f.to("planar-1")).unwrap();
+        // planar-1's bundle, replayed to exe-1: the placement names planar-1, so exe-1 takes nothing
+        let bundle = push_lines(&f.home, "planar-1").unwrap();
+        let exe = f.node("exe-1");
+        let o = accept_push(&exe, &bundle, "exe-1", true).unwrap();
+        assert_eq!(o.accepted, 0, "{o:?}");
+        assert!(o.rejected.iter().any(|r| r.contains(&format!("job {} was placed by the chooser on planar-1, not exe-1", job.id))), "{:?}", o.rejected);
+        assert!(o.rejected.iter().any(|r| r.contains("does not travel to exe-1")), "{:?}", o.rejected);
+        // without its placement, an anywhere job is refused
+        let bare: Vec<Line> = bundle.iter().filter(|l| !matches!(l, Line::Event { event: Event::JobPlaced { .. } })).cloned().collect();
+        let o = accept_push(&exe, &bare, "exe-1", true).unwrap();
+        assert!(o.accepted == 0 && o.rejected.iter().any(|r| r.contains("came with no placement")), "{:?}", o.rejected);
+        // a placement naming exe-1 that exe-1's own chooser disagrees with: exe-1 knows planar-1, which comes first
+        exe.append(&seen("planar-1", NodeKind::Planar)).unwrap();
+        let forged: Vec<Line> = bundle.iter().cloned().map(|l| match l {
+            Line::Event { event: Event::JobPlaced { at, job, why, .. } } => Line::Event { event: Event::JobPlaced { at, job, node: "exe-1".into(), why } },
+            other => other,
+        }).collect();
+        let o = accept_push(&exe, &forged, "exe-1", true).unwrap();
+        assert!(o.accepted == 0 && o.rejected.iter().any(|r| r.contains("which refuses it: the chooser on exe-1 places it on planar-1, not here")), "{:?}", o.rejected);
+        assert!(!holds(&exe, &job.id));
+        // and a node holding a job the chooser placed elsewhere does not run it, and uses no signature
+        exe.append(&Event::JobQueued { at: "t".into(), job: job.clone() }).unwrap();
+        exe.append(&Event::JobPlaced { at: "t".into(), job: job.id.clone(), node: "planar-1".into(), why: "w".into() }).unwrap();
+        f.sign_on("exe-1", &job, "a00000000002");
+        let e = f.run_on("exe-1", &exe, &job.id).unwrap_err().to_string();
+        assert!(e.contains("placed by the chooser on planar-1 and this node is exe-1"), "{e}");
+        assert!(!exe.is_consumed("a00000000002"));
+        // the node it was sent to takes the same bundle once; a re-send changes nothing
+        let planar = f.node("planar-1");
+        assert_eq!(accept_push(&planar, &bundle, "planar-1", true).unwrap().accepted, 0, "already taken by the sync above");
+        assert_eq!(planar.load().unwrap().iter().filter(|e| matches!(e, Event::JobPlaced { .. })).count(), 1);
+    }
+
+    #[test]
+    fn phobos_refuses_heavy_work_even_when_sent() {
+        let f = fleet();
+        let job = anywhere(&f, "a-build", &["build"]);
+        // a control plane that wrongly placed it on phobos (the chooser would pick planar-1) and sends it there
+        f.home.append(&Event::JobPlaced { at: "t".into(), job: job.id.clone(), node: "phobos".into(), why: "forced".into() }).unwrap();
+        let rep = sync_node(&f.home, "phobos", &f.to("phobos")).unwrap();
+        assert!(rep.dispatched.is_empty(), "already placed: {rep:?}");
+        assert!(rep.push_rejected.iter().any(|r| r.contains(&format!("job {} was sent to phobos, which refuses it: the chooser on phobos does not pick it: no known node takes it: phobos (a phobos node takes no build work)", job.id))), "{:?}", rep.push_rejected);
+        let phobos = f.node("phobos");
+        assert!(!holds(&phobos, &job.id));
+        // and if it is on phobos's record anyway, phobos does not run it and uses no signature
+        phobos.append(&Event::JobQueued { at: "t".into(), job: job.clone() }).unwrap();
+        phobos.append(&Event::JobPlaced { at: "t".into(), job: job.id.clone(), node: "phobos".into(), why: "forced".into() }).unwrap();
+        phobos.put_blob(b"echo a-build").unwrap();
+        f.sign_on("phobos", &job, "a00000000003");
+        let e = f.run_on("phobos", &phobos, &job.id).unwrap_err().to_string();
+        assert!(e.contains("cannot run on phobos: a phobos node takes no build work"), "{e}");
+        assert!(!phobos.is_consumed("a00000000003"));
+        // light work, by contrast, the chooser keeps at home on phobos: a pass to planar-1 sends it nowhere
+        let light = anywhere(&f, "light", &[]);
+        assert!(sync_node(&f.home, "planar-1", &f.to("planar-1")).unwrap().dispatched.is_empty());
+        assert!(!holds(&f.node("planar-1"), &light.id));
     }
 
     #[test]

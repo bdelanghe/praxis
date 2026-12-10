@@ -23,6 +23,9 @@ pub enum Event {
     StateSet { at: String, target: String, state: State, by: String, reason: String },
     RunRecorded { at: String, run: Run },
     ApprovalConsumed { at: String, approval: String, job: String },
+    /// The chooser's pick for a job signed `runs_on: anywhere`, recorded when sync-node sends it there. The first one
+    /// for a job is its claim: the job goes to that node only, and every other node refuses it. Not signed (`place`).
+    JobPlaced { at: String, job: String, node: String, why: String },
     /// A run is starting (who, what, where, which process and log). Its end is the RunRecorded with its id.
     RunStarted { at: String, start: RunStart },
 }

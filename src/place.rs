@@ -10,6 +10,11 @@
 //! nodes of no kind, by id within a kind, that meets the job's requires and whose limits take its work. The choice is
 //! scheduling only and is not signed: Bobby signed `anywhere`, and the limits only ever tighten what runs. A job signed
 //! for one node, or for none (it stays where it was queued), is not moved; the node still enforces its own limits.
+//!
+//! Dispatch (`nodesync`): when sync-node reaches the node the chooser picks for a waiting `anywhere` job, it records
+//! the pick (`JobPlaced`, the first one per job is the claim) and sends the job there and nowhere else. The receiving
+//! node re-runs the chooser over its own facts (`picks_itself`) and refuses unless it picks itself; every other node,
+//! the control plane included, refuses to run a job placed elsewhere (`check_here`). So it runs once, on that node.
 use crate::fold::Snapshot;
 use crate::model::{Job, Requires, State};
 use crate::report::Node;
@@ -143,8 +148,32 @@ pub fn limits_here(snap: &Snapshot, here: &str) -> Limits {
     node(snap, here).map_or(Limits::NONE, limits_of)
 }
 
-/// Can this node run the job? Checked before anything is consumed. A node that has not announced itself is not checked.
+/// The check a node makes before it takes an `anywhere` job sync-node sent it: it runs the chooser over its own facts
+/// (with itself online, since it is the one checking) and takes the job only if the chooser picks it. A node that has
+/// not announced itself cannot check, so it refuses. Its kind's limits are part of the chooser, so phobos refuses
+/// heavy work here even when a control plane sent it.
+pub fn picks_itself(snap: &Snapshot, job: &Job, here: &str) -> Result<(), String> {
+    let mut nodes = snap.nodes.clone();
+    match nodes.iter_mut().find(|n| n.id == here) {
+        Some(me) => me.online = true,
+        None => return Err(format!("{here} has not announced itself (praxis node announce), so it cannot check the choice")),
+    }
+    match choose(&nodes, job) {
+        Ok((id, _)) if id == here => Ok(()),
+        Ok((id, _)) => Err(format!("the chooser on {here} places it on {id}, not here")),
+        Err(e) => Err(format!("the chooser on {here} does not pick it: {e}")),
+    }
+}
+
+/// Can this node run the job? Checked before anything is consumed. An `anywhere` job the chooser placed on another
+/// node runs there, never here: the placement is the claim that makes it run once across the fleet. Beyond that,
+/// a node that has not announced itself is not checked.
 pub fn check_here(snap: &Snapshot, job: &Job, here: &str) -> Result<()> {
+    if job.manifest.runs_on.as_deref() == Some("anywhere") {
+        if let Some((there, _)) = snap.placement(&job.id).filter(|(n, _)| *n != here) {
+            bail!("job {} was placed by the chooser on {there} and this node is {here}; it runs there, once", job.id);
+        }
+    }
     let Some(n) = node(snap, here) else { return Ok(()) };
     let mut n = n.clone();
     n.online = true; // it is running this check
@@ -158,9 +187,10 @@ pub fn check_here(snap: &Snapshot, job: &Job, here: &str) -> Result<()> {
     Ok(())
 }
 
-fn runs_here(job: &Job, here: &str) -> bool {
+fn runs_here(snap: &Snapshot, job: &Job, here: &str) -> bool {
     match job.manifest.runs_on.as_deref() {
-        None | Some("anywhere") => true,
+        None => true,
+        Some("anywhere") => snap.placement(&job.id).map_or(true, |(n, _)| n == here),
         Some(n) => n == here,
     }
 }
@@ -171,7 +201,7 @@ pub fn heavy_running<'a>(snap: &'a Snapshot, job: &Job, here: &str) -> Option<&'
     if work(job).is_empty() {
         return None;
     }
-    let live: Vec<&Job> = snap.jobs.iter().filter(|o| o.id != job.id && !work(o).is_empty() && runs_here(o, here) && snap.state_of(&o.id) == State::Running).collect();
+    let live: Vec<&Job> = snap.jobs.iter().filter(|o| o.id != job.id && !work(o).is_empty() && runs_here(snap, o, here) && snap.state_of(&o.id) == State::Running).collect();
     live.first().copied().filter(|_| live.len() >= max)
 }
 
@@ -180,10 +210,13 @@ pub fn reason(snap: &Snapshot, job: &Job, here: &str) -> String {
     let m = &job.manifest;
     let how = match m.runs_on.as_deref() {
         None => format!("manual: the manifest names boundary {}{}; it runs where it was queued", m.boundary.as_str(), m.target.as_ref().map(|t| format!(" target {t}")).unwrap_or_default()),
-        Some("anywhere") => match choose(&snap.nodes, job) {
-            Ok((id, why)) if id == here => why,
-            Ok((id, _)) => format!("anywhere: ran on {here}, which meets its requires and limits; the chooser picks {id}"),
-            Err(e) => format!("anywhere: ran on {here}; {e}"),
+        Some("anywhere") => match snap.placement(&job.id) {
+            Some((n, why)) if n == here => format!("dispatched: sync-node sent it to {here} only, and {here} re-ran the chooser over its own facts and picked itself when it took the job; {why}"),
+            _ => match choose(&snap.nodes, job) {
+                Ok((id, why)) if id == here => why,
+                Ok((id, _)) => format!("anywhere: ran on {here}, which meets its requires and limits; the chooser picks {id}"),
+                Err(e) => format!("anywhere: ran on {here}; {e}"),
+            },
         },
         Some(n) => format!("signed: runs_on {n}"),
     };
