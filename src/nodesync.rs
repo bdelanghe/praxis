@@ -764,7 +764,7 @@ mod tests {
         }
         /// Bobby's one signature, as chitin keeps it, copied to `node`'s chitin.
         fn sign_on(&self, node: &str, job: &crate::model::Job, approval: &str) {
-            let v = serde_json::json!({"id": approval, "as": "bobby", "to": job.asker, "text": crate::approval::intent_text(job), "signed": {"at": crate::clock::iso(crate::clock::now_secs()), "verifier": "touchid"}, "delivery": {"outcome": "written"}, "closed": null});
+            let v = serde_json::json!({"id": approval, "as": "bobby", "to": job.asker, "text": crate::approval::intent_text(job), "signed": {"at": crate::clock::iso(crate::clock::now_secs()), "verifier": "external-signer"}, "delivery": {"outcome": "written"}, "closed": null});
             std::fs::write(self.chitin(node).join(format!("{approval}.json")), v.to_string()).unwrap();
         }
         fn run_on(&self, node: &str, j: &Journal, id: &str) -> Result<crate::ops::RunResult> {

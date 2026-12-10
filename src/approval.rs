@@ -293,7 +293,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let jr = Journal::open(d.path()).unwrap();
         let j = job("0123456789ab", "t", None, false);
-        let at = |text: String| Intent { id: "i1".into(), text, signed_at: 1000, verifier: "touchid".into(), closed: false };
+        let at = |text: String| Intent { id: "i1".into(), text, signed_at: 1000, signer: APPROVER.into(), verifier: "external-signer".into(), closed: false };
         let dry = vec![at(intent_text_for(&j, Mode::Dry))];
         let e = pick(&j, &dry, &jr, 1100, Mode::Apply).unwrap_err();
         assert!(matches!(e, Refusal::WrongMode { .. }) && e.to_string().starts_with("MODE"), "{e}");

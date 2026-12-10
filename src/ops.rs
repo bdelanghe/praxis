@@ -1299,7 +1299,7 @@ mod tests {
     }
 
     fn sign_for(w: &World, job: &Job, id: &str, mode: Mode) {
-        let v = serde_json::json!({"id": id, "as":"bobby", "to": job.asker, "text": approval::intent_text_for(job, mode), "signed": {"at": clock::iso(clock::now_secs()), "verifier": "touchid"}, "delivery": {"outcome":"written"}, "closed": null});
+        let v = serde_json::json!({"id": id, "as":"bobby", "to": job.asker, "text": approval::intent_text_for(job, mode), "signed": {"at": clock::iso(clock::now_secs()), "verifier": "external-signer"}, "delivery": {"outcome":"written"}, "closed": null});
         fs::write(w.chitin.join(format!("{id}.json")), v.to_string()).unwrap();
     }
 
