@@ -496,7 +496,7 @@ pub mod tests {
 
     #[test]
     fn a_node_fact_replaces_the_previous_one_and_reports_belong_to_their_job() {
-        let node = |seen: &str, online: bool| Node { id: "mbp".into(), os: "macos".into(), os_version: "13".into(), arch: "x86_64".into(), mem_gb: 16, tags: vec![], has_gui_session: false, capabilities: vec![], last_seen: seen.into(), online };
+        let node = |seen: &str, online: bool| Node { id: "mbp".into(), os: "macos".into(), os_version: "13".into(), arch: "x86_64".into(), mem_gb: 16, tags: vec![], has_gui_session: false, capabilities: vec![], last_seen: seen.into(), online, kind: None };
         let ev = vec![Event::NodeSeen { at: "a".into(), node: node("a", true) }, Event::NodeSeen { at: "b".into(), node: node("b", false) }, queued(job("a00000000001", "t", None, false)), Event::RunRecorded { at: "t".into(), run: run_of("r1", "a00000000001") }, Event::ReportRecorded { at: "t".into(), report: report_of("r1", "mbp", Assessment::Fit) }];
         let s = Snapshot::from_events(&ev);
         assert_eq!(s.q_nodes(Page::first()).len(), 1);

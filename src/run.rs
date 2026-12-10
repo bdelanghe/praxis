@@ -150,6 +150,23 @@ fn queue_wait_s(job: &Job) -> Option<f64> {
 extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    fn getpriority(which: i32, who: u32) -> i32;
+}
+
+/// Runs in the forked child before exec: the job and all it starts run at niceness `n` (praxis itself is not touched).
+/// Raising niceness needs no privilege; a child already nicer than `n` is left as it is. Any other failure fails the
+/// spawn, so a job never runs quietly at full priority on a node that limits it.
+fn lower_priority(n: i32) -> std::io::Result<()> {
+    const PRIO_PROCESS: i32 = 0; // the same on Linux and macOS
+    // SAFETY: get/setpriority(2) on this process take plain integers; both are single system calls, fine after fork.
+    unsafe {
+        if setpriority(PRIO_PROCESS, 0, n) == 0 || getpriority(PRIO_PROCESS, 0) >= n {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
 }
 
 /// SIGKILL to the job's whole process group (the child leads it; see `process_group(0)` in `execute`).
@@ -293,10 +310,18 @@ fn log_line(stream: &str, text: &str) -> Vec<u8> {
 }
 
 pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<Outcome> {
+    execute_with(req, &crate::place::Limits::NONE, on_line)
+}
+
+/// `execute` under a node's limits (see `place`): the `-j` variables go into the job's environment, over the manifest's,
+/// and the process praxis spawns runs at the node's niceness. For `vm` and `remote` that process is the launcher (limactl
+/// or ssh): the variables reach the job, the niceness does not reach a VM's own CPUs or another machine.
+pub fn execute_with(req: &RunRequest, limits: &crate::place::Limits, on_line: &mut dyn FnMut(&str, &str)) -> Result<Outcome> {
     preflight(req)?;
     let job = req.job;
     let m = &job.manifest;
     let mut env = build_env(m, req.caller_env, req.inputs);
+    env.extend(limits.env());
     // Every job is told which run this is. A manifest cannot set it: vars starting PRAXIS_ are refused.
     let mode = if req.dry { "dry" } else { "apply" };
     env.insert("PRAXIS_MODE".to_string(), mode.to_string());
@@ -364,7 +389,14 @@ pub fn execute(req: &RunRequest, on_line: &mut dyn FnMut(&str, &str)) -> Result<
     };
     // Watching starts before the spawn, so a Ctrl-C in between is not lost; the job gets default handlers back at exec.
     let mut watch = Watch::start();
+    let nice = limits.nice;
     let spawned = built.and_then(|(mut cmd, payload)| {
+        if let Some(n) = nice {
+            // SAFETY: the closure only makes the system calls in `lower_priority`; it allocates nothing.
+            unsafe {
+                cmd.pre_exec(move || lower_priority(n));
+            }
+        }
         // Its own process group, so a timeout can kill everything the job started, not just its shell.
         cmd.process_group(0).current_dir(cwd).stdin(if payload.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn()?;
@@ -1042,5 +1074,26 @@ mod tests {
         assert_eq!(o.log.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count(), 3);
         assert_eq!(o.run.approval.as_deref(), Some("ap1"));
         assert_eq!(o.run.boundary_used, Boundary::Session);
+    }
+
+    #[test]
+    fn a_phobos_job_runs_at_nice_10_with_two_build_jobs() {
+        // Linux shows a process's niceness in /proc (field 19 of stat); elsewhere only the environment is checked.
+        let nice = if cfg!(target_os = "linux") { "read -r a b c d e f g h i j k l m n o p q r nice rest < /proc/self/stat; echo \"nice=$nice\"" } else { "true" };
+        let (t, mut job, bytes, caller) = setup(&format!("echo \"j=$MAKEFLAGS $CARGO_BUILD_JOBS $NIX_BUILD_CORES\"; {nice}"), &[]);
+        job.manifest.vars.insert("MAKEFLAGS".into(), "-j64".into());
+        let work = t.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let run = |limits: &crate::place::Limits| execute_with(&RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, dry: false, run_id: None, secrets: &BTreeMap::new() }, limits, &mut |_, _| {}).unwrap();
+        let o = run(&crate::place::NodeKind::Phobos.limits());
+        let log = String::from_utf8_lossy(&o.log).to_string();
+        assert_eq!(o.run.exit, Some(0), "{log}");
+        assert!(log.contains("j=-j2 2 2"), "the node's -j limit wins over the manifest's: {log}");
+        if cfg!(target_os = "linux") {
+            let n: i32 = log.split("nice=").nth(1).and_then(|s| s.split('"').next()).and_then(|s| s.trim().parse().ok()).unwrap_or_else(|| panic!("{log}"));
+            assert!(n >= 10, "the job runs at nice 10 or nicer: {log}");
+        }
+        let free = String::from_utf8_lossy(&run(&crate::place::Limits::NONE).log).to_string();
+        assert!(free.contains("j=-j64  "), "a node with no limits leaves the job's own: {free}");
     }
 }
