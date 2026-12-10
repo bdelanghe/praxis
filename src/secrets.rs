@@ -44,7 +44,8 @@ pub fn resolve(job: &Job, src: &dyn SecretSource) -> Result<BTreeMap<String, Str
 /// Replaces every occurrence of each secret value (4+ chars) with `***`. Longest first, so a value that
 /// contains another is removed whole.
 pub fn scrub(line: &str, secrets: &BTreeMap<String, String>) -> String {
-    let mut vals: Vec<&str> = secrets.values().map(String::as_str).filter(|v| v.chars().count() >= 4).collect();
+    // Output is scrubbed one line at a time, so a multi-line value (a key file) is also removed line by line.
+    let mut vals: Vec<&str> = secrets.values().flat_map(|v| std::iter::once(v.as_str()).chain(v.lines())).filter(|v| v.chars().count() >= 4).collect();
     vals.sort_by_key(|v| std::cmp::Reverse(v.len()));
     let mut s = line.to_string();
     for v in vals {
