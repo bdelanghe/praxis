@@ -160,19 +160,22 @@ fn real_main() -> Result<()> {
             if json {
                 return print_json(&serde_json::json!({ "job": job, "state": snap.state_of(&id), "note": snap.state_note(&id), "digest": job.digest(), "runs": snap.q_job_runs(&id, Page::first()) }));
             }
-            let m = &job.manifest;
-            println!("{}\n", ops::describe(&snap, &id));
-            println!("from:      {}\nwhy:       {}\nkind:      {}\nboundary:  {}{}\nnetwork:   {}\npath:      {}\nsecrets:   {}\ninputs:    {}\neffect:    {}\nundo:      {}\ndigest:    sha256:{}\n",
-                job.asker, job.why, job.kind, m.boundary.as_str(), m.reason.as_ref().map(|r| format!("  (why: {r})")).unwrap_or_default(), if m.network { "yes" } else { "no" },
-                if m.path.is_empty() { "(the fixed session PATH)".into() } else { m.path.join(":") }, if m.secrets.is_empty() { "none".into() } else { m.secrets.join(", ") },
-                if m.inputs.is_empty() { "none".into() } else { m.inputs.iter().map(|i| i.name.clone()).collect::<Vec<_>>().join(", ") }, m.effect, m.undo.as_deref().unwrap_or("(an undo script)"), job.digest());
-            if let Some(h) = &job.hands {
-                println!("hands step: {h}");
-            } else if let Some(sha) = &job.script_sha256 {
-                let bytes = j.get_blob(sha)?;
-                for (n, l) in String::from_utf8_lossy(&bytes).lines().enumerate() {
-                    println!("{:>4}  {l}", n + 1);
+            println!("{}\n", ops::visible(&ops::describe(&snap, &id)));
+            println!("{}", ops::review(job));
+            let listing = |sha: &str| -> Result<()> {
+                for (n, l) in String::from_utf8_lossy(&j.get_blob(sha)?).lines().enumerate() {
+                    println!("{:>4}  {}", n + 1, ops::visible(l));
                 }
+                Ok(())
+            };
+            if let Some(h) = &job.hands {
+                println!("hands step: {}", ops::visible(h));
+            } else if let Some(sha) = &job.script_sha256 {
+                listing(sha)?;
+            }
+            if let Some(sha) = &job.manifest.undo_script_sha256 {
+                println!("\nundo script:");
+                listing(sha)?;
             }
         }
         "run" => {
@@ -185,11 +188,17 @@ fn real_main() -> Result<()> {
             let report = !flag(&mut a, "--no-report");
             let j = journal()?;
             let id = job_id(&j, &id)?;
-            let r = ops::run_job(&j, &id, &ctx(inputs, report)?, &mut |stream, line| if stream == "err" { eprintln!("{line}") } else { println!("{line}") })?;
-            eprintln!("== {}", r.run.summary);
+            // Writes here never panic: after a hangup or a closed pipe (`praxis run x | head`) println! would panic on the
+            // failed write, and the run would never be recorded, leaving the job Running. A lost line is the lesser harm.
+            use std::io::Write;
+            let say = |err: bool, line: &str| {
+                let _ = if err { writeln!(std::io::stderr().lock(), "{line}") } else { writeln!(std::io::stdout().lock(), "{line}") };
+            };
+            let r = ops::run_job(&j, &id, &ctx(inputs, report)?, &mut |stream, line| say(stream == "err", line))?;
+            say(true, &format!("== {}", r.run.summary));
             match &r.report {
-                Ok(_) => eprintln!("reported to the asker over chitin"),
-                Err(e) => eprintln!("could not report over chitin ({e}); tell the asker: {}", chitin::report_text(Snapshot::from_events(&j.load()?).job(&id).expect("just ran"), &r.run)),
+                Ok(_) => say(true, "reported to the asker over chitin"),
+                Err(e) => say(true, &format!("could not report over chitin ({e}); tell the asker: {}", chitin::report_text(Snapshot::from_events(&j.load()?).job(&id).expect("just ran"), &r.run))),
             }
             if !r.run.succeeded() {
                 std::process::exit(r.run.exit.filter(|c| *c != 0).unwrap_or(1));
