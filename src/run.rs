@@ -104,6 +104,13 @@ fn kill_group(pid: u32) {
     }
 }
 
+/// Whether a process with this pid exists and we may signal it: kill(pid, 0), what `kill -0` asks in job-name.sh.
+pub fn alive(pid: u32) -> bool {
+    // pid 0 or a negative pid would ask about a process group, not one process.
+    // SAFETY: kill(2) with signal 0 sends nothing; it takes plain integers and touches no memory of ours.
+    pid > 0 && pid <= i32::MAX as u32 && unsafe { kill(pid as i32, 0) } == 0
+}
+
 /// The signals that ask praxis to stop. The numbers are the same on Linux and macOS.
 const STOP_SIGNALS: [(i32, &str); 3] = [(1, "SIGHUP"), (2, "SIGINT"), (15, "SIGTERM")];
 const SIG_IGN: usize = 1;

@@ -15,6 +15,7 @@
 //! - `sandbox`, `remote`: the sandbox-exec, Lima and ssh boundaries `run` launches.
 //! - `secrets`: 1Password items resolved per job and scrubbed from output.
 //! - `report`: node facts and execution reports.
+//! - `live`: the one live-run check per name, Praxis's journal and start-run.sh's records, that both of them ask.
 //! - `ops`: the verbs (queue, run, retire, resume) over the journal.
 //! - `nodesync`: moving jobs to a node and results back over one forced ssh command.
 
@@ -27,6 +28,7 @@ pub mod facto;
 pub mod fold;
 pub mod import;
 pub mod journal;
+pub mod live;
 pub mod model;
 pub mod name;
 pub mod nodesync;
