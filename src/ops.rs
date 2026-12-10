@@ -5,7 +5,7 @@ use crate::clock;
 use crate::digest::sha256_hex;
 use crate::fold::Snapshot;
 use crate::journal::{Event, Journal};
-use crate::model::{default_boundary, Boundary, InputSpec, Job, Manifest, Mode, Mount, Run, Sitting, SittingRef, State};
+use crate::model::{default_boundary, Boundary, InputSpec, Job, Manifest, Mode, Mount, Run, RunStart, Sitting, SittingRef, State};
 use crate::run::{self, RunRequest};
 use crate::secrets::{self, SecretSource};
 use anyhow::{anyhow, bail, Result};
@@ -269,12 +269,71 @@ pub fn shell_word(s: &str) -> String {
 /// The exact line that applies what a dry run just showed: the job by its name when the name means this job
 /// (`Snapshot::job_named`), else by its id, with the same inputs.
 pub fn apply_line(snap: &Snapshot, job: &Job, inputs: &BTreeMap<String, String>) -> String {
+    run_line(snap, job, true, inputs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+}
+
+/// The command a run was started with, for its registration: as `apply_line`, with input values blanked.
+pub fn start_command(snap: &Snapshot, job: &Job, apply: bool, inputs: &BTreeMap<String, String>) -> String {
+    run_line(snap, job, apply, inputs.keys().map(|k| (k.as_str(), "<input>")))
+}
+
+fn run_line<'a>(snap: &Snapshot, job: &Job, apply: bool, inputs: impl Iterator<Item = (&'a str, &'a str)>) -> String {
     let named = !job.name.is_empty() && snap.job_named(&job.name).map_or(false, |x| x.id == job.id);
-    let mut line = format!("praxis run {} --apply", if named { &job.name } else { &job.id });
+    let mut line = format!("praxis run {}{}", if named { &job.name } else { &job.id }, if apply { " --apply" } else { "" });
     for (k, v) in inputs {
         line.push_str(&format!(" --input {}", shell_word(&format!("{k}={v}"))));
     }
     line
+}
+
+/// Who started a run: the seat (CHITIN_TITLE), else the login user.
+pub fn owner_of(env: &BTreeMap<String, String>) -> String {
+    ["CHITIN_TITLE", "USER", "LOGNAME"].iter().find_map(|k| env.get(*k).filter(|v| !v.is_empty()).cloned()).unwrap_or_else(|| "unknown".into())
+}
+
+/// Where a detached run's output goes while it runs.
+pub fn run_log_path(j: &Journal, run_id: &str) -> PathBuf {
+    j.dir().join("runs").join(format!("{run_id}.log"))
+}
+
+// A plain libc call, declared here rather than pulling in a crate.
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+/// Is process `pid` still there? Signal 0 checks without sending anything; only "no such process" (ESRCH, 3 on
+/// Linux and macOS) means gone, so a process we may not signal still counts as alive.
+pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: kill(2) takes plain integers and touches no memory of ours.
+    let r = unsafe { kill(pid as i32, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(3)
+}
+
+/// A run that started on `node` and whose process is gone without recording its end is marked stale: its end
+/// is recorded ("stale: ..."), and a job its apply left Running is set Failed so it can be run again. Returns the
+/// ids it marked. (A pid reused by another process keeps a run open; nothing here can tell them apart.)
+pub fn mark_stale(j: &Journal, node: &str) -> Result<Vec<String>> {
+    let snap = Snapshot::from_events(&j.load()?);
+    let mut marked = vec![];
+    for s in snap.open_starts() {
+        if s.node != node || pid_alive(s.pid) {
+            continue;
+        }
+        // It may have recorded its end just now, as it exited.
+        if Snapshot::from_events(&j.load()?).run_end(&s.id).is_some() {
+            continue;
+        }
+        let run = Run { id: s.id.clone(), job: s.job.clone(), name: s.name.clone(), started_at: s.started_at.clone(), ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: None, boundary_used: s.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary: format!("stale: its process (pid {}) is gone and never recorded an end", s.pid), dry: s.dry };
+        j.append(&Event::RunRecorded { at: clock::now_iso(), run })?;
+        if !s.dry && snap.state_of(&s.job) == State::Running {
+            set(j, &s.job, State::Failed, "praxis", &format!("run {} went stale", s.id))?;
+        }
+        marked.push(s.id.clone());
+    }
+    Ok(marked)
 }
 
 fn os_version() -> String {
@@ -311,9 +370,10 @@ pub struct RunResult {
     pub apply_line: Option<String>,
 }
 
-fn refused_run(job: &Job, why: &str) -> Run {
+/// `run_id`: the id a detached start already printed, so its refusal is found under it.
+fn refused_run(job: &Job, why: &str, run_id: Option<&str>) -> Run {
     let now = clock::now_iso();
-    Run { id: new_id(&format!("refused|{}", job.id)), job: job.id.clone(), name: job.name.clone(), started_at: now.clone(), ended_at: now, exit: None, signal: None, spawn_error: None, boundary_used: job.manifest.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary: format!("refused: {why}"), dry: false }
+    Run { id: run_id.map(String::from).unwrap_or_else(|| new_id(&format!("refused|{}", job.id))), job: job.id.clone(), name: job.name.clone(), started_at: now.clone(), ended_at: now, exit: None, signal: None, spawn_error: None, boundary_used: job.manifest.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary: format!("refused: {why}"), dry: false }
 }
 
 fn set(j: &Journal, id: &str, st: State, by: &str, reason: &str) -> Result<()> {
@@ -371,8 +431,8 @@ pub fn check_placement(job: &Job, node_id: &str) -> Result<()> {
 }
 
 /// A refusal is a fact too, so "why did nothing happen" has an answer in the record.
-fn record_refusal(j: &Journal, job: &Job, e: anyhow::Error) -> anyhow::Error {
-    match j.append(&Event::RunRecorded { at: clock::now_iso(), run: refused_run(job, &e.to_string()) }) {
+fn record_refusal(j: &Journal, job: &Job, ctx: &RunCtx, e: anyhow::Error) -> anyhow::Error {
+    match j.append(&Event::RunRecorded { at: clock::now_iso(), run: refused_run(job, &e.to_string(), ctx.run_id.as_deref()) }) {
         Ok(()) => e,
         Err(w) => w,
     }
@@ -409,7 +469,7 @@ fn check(j: &Journal, id: &str, ctx: &RunCtx) -> Result<(Job, Vec<u8>, PathBuf)>
     // job's state or advances its sitting: the apply that follows is the run.
     match gate(j, &snap, id, ctx, false, mode) {
         Ok((job, _)) => Ok((job, script, work)),
-        Err(e) => Err(record_refusal(j, &job, e)),
+        Err(e) => Err(record_refusal(j, &job, ctx, e)),
     }
 }
 
@@ -418,7 +478,7 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     let dry = mode == Mode::Dry;
     // 1. signed? (not used up yet) 2. only then fetch the secrets 3. still signed and runnable? 4. use the signature up 5. run.
     let (job, script, work) = check(j, id, ctx)?;
-    let refuse = |e: anyhow::Error| -> Result<RunResult> { Err(record_refusal(j, &job, e)) };
+    let refuse = |e: anyhow::Error| -> Result<RunResult> { Err(record_refusal(j, &job, ctx, e)) };
     let resolved = match secrets::resolve(&job, ctx.secret_source.as_ref()) {
         Ok(s) => s,
         Err(e) => return refuse(e),
@@ -438,7 +498,13 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
         j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: intent.id.clone(), job: id.into() })?;
         set(j, id, State::Running, "praxis", "run started")?;
     }
-    let outcome = run::execute(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()), dry, run_id: ctx.run_id.clone(), secrets: &resolved }, on_line);
+    // Registered as it starts: what, who, where, and the process and log to look at. Its end is the Run below.
+    let rid = ctx.run_id.clone().unwrap_or_else(|| new_id(&format!("run|{id}")));
+    let log = run_log_path(j, &rid);
+    let log = if log.exists() { log.to_string_lossy().to_string() } else { String::new() };
+    let start = RunStart { id: rid.clone(), job: job.id.clone(), name: job.name.clone(), command: start_command(&snap, &job, !dry, &ctx.inputs), owner: owner_of(&ctx.caller_env), dry, node: ctx.node_id.clone(), boundary: job.manifest.boundary, pid: std::process::id(), log, started_at: clock::now_iso() };
+    j.append(&Event::RunStarted { at: clock::now_iso(), start })?;
+    let outcome = run::execute(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()), dry, run_id: Some(rid), secrets: &resolved }, on_line);
     let outcome = match outcome {
         Ok(o) => o,
         Err(e) => {
@@ -998,6 +1064,51 @@ mod tests {
         let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap();
         assert_eq!(r.run.id, "0123456789ab", "the run records under the id its start printed");
         assert!(Snapshot::from_events(&w.j.load().unwrap()).q_job_runs(&job.id, crate::fold::Page::first()).iter().any(|x| x.id == "0123456789ab"));
+    }
+
+    #[test]
+    fn every_run_is_registered_with_what_who_where_and_its_end() {
+        let mut w = world();
+        let mut s = spec(&w, "a", "echo hi");
+        s.inputs = vec![InputSpec { name: "WHO".into(), kind: crate::model::InputKind::Word }];
+        let job = queue(&w.j, s).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        w.ctx.caller_env.insert("CHITIN_TITLE".into(), "seat-b".into());
+        w.ctx.inputs.insert("WHO".into(), "bobby".into());
+        let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap();
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert_eq!(snap.starts.len(), 1);
+        let st = &snap.starts[0];
+        assert_eq!((st.id.as_str(), st.job.as_str(), st.name.as_str()), (r.run.id.as_str(), job.id.as_str(), job.name.as_str()));
+        assert_eq!(st.command, format!("praxis run {} --apply --input 'WHO=<input>'", job.name), "input values are blanked");
+        assert_eq!((st.owner.as_str(), st.node.as_str(), st.boundary, st.pid, st.dry), ("seat-b", "test-node", Boundary::Session, std::process::id(), false));
+        assert!(!st.started_at.is_empty() && st.log.is_empty(), "a foreground run has no log file");
+        assert_eq!(snap.run_end(&st.id).map(|x| x.end_state()), Some(crate::model::RunState::Done));
+        assert!(snap.open_starts().is_empty());
+        assert_eq!(owner_of(&[("USER".to_string(), "u".to_string())].into()), "u", "without a seat, the login user");
+    }
+
+    #[test]
+    fn a_run_whose_process_died_without_an_end_is_marked_stale() {
+        let w = world();
+        let job = queue(&w.j, spec(&w, "a", "echo hi")).unwrap();
+        // a process that has come and gone
+        let mut gone = std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let dead = gone.id();
+        gone.wait().unwrap();
+        let start = |id: &str, pid: u32, node: &str| RunStart { id: id.into(), job: job.id.clone(), name: job.name.clone(), command: "praxis run x --apply".into(), owner: "seat-a".into(), dry: false, node: node.into(), boundary: Boundary::Session, pid, log: String::new(), started_at: clock::now_iso() };
+        for s in [start("aaaaaaaaaaaa", dead, "test-node"), start("bbbbbbbbbbbb", std::process::id(), "test-node"), start("cccccccccccc", dead, "elsewhere")] {
+            w.j.append(&Event::RunStarted { at: clock::now_iso(), start: s }).unwrap();
+        }
+        set(&w.j, &job.id, State::Running, "praxis", "run started").unwrap();
+        assert_eq!(mark_stale(&w.j, "test-node").unwrap(), vec!["aaaaaaaaaaaa".to_string()], "only the dead one on this node");
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        let end = snap.run_end("aaaaaaaaaaaa").unwrap();
+        assert_eq!(end.end_state(), crate::model::RunState::Stale);
+        assert!(end.summary.contains(&format!("pid {dead}")), "{}", end.summary);
+        assert_eq!(snap.state_of(&job.id), State::Failed, "the job is not left Running for good");
+        assert!(snap.run_end("bbbbbbbbbbbb").is_none() && snap.run_end("cccccccccccc").is_none());
+        assert!(mark_stale(&w.j, "test-node").unwrap().is_empty(), "marked once");
     }
 
     #[test]

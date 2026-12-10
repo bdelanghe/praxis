@@ -134,10 +134,10 @@ fn start_detached(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, repo
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::process::CommandExt;
     let rid = ops::new_id(&format!("run|{id}"));
-    let dir = j.dir().join("runs");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let log = dir.join(format!("{rid}.log"));
+    let log = ops::run_log_path(j, &rid);
+    let dir = log.parent().ok_or_else(|| anyhow!("no runs dir"))?;
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     let out = std::fs::OpenOptions::new().create_new(true).append(true).mode(0o600).open(&log).with_context(|| format!("create {}", log.display()))?;
     let mut c = std::process::Command::new(std::env::current_exe()?);
     c.args(["__run", id, "--run-id", rid.as_str(), "--apply"]);
@@ -246,6 +246,10 @@ fn real_main() -> Result<()> {
             let j = journal()?;
             let id = job_id(&j, &id)?;
             let mut c = ctx(inputs.clone(), report, apply)?;
+            if cmd == "run" {
+                // A run that died without recording its end would hold its job Running (and its name) for good.
+                ops::mark_stale(&j, &c.node_id)?;
+            }
             if cmd == "run" && apply {
                 // An apply starts detached and returns at once with one line. Refusals still come back here first.
                 ops::check_start(&j, &id, &c)?;

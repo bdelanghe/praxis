@@ -181,6 +181,7 @@ fn kind_of(e: &Event) -> &'static str {
         Event::ReportRecorded { .. } => "report-recorded",
         Event::ApprovalConsumed { .. } => "approval-consumed",
         Event::NodeSeen { .. } => "node-seen",
+        Event::RunStarted { .. } => "run-started",
     }
 }
 

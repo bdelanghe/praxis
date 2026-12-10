@@ -1,7 +1,7 @@
 //! Current state and the named queries, derived on read from the journal. Nothing here is stored:
 //! a sitting's state is computed from its steps, so finishing one step can never clear the whole row.
 use crate::journal::Event;
-use crate::model::{Boundary, Job, Run, Sitting, State};
+use crate::model::{Boundary, Job, Run, RunStart, Sitting, State};
 use crate::report::{Assessment, ExecutionReport, Node};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -60,6 +60,8 @@ pub struct Snapshot {
     pub nodes: Vec<Node>,
     /// (recorded at, report)
     pub reports: Vec<(String, ExecutionReport)>,
+    /// Every run's registration as it started, oldest first (`Event::RunStarted`).
+    pub starts: Vec<RunStart>,
 }
 
 #[derive(Serialize, Clone, PartialEq, Eq, Debug)]
@@ -104,6 +106,7 @@ impl Snapshot {
                     s.nodes.push(node.clone());
                 }
                 Event::ReportRecorded { at, report } => s.reports.push((at.clone(), report.clone())),
+                Event::RunStarted { start, .. } => s.starts.push(start.clone()),
             }
         }
         s
@@ -111,6 +114,14 @@ impl Snapshot {
 
     pub fn job(&self, id: &str) -> Option<&Job> {
         self.jobs.iter().find(|j| j.id == id)
+    }
+    /// The recorded end of run `id`, if it has one.
+    pub fn run_end(&self, id: &str) -> Option<&Run> {
+        self.runs.iter().find(|r| r.id == id)
+    }
+    /// Runs that started and have no end on the record: running, or gone without a word (`ops::mark_stale`).
+    pub fn open_starts(&self) -> Vec<&RunStart> {
+        self.starts.iter().filter(|s| self.run_end(&s.id).is_none()).collect()
     }
     pub fn sitting(&self, id: &str) -> Option<&Sitting> {
         self.sittings.iter().find(|s| s.id == id)

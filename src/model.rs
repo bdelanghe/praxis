@@ -432,6 +432,67 @@ impl Run {
     pub fn is_refusal(&self) -> bool {
         self.exit.is_none() && self.signal.is_none() && self.spawn_error.is_none() && self.summary.starts_with("refused:")
     }
+
+    /// How the run ended: stopped (praxis was asked to stop it), killed (a timeout or a signal), stale (its
+    /// process went away without recording an end; `ops::mark_stale`), else done, whatever its exit code.
+    pub fn end_state(&self) -> RunState {
+        if self.summary.starts_with("stale:") {
+            RunState::Stale
+        } else if self.summary.starts_with("interrupted:") {
+            RunState::Stopped
+        } else if self.signal.is_some() || self.summary.starts_with("timed out") {
+            RunState::Killed
+        } else {
+            RunState::Done
+        }
+    }
+}
+
+/// A run's state: live, or how it ended (`Run::end_state`).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum RunState {
+    Running,
+    Done,
+    Stopped,
+    Killed,
+    Stale,
+}
+
+impl RunState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunState::Running => "running",
+            RunState::Done => "done",
+            RunState::Stopped => "stopped",
+            RunState::Killed => "killed",
+            RunState::Stale => "stale",
+        }
+    }
+}
+
+/// The registration of a run as it starts: what, who, where, and which process and log to look at. Its end is
+/// the `Run` recorded under the same id.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct RunStart {
+    pub id: String,
+    pub job: String,
+    #[serde(default)]
+    pub name: String,
+    /// The command that started it, input values blanked.
+    pub command: String,
+    /// Who started it: the seat (CHITIN_TITLE), else the login user.
+    pub owner: String,
+    pub dry: bool,
+    /// The node it runs on, and the boundary it runs in there.
+    pub node: String,
+    pub boundary: Boundary,
+    /// The process running it: the detached `praxis __run`, or a foreground `praxis run`.
+    pub pid: u32,
+    /// Its log file while it runs; empty for a foreground run, whose output goes to the caller.
+    #[serde(default)]
+    pub log: String,
+    pub started_at: String,
 }
 
 #[cfg(test)]
@@ -471,6 +532,18 @@ mod tests {
         dry.dry_mode = true;
         assert_ne!(mk(dry).digest(), before, "declaring a dry mode is part of what is signed");
         assert_eq!((Mode::parse("dry"), Mode::parse("apply"), Mode::parse("x")), (Some(Mode::Dry), Some(Mode::Apply), None));
+    }
+
+    #[test]
+    fn a_run_ends_done_stopped_killed_or_stale() {
+        let run = |exit: Option<i32>, signal: Option<i32>, summary: &str| Run { id: "r".into(), job: "j".into(), name: String::new(), started_at: "a".into(), ended_at: "b".into(), exit, signal, spawn_error: None, boundary_used: Boundary::None, env_digest: String::new(), output_digest: String::new(), output_bytes: 0, approval: None, summary: summary.into(), dry: false };
+        assert_eq!(run(Some(0), None, "exit 0; 1 lines of output").end_state(), RunState::Done);
+        assert_eq!(run(Some(2), None, "exit 2; 1 lines of output").end_state(), RunState::Done, "a failure still ended on its own");
+        assert_eq!(run(None, Some(9), "interrupted: praxis got SIGTERM and killed the job; 0 lines of output").end_state(), RunState::Stopped);
+        assert_eq!(run(None, Some(9), "timed out after 1s and was killed; 0 lines of output").end_state(), RunState::Killed);
+        assert_eq!(run(None, Some(15), "killed by signal 15").end_state(), RunState::Killed);
+        assert_eq!(run(None, None, "stale: its process (pid 7) is gone and never recorded an end").end_state(), RunState::Stale);
+        assert_eq!(RunState::Stale.as_str(), "stale");
     }
 
     #[test]
