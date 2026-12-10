@@ -180,3 +180,26 @@ fn when_it_cannot_tell_whether_the_work_is_done_it_does_nothing() {
     assert!(o.stderr.ends_with("praxis: merge o/r#7: could not tell whether it is already done (check exit 2); not done, so a re-run cannot do it twice\n"), "{}", o.stderr);
     assert!(gh.calls().iter().all(|c| !c.starts_with("pr merge")), "no merge was tried");
 }
+
+/// A check that says not yet (1) until its third look, then done (0); its looks are counted in the stub state.
+const THIRD_LOOK: &str = "n=$(cat \"$STUB_STATE/looks\" 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > \"$STUB_STATE/looks\"; [ \"$n\" -ge 3 ]";
+
+#[test]
+fn praxis_wait_logs_every_wait_with_its_reason_and_next_look() {
+    let gh = Gh::new();
+    let o = gh.praxis(&["wait", "--reason", "checks of abc123 to pass", "--every", "20", "--max", "5", "--", "/bin/sh", "-c", THIRD_LOOK]);
+    assert_eq!((o.code, o.stdout.as_str()), (Some(0), ""), "{}", o.stderr);
+    let lines: Vec<&str> = o.stderr.lines().collect();
+    assert_eq!(lines.len(), 3, "{}", o.stderr);
+    assert!(lines[0].starts_with("praxis: waiting: checks of abc123 to pass; look 1 of 5 said not yet; next look in 20 s (at "), "{}", lines[0]);
+    assert!(lines[1].starts_with("praxis: waiting: checks of abc123 to pass; look 2 of 5 said not yet; next look in 20 s (at "), "{}", lines[1]);
+    assert_eq!(lines[2], "praxis: checks of abc123 to pass: done (look 3 of 5)");
+}
+
+#[test]
+fn praxis_wait_gives_up_after_its_looks_and_says_so() {
+    let gh = Gh::new();
+    let o = gh.praxis(&["wait", "--reason", "GitHub to say o/r#7 can merge", "--every", "20", "--max", "2", "--", "/bin/sh", "-c", "exit 1"]);
+    assert_eq!(o.code, Some(75), "{}", o.stderr);
+    assert!(o.stderr.ends_with("praxis: GitHub to say o/r#7 can merge: gave up waiting: still not done after 2 looks over 20 s\n"), "{}", o.stderr);
+}

@@ -13,7 +13,8 @@ claim-on-basis start/finish wrappers. Plan: `~/.lobby/ops/decisions/PLAN-2026-11
   `praxis gh -- <gh args>` waits out GitHub's rate limit and logs each wait, and `praxis gh --write W --read-back
   <check> -- <gh args>` reads GitHub's state before it calls an error answer a failure. `praxis once --what W
   --done-if <check> -- <command>` skips work already done (checks: `praxis github merged|reviewed|pr-open`), so a
-  job is safe to run again.
+  job is safe to run again. `praxis wait --reason WHY --every S --max N -- <check>` logs every wait with its reason
+  and next look, and a run's summary names any silence over a minute that no "next look in N s" line announced.
 
 Status: slices a-d of step 2. `nix develop -c cargo test`: 64 passed (run by claude-break-glass,
 2026-11-07). Slice e (sandbox-exec backend, per-job 1Password secrets): 78 tests passed. Slice f (`vm` via limactl,

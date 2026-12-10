@@ -7,6 +7,9 @@
 //! - `praxis once --what <what> --done-if <check...> -- <command...>`: runs the command only when the check says
 //!   the work is not done yet, so re-running a job that posts or merges is safe.
 //! - `praxis github merged|reviewed|pr-open ...`: the checks for that, read from GitHub through `gh`.
+//! - `praxis wait --reason <why> --every <s> --max <looks> -- <check...>`: looks until the check says done, and
+//!   logs every wait with its reason and its next look, so a run never waits silently. `praxis run` flags in its
+//!   summary any silence over a minute that no "next look in N s" line announced (run.rs).
 //!
 //! A check is any command: exit 0 yes, 1 no, anything else cannot tell. Everything logged goes to stderr with the
 //! prefix `praxis: `, so `$(praxis gh -- ...)` captures only GitHub's answer. `PRAXIS_WAIT_SCALE` (for tests)
@@ -34,6 +37,9 @@ pub const USAGE: &str = "in a job (logs go to stderr, answers to stdout):
   praxis github merged OWNER/REPO PR           the pull request is merged
   praxis github reviewed OWNER/REPO PR LOGIN   it has a review by LOGIN (any case)
   praxis github pr-open OWNER/REPO BRANCH      an open pull request has that head branch
+  praxis wait --reason WHY --every SECONDS --max LOOKS -- <check...>
+        looks until <check> says 0; each wait logged with WHY and the next look; 75 after LOOKS looks,
+        the check's own status when it says neither 0 nor 1
   a check exits 0 yes, 1 no, anything else cannot tell; 75 means GitHub's rate limit refused every try";
 
 /// What a command answered.
@@ -291,6 +297,49 @@ fn cmd_github(args: &[String], w: &mut dyn World) -> Result<i32, String> {
     Ok(v.code())
 }
 
+/// Looks with `check` until it says done, at most `max` times, `every` seconds apart; each wait between looks is
+/// logged with `reason` and the next look. Status: 0 done; 75 when it still said not yet at the last look; the
+/// check's own status when it said neither (a failed check is not waited out).
+pub fn wait_until(w: &mut dyn World, reason: &str, every: u64, max: u32, argv: &[String]) -> i32 {
+    for look in 1..=max {
+        match check(w, argv) {
+            Verdict::Yes => {
+                say(w, &format!("{reason}: done (look {look} of {max})"));
+                return 0;
+            }
+            Verdict::No if look < max => wait(w, every, &format!("{reason}; look {look} of {max} said not yet")),
+            Verdict::No => {}
+            Verdict::Unknown(c) => {
+                say(w, &format!("{reason}: stopped waiting: the check exited {c}, neither done (0) nor not yet (1)"));
+                return c;
+            }
+        }
+    }
+    say(w, &format!("{reason}: gave up waiting: still not done after {max} looks over {} s", u64::from(max.saturating_sub(1)) * every));
+    GAVE_UP
+}
+
+/// `praxis wait --reason WHY --every SECONDS --max LOOKS -- <check...>`.
+fn cmd_wait(args: &[String], w: &mut dyn World) -> Result<i32, String> {
+    let (mut reason, mut every, mut max, mut i) = (None::<String>, None::<u64>, None::<u32>, 0);
+    let argv = loop {
+        let value = || args.get(i + 1).cloned().ok_or_else(|| format!("{} needs a value", args[i]));
+        match args.get(i).map(String::as_str) {
+            Some("--") => break &args[i + 1..],
+            Some("--reason") => reason = Some(value()?),
+            Some("--every") => every = Some(value()?.parse().map_err(|_| "--every needs whole seconds")?),
+            Some("--max") => max = Some(value()?.parse().map_err(|_| "--max needs a whole number of looks")?),
+            Some(other) => return Err(format!("praxis wait: unknown option {other}; the check goes after --")),
+            None => return Err("praxis wait needs -- before the check".into()),
+        }
+        i += 2;
+    };
+    match (reason.filter(|r| !r.trim().is_empty()), every.filter(|e| *e > 0), max.filter(|m| *m > 0)) {
+        (Some(reason), Some(every), Some(max)) if !argv.is_empty() => Ok(wait_until(w, &reason, every, max, argv)),
+        _ => Err("praxis wait needs --reason, --every (at least 1 s), --max (at least 1 look) and a check after --".into()),
+    }
+}
+
 /// `praxis gh [--write WHAT --read-back <check...>] -- <gh args>`.
 fn cmd_gh(args: &[String], w: &mut dyn World) -> Result<i32, String> {
     let (mut what, mut read_back, mut i) = (None::<String>, vec![], 0);
@@ -336,6 +385,7 @@ pub fn command(cmd: &str, args: &[String], w: &mut dyn World) -> Option<i32> {
         "gh" => cmd_gh(args, w),
         "once" => cmd_once(args, w),
         "github" => cmd_github(args, w),
+        "wait" => cmd_wait(args, w),
         _ => return None,
     };
     Some(r.unwrap_or_else(|e| {
@@ -604,6 +654,55 @@ mod tests {
             let args: Vec<String> = bad.split(' ').map(String::from).collect();
             assert_eq!(command(cmd, &args, &mut w), Some(BAD_USAGE), "{cmd} {bad}");
             assert!(w.calls.is_empty(), "{cmd} {bad} ran {:?}", w.calls);
+        }
+    }
+
+    #[test]
+    fn every_wait_says_its_reason_and_when_it_looks_again() {
+        let mut w = Fake::with(vec![ans(1, "", ""), ans(1, "", ""), ans(0, "", "")]);
+        assert_eq!(wait_until(&mut w, "checks of abc123 to pass", 20, 5, &argv("checks-pass abc123")), 0);
+        assert_eq!(w.calls.len(), 3);
+        assert_eq!(w.sleeps, vec![20, 20]);
+        assert_eq!(
+            w.log(),
+            "praxis: waiting: checks of abc123 to pass; look 1 of 5 said not yet; next look in 20 s (at 00:00:20Z)\n\
+             praxis: waiting: checks of abc123 to pass; look 2 of 5 said not yet; next look in 20 s (at 00:00:20Z)\n\
+             praxis: checks of abc123 to pass: done (look 3 of 5)\n"
+        );
+    }
+
+    #[test]
+    fn a_wait_that_runs_out_of_looks_says_so_and_does_not_sleep_after_the_last() {
+        let mut w = Fake::with(vec![ans(1, "", ""); 3]);
+        assert_eq!(wait_until(&mut w, "GitHub to say o/r#7 can merge", 60, 3, &argv("mergeable o/r 7")), GAVE_UP);
+        assert_eq!(w.sleeps, vec![60, 60]);
+        assert!(w.log().ends_with("praxis: GitHub to say o/r#7 can merge: gave up waiting: still not done after 3 looks over 120 s\n"), "{}", w.log());
+    }
+
+    #[test]
+    fn a_check_that_fails_stops_the_wait_with_its_status() {
+        let mut w = Fake::with(vec![ans(1, "", ""), ans(4, "", "o/r#7 conflicts with main\n")]);
+        assert_eq!(wait_until(&mut w, "GitHub to say o/r#7 can merge", 60, 10, &argv("mergeable o/r 7")), 4);
+        assert_eq!(w.sleeps, vec![60]);
+        assert!(w.log().ends_with("o/r#7 conflicts with main\npraxis: GitHub to say o/r#7 can merge: stopped waiting: the check exited 4, neither done (0) nor not yet (1)\n"), "{}", w.log());
+    }
+
+    #[test]
+    fn a_rate_limit_wait_is_the_same_logged_wait() {
+        // praxis gh waits through the same `wait` as praxis wait: one line shape for every wait in a run.
+        let mut w = Fake::with(vec![limited(), ans(0, "", "")]);
+        assert!(gh(&mut w, &argv("api user")).is_some());
+        let line = w.log();
+        assert!(line.starts_with("praxis: waiting: ") && line.trim_end().ends_with("next look in 60 s (at 00:01:00Z)"), "{line}");
+    }
+
+    #[test]
+    fn wait_command_lines_that_cannot_be_read_run_nothing() {
+        for bad in ["--every 20 --max 3 -- c", "--reason r --max 3 -- c", "--reason r --every 20 -- c", "--reason r --every 0 --max 3 -- c", "--reason r --every 20 --max 0 -- c", "--reason r --every x --max 3 -- c", "--reason r --every 20 --max 3 --", "--reason r --every 20 --max 3 c", "--reason"] {
+            let mut w = Fake::default();
+            let args: Vec<String> = bad.split(' ').map(String::from).collect();
+            assert_eq!(command("wait", &args, &mut w), Some(BAD_USAGE), "{bad}");
+            assert!(w.calls.is_empty() && w.sleeps.is_empty(), "{bad}");
         }
     }
 }

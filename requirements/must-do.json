@@ -205,12 +205,19 @@
       "area": "in-job",
       "must": "A run always says what it is doing: no silent waits; every wait is logged with its reason and when it will look again.",
       "runner_today": "waiting for checks, next look in 60 s",
-      "status": "missing",
+      "status": "now",
       "tests": [
-        "silence_is_still_described"
+        "silence_is_still_described",
+        "every_wait_says_its_reason_and_when_it_looks_again",
+        "a_wait_that_runs_out_of_looks_says_so_and_does_not_sleep_after_the_last",
+        "a_check_that_fails_stops_the_wait_with_its_status",
+        "a_rate_limit_wait_is_the_same_logged_wait",
+        "praxis_wait_logs_every_wait_with_its_reason_and_next_look",
+        "praxis_wait_gives_up_after_its_looks_and_says_so",
+        "a_silence_nobody_announced_is_named_in_the_summary",
+        "an_announced_wait_is_not_a_silence_until_it_overruns"
       ],
-      "praxis_has": "the run report measures the longest silent gap and says when nothing was printed",
-      "gap": "measured after the fact only: nothing makes a job log its waits"
+      "praxis_has": "praxis wait --reason --every --max -- <check> logs every wait with its reason and next look (praxis gh waits the same way); the run summary names any silence over a minute that no \"next look in N s\" line announced"
     },
     {
       "id": 16,
