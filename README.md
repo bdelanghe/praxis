@@ -21,3 +21,7 @@ forced command `praxis node-serve`. The node runs only what its OWN chitin holds
 never grants execution. Example authorized_keys line on the node:
 `command="env PRAXIS_NODE=orthrus PRAXIS_NO_SECRETS=1 /path/to/praxis node-serve",restrict ssh-ed25519 AAAA...`
 The cypher in `queries/` has not been run against a live facto.
+
+## What Praxis must be able to do
+
+`requirements/must-do.json` is Bobby's list (2026-12-10) of what Praxis must do before it replaces the runner (start-run.sh, runs.sh). Each item is `now`, `pr` or `missing`, and `tests/must_do.rs` holds every claim to evidence: a `now` item names the tests that show it, a `pr` item links its pull request, and a `missing` item says what is missing. Praxis is done when every item is `now`.
