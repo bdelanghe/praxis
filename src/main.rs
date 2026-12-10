@@ -170,15 +170,54 @@ fn start_detached(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, repo
     for (k, v) in inputs {
         c.arg("--input").arg(format!("{k}={v}"));
     }
-    c.stdin(std::process::Stdio::null()).stdout(out.try_clone()?).stderr(out);
+    // Its stdin carries the start ticket (ops::detached_start_ticket), then closes.
+    c.stdin(std::process::Stdio::piped()).stdout(out.try_clone()?).stderr(out);
     // SAFETY: setsid(2) is async-signal-safe and touches no memory of ours; it runs in the child before exec.
     unsafe {
         c.pre_exec(|| if setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
     }
-    c.spawn().context("start the run")?;
     let snap = Snapshot::from_events(&j.load()?);
-    let label = snap.job(id).map(|x| if x.name.is_empty() { x.id.clone() } else { x.name.clone() }).unwrap_or_else(|| id.to_string());
+    let job = snap.job(id).ok_or_else(|| anyhow!("no job {id}"))?;
+    let label = if job.name.is_empty() { job.id.clone() } else { job.name.clone() };
+    let ticket = ops::detached_start_ticket(job, inputs, &rid);
+    let mut child = c.spawn().context("start the run")?;
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("the run has no stdin for its start ticket"))?;
+        // A run that has already exited cannot read it; what it recorded, or its log, says why (below).
+        let _ = stdin.write_all(ticket.as_bytes());
+    }
+    await_started(j, &rid, &mut child, &log)?;
     Ok(format!("started {label}, run {rid}, apply; log {}; check: praxis runs", log.display()))
+}
+
+/// Says "started" only once the run has really started: it waits until the run registers its start, and fails
+/// with the reason when the run records a refusal instead (a second start, an expired signature, a secret that
+/// cannot be read) or exits without either. The run's own gate, signature use and secrets all happen before
+/// it registers, so a start that printed "started" is one that passed them.
+fn await_started(j: &Journal, rid: &str, child: &mut std::process::Child, log: &std::path::Path) -> Result<()> {
+    loop {
+        let snap = Snapshot::from_events(&j.load()?);
+        if snap.starts.iter().any(|s| s.id == rid) {
+            return Ok(());
+        }
+        if let Some(r) = snap.run_end(rid) {
+            bail!("run {rid} did not start: {}", r.summary);
+        }
+        if let Some(status) = child.try_wait()? {
+            // It may have registered or refused just before it exited.
+            let snap = Snapshot::from_events(&j.load()?);
+            if snap.starts.iter().any(|s| s.id == rid) {
+                return Ok(());
+            }
+            if let Some(r) = snap.run_end(rid) {
+                bail!("run {rid} did not start: {}", r.summary);
+            }
+            let last = std::fs::read_to_string(log).ok().and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()).map(|l| ops::visible(l)));
+            bail!("run {rid} did not start: it exited ({status}) before it registered; {}; log {}", last.unwrap_or_else(|| "it wrote nothing".into()), log.display());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 /// What this praxis can do, for wrappers deciding whether to hand over to it (start-run.praxis.sh, fleet-run.praxis):
@@ -420,6 +459,10 @@ fn real_main() -> Result<()> {
                 if rid.len() != 12 || !rid.chars().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()) {
                     bail!("run id {rid:?} is not 12 lowercase hex characters");
                 }
+                // The foreground start's ticket, on stdin: no ticket that matches, no run.
+                let mut ticket = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut ticket).context("read the start ticket")?;
+                ops::check_detached_start_ticket(&j, &id, &inputs, &rid, &ticket)?;
                 c.run_id = Some(rid);
             }
             // Writes here never panic: after a hangup or a closed pipe (`praxis run x | head`) println! would panic on the

@@ -61,6 +61,10 @@ pub fn check(snap: &Snapshot, runs: &Path, name: &str, except: &str) -> Option<S
     if let Some(j) = snap.open_named(name).into_iter().find(|o| o.id != except && snap.state_of(&o.id) == State::Running) {
         return Some(format!("a run of {name} is live (praxis job {}); one live run per name", j.id));
     }
+    // A registered run with no end whose process still runs, dry ones too: a dry run never sets its job Running.
+    if let Some(s) = snap.open_starts().into_iter().find(|s| s.name == name && crate::ops::pid_alive(s.pid)) {
+        return Some(format!("a run of {name} is live (praxis run {}, {}); one live run per name", s.id, if s.dry { "dry" } else { "apply" }));
+    }
     runner_live(runs, name).map(|(id, pid)| format!("a run of {name} is live (start-run run {id}, pid {pid}); one live run per name"))
 }
 

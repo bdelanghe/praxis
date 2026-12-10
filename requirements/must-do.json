@@ -180,12 +180,12 @@
         "a_write_that_answered_with_an_error_but_happened_is_done",
         "a_write_that_answered_with_an_error_and_did_not_happen_is_failed",
         "a_write_whose_state_cannot_be_read_is_unknown_not_failed",
-        "a_write_the_rate_limit_always_refused_changed_nothing_and_is_not_read_back",
+        "a_write_the_rate_limit_refused_is_read_back_and_never_sent_again",
         "praxis_github_waits_out_the_rate_limit_and_passes_the_answer_through",
         "praxis_github_gives_up_with_75_and_says_nothing_changed",
         "a_local_job_is_told_which_praxis_runs_it"
       ],
-      "praxis_has": "every GitHub call through cake (src/injob.rs through_cake), as a job's \"$PRAXIS_BIN\" github: waits out the rate limit; gh_write reads GitHub's state back after an error answer from a cake write verb, but cake has no narrow write verb yet, so praxis gh refuses writes (item 16); PRAXIS_BIN is not yet set for vm or remote jobs"
+      "praxis_has": "every GitHub call through cake (src/injob.rs through_cake), as a job's \"$PRAXIS_BIN\" github: reads wait out the rate limit; a write is sent once, and a rate-limit refusal of it is read back, never re-sent (one write verb may make several calls); gh_write reads GitHub's state back after an error answer from a cake write verb, but cake has no narrow write verb yet, so praxis gh refuses writes (item 16); PRAXIS_BIN is not yet set for vm or remote jobs"
     },
     {
       "id": 14,

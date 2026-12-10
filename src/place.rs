@@ -119,6 +119,9 @@ pub fn fits(node: &Node, job: &Job) -> Result<(), Vec<String>> {
     for w in work(job).iter().filter(|w| l.refuses.contains(&w.as_str())) {
         bad.push(format!("a {} node takes no {w} work", node.kind.map_or("", NodeKind::as_str)));
     }
+    if node.kind.is_none() && !work(job).is_empty() {
+        bad.push(format!("{} announced no kind, so its limits are unknown and it takes no heavy work (praxis node announce --kind)", node.id));
+    }
     if bad.is_empty() { Ok(()) } else { Err(bad) }
 }
 
@@ -167,14 +170,21 @@ pub fn picks_itself(snap: &Snapshot, job: &Job, here: &str) -> Result<(), String
 
 /// Can this node run the job? Checked before anything is consumed. An `anywhere` job the chooser placed on another
 /// node runs there, never here: the placement is the claim that makes it run once across the fleet. Beyond that,
-/// a node that has not announced itself is not checked.
+/// a node that has not announced itself is not checked, except that it takes no heavy work: its limits are unknown
+/// (PRAXIS_NODE unset, or a node with no fact), and phobos's must hold wherever they cannot be read.
 pub fn check_here(snap: &Snapshot, job: &Job, here: &str) -> Result<()> {
     if job.manifest.runs_on.as_deref() == Some("anywhere") {
         if let Some((there, _)) = snap.placement(&job.id).filter(|(n, _)| *n != here) {
             bail!("job {} was placed by the chooser on {there} and this node is {here}; it runs there, once", job.id);
         }
     }
-    let Some(n) = node(snap, here) else { return Ok(()) };
+    let Some(n) = node(snap, here) else {
+        let w = work(job);
+        if !w.is_empty() {
+            bail!("job {} does {} work, and this node ({here}) has not announced itself, so its limits are unknown; set PRAXIS_NODE and run praxis node announce --kind, or run it where the limits are known", job.id, w.join(", "));
+        }
+        return Ok(());
+    };
     let mut n = n.clone();
     n.online = true; // it is running this check
     if let Err(why) = fits(&n, job) {
@@ -323,6 +333,23 @@ mod tests {
         stay.manifest.runs_on = None;
         assert!(reason(&snap, &stay, "phobos").starts_with("manual: the manifest names boundary none; it runs where it was queued; limits here: "));
         assert!(check_here(&snap, &doing("a00000000002", &["build"]), "phobos").unwrap_err().to_string().contains("cannot run on phobos: a phobos node takes no build work"));
-        assert!(check_here(&snap, &doing("a00000000002", &["build"]), "unannounced").is_ok(), "a node with no fact keeps today's behaviour");
+        assert!(check_here(&snap, &doing("a00000000002", &[]), "unannounced").is_ok(), "light work on a node with no fact keeps today's behaviour");
+    }
+
+    #[test]
+    fn a_node_whose_limits_are_unknown_takes_no_heavy_work() {
+        // PRAXIS_NODE unset ("unannounced") or a node with no fact: no limits can be read, so no heavy work runs there.
+        let snap = Snapshot::from_events(&[Event::NodeSeen { at: "t".into(), node: n("odd", None) }]);
+        for here in ["unannounced", "never-seen"] {
+            let e = check_here(&snap, &doing("a00000000002", &["build"]), here).unwrap_err().to_string();
+            assert!(e.contains("has not announced itself, so its limits are unknown"), "{e}");
+            assert!(check_here(&snap, &doing("a00000000003", &["heavy"]), here).is_err(), "{here}");
+            assert!(check_here(&snap, &doing("a00000000004", &[]), here).is_ok(), "{here}: light work runs");
+        }
+        // a node announced with no kind: its limits are unknown too
+        let e = check_here(&snap, &doing("a00000000002", &["heavy"]), "odd").unwrap_err().to_string();
+        assert!(e.contains("odd announced no kind, so its limits are unknown"), "{e}");
+        assert!(check_here(&snap, &doing("a00000000004", &[]), "odd").is_ok());
+        assert!(choose(&[n("odd", None)], &doing("a00000000002", &["nix"])).is_err(), "the chooser agrees: no heavy work on a node of no kind");
     }
 }
