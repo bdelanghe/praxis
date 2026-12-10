@@ -69,11 +69,11 @@ fn a_job_placed_on_orthrus_runs_there_under_its_own_approval_and_the_result_come
     assert!(shown.status.success(), "{}", text(&shown));
     let digest = serde_json::from_slice::<serde_json::Value>(&shown.stdout).unwrap()["digest"].as_str().unwrap().to_string();
     let run_env = [("PRAXIS_CHITIN_JOBS", chitin.to_str().unwrap()), ("PRAXIS_INTERPRETER", "/bin/sh"), ("PRAXIS_NO_SECRETS", "1")];
-    let unsigned = praxis(&home, &orthrus, "orthrus", &run_env, &["run", &id, "--no-report"]);
+    let unsigned = praxis(&home, &orthrus, "orthrus", &run_env, &["run", &id, "--apply", "--no-report"]);
     assert!(!unsigned.status.success() && text(&unsigned).contains("NOT-APPROVED"), "{}", text(&unsigned));
-    let approval = serde_json::json!({ "id": "aabbccddeeff", "as": "bobby", "to": "seat-a", "text": format!("praxis-job: {id}\npraxis-digest: sha256:{digest}\n"), "signed": { "at": praxis::clock::iso(praxis::clock::now_secs()), "verifier": "webauthn" }, "delivery": { "outcome": "written" }, "closed": null });
+    let approval = serde_json::json!({ "id": "aabbccddeeff", "as": "bobby", "to": "seat-a", "text": format!("praxis-job: {id}\npraxis-digest: sha256:{digest}\npraxis-mode: apply\n"), "signed": { "at": praxis::clock::iso(praxis::clock::now_secs()), "verifier": "webauthn" }, "delivery": { "outcome": "written" }, "closed": null });
     fs::write(chitin.join("aabbccddeeff.json"), approval.to_string()).unwrap();
-    let ran = praxis(&home, &orthrus, "orthrus", &run_env, &["run", &id, "--no-report"]);
+    let ran = praxis(&home, &orthrus, "orthrus", &run_env, &["run", &id, "--apply", "--no-report"]);
     assert!(ran.status.success(), "{}", text(&ran));
     assert!(text(&ran).contains("hello-orthrus"), "{}", text(&ran));
 

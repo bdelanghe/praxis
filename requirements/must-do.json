@@ -43,12 +43,17 @@
       "area": "starting",
       "must": "Dry by default: a job changes nothing without --apply, and a dry run ends by printing the exact line that applies it.",
       "runner_today": "feedback: dry by default",
-      "status": "missing",
+      "status": "now",
       "tests": [
-        "queue_then_sign_then_run_records_the_whole_story"
-      ],
-      "praxis_has": "nothing runs without Bobby's signed intent",
-      "gap": "no dry or apply mode: a signed run is always real, and nothing prints an apply line"
+        "run_is_dry_by_default_and_its_last_line_applies_it",
+        "a_dry_run_of_a_job_without_a_dry_mode_runs_nothing_and_still_prints_the_apply_line",
+        "a_dry_run_changes_nothing_and_ends_with_the_line_that_applies_it",
+        "a_job_without_a_dry_mode_is_not_run_dry",
+        "an_apply_is_refused_on_a_dry_signature",
+        "an_apply_does_not_ride_on_a_dry_signature",
+        "the_job_is_told_whether_it_is_a_dry_run",
+        "a_dry_mode_is_signed_and_a_job_without_one_digests_as_before"
+      ]
     },
     {
       "id": 5,

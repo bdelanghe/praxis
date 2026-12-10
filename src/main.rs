@@ -14,7 +14,9 @@ use std::path::PathBuf;
 const USAGE: &str = "usage:
   praxis list [--json]                         what is waiting (and what needs you)
   praxis show <id|name> [--json]               the review: script, boundary, effect, undo, state
-  praxis run <id|name> [--input NAME=value]... [--no-report]
+  praxis run <id|name> [--apply] [--input NAME=value]... [--no-report]
+        dry by default: the job gets PRAXIS_MODE=dry, runs only if it declared --dry-mode, changes nothing,
+        and the last line printed is the one that applies it; --apply does it (PRAXIS_MODE=apply)
   praxis log <id|name>                         the last run's output (for a name: its latest run, any version)
         a name (fleet:job-name/1, e.g. land/home) means its open job, else its latest version
   praxis live <name>                           is a run of <name> live, praxis's or start-run's? 0 and one line: yes; 1: no; 2: cannot tell
@@ -23,7 +25,7 @@ const USAGE: &str = "usage:
         [--network] [--mount ro:/p|rw:/p]... [--secret ITEM]... [--input NAME:word|digits|text]...
         [--require-os macos|linux] [--require-arch aarch64|x86_64] [--require-mem-gb N] [--require-gui]
         [--require-capability C]... [--max-cost N] [--data-in BYTES] [--data-out BYTES]
-        [--timeout SECS] [--sitting ID --ord N] [--hands TEXT] [--no-chitin] (<script-file> | -)
+        [--timeout SECS] [--sitting ID --ord N] [--hands TEXT] [--dry-mode] [--sign apply|dry] [--no-chitin] (<script-file> | -)
   praxis sitting new --title T --asker SEAT
   praxis retire <id|name> --reason R [--by WHO]
   praxis resume <id|name>                      Bobby did what a hands step asked
@@ -88,7 +90,7 @@ fn job_id(j: &Journal, arg: &str) -> Result<String> {
 fn caller_env() -> BTreeMap<String, String> {
     std::env::vars().collect()
 }
-fn ctx(inputs: BTreeMap<String, String>, report: bool) -> Result<RunCtx> {
+fn ctx(inputs: BTreeMap<String, String>, report: bool, apply: bool) -> Result<RunCtx> {
     let home = home()?;
     // A node with PRAXIS_NO_SECRETS (orthrus, until a per-job service account exists) refuses every secret item.
     let secret_source: Box<dyn praxis::secrets::SecretSource> = if std::env::var("PRAXIS_NO_SECRETS").is_ok() {
@@ -106,6 +108,7 @@ fn ctx(inputs: BTreeMap<String, String>, report: bool) -> Result<RunCtx> {
         inputs,
         interpreter: std::env::var("PRAXIS_INTERPRETER").unwrap_or_else(|_| praxis::run::DEFAULT_INTERPRETER.into()),
         report,
+        apply,
     })
 }
 
@@ -198,6 +201,9 @@ fn real_main() -> Result<()> {
                 inputs.insert(k, v);
             }
             let report = !flag(&mut a, "--no-report");
+            // Dry by default: without --apply the job runs with PRAXIS_MODE=dry (only if it declared a dry mode) and
+            // nothing is used up or moved; the last line printed is the one that applies it.
+            let apply = flag(&mut a, "--apply");
             let j = journal()?;
             let id = job_id(&j, &id)?;
             // Writes here never panic: after a hangup or a closed pipe (`praxis run x | head`) println! would panic on the
@@ -206,8 +212,16 @@ fn real_main() -> Result<()> {
             let say = |err: bool, line: &str| {
                 let _ = if err { writeln!(std::io::stderr().lock(), "{line}") } else { writeln!(std::io::stdout().lock(), "{line}") };
             };
-            let r = ops::run_job(&j, &id, &ctx(inputs, report)?, &mut |stream, line| say(stream == "err", line))?;
+            let r = ops::run_job(&j, &id, &ctx(inputs, report, apply)?, &mut |stream, line| say(stream == "err", line))?;
             say(true, &format!("== {}", r.run.summary));
+            if let Some(line) = &r.apply_line {
+                say(false, "dry run: nothing was applied. To apply:");
+                say(false, line);
+                if !r.run.succeeded() {
+                    std::process::exit(r.run.exit.filter(|c| *c != 0).unwrap_or(1));
+                }
+                return Ok(());
+            }
             match &r.report {
                 Ok(_) => say(true, "reported to the asker over chitin"),
                 Err(e) => say(true, &format!("could not report over chitin ({e}); tell the asker: {}", chitin::report_text(Snapshot::from_events(&j.load()?).job(&id).expect("just ran"), &r.run))),
@@ -309,6 +323,13 @@ fn real_main() -> Result<()> {
             };
             s.hands = opt(&mut a, "--hands")?;
             let no_chitin = flag(&mut a, "--no-chitin");
+            s.dry_mode = flag(&mut a, "--dry-mode");
+            // What the requested signature covers: an apply signature covers dry runs too; a dry one never an apply.
+            let sign = match opt(&mut a, "--sign")?.as_deref() {
+                None | Some("apply") => praxis::model::Mode::Apply,
+                Some("dry") => praxis::model::Mode::Dry,
+                Some(o) => bail!("--sign dry|apply, not {o}"),
+            };
             match (s.hands.is_some(), a.as_slice()) {
                 (true, []) => {}
                 (false, [f]) if f == "-" => {
@@ -324,7 +345,7 @@ fn real_main() -> Result<()> {
             let job = ops::queue(&j, s, &names)?;
             // The job is journaled first; asking chitin for Bobby's signature may fail without losing it.
             let signing = if no_chitin { "not asked for a signature (--no-chitin)".to_string() } else {
-                match chitin::queue_intent(&home()?, &job) { Ok(o) => format!("signature requested over chitin ({o})"), Err(e) => format!("queued, but chitin did not take the signature request: {e}") }
+                match chitin::queue_intent(&home()?, &job, sign) { Ok(o) => format!("signature requested over chitin ({o})"), Err(e) => format!("queued, but chitin did not take the signature request: {e}") }
             };
             if json {
                 return print_json(&serde_json::json!({ "id": job.id, "link": praxis::fold::job_link(&job.id), "digest": job.digest(), "signing": signing }));
@@ -425,7 +446,7 @@ fn real_main() -> Result<()> {
         "resume" => {
             let j = journal()?;
             let id = &job_id(&j, a.first().ok_or_else(|| anyhow!("resume <id|name>"))?)?;
-            ops::resume(&j, id, &ctx(BTreeMap::new(), false)?)?;
+            ops::resume(&j, id, &ctx(BTreeMap::new(), false, true)?)?;
             println!("resumed {id}");
         }
         "query" => {

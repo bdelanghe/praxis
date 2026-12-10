@@ -5,7 +5,7 @@ use crate::clock;
 use crate::digest::sha256_hex;
 use crate::fold::Snapshot;
 use crate::journal::{Event, Journal};
-use crate::model::{default_boundary, Boundary, InputSpec, Job, Manifest, Mount, Run, Sitting, SittingRef, State};
+use crate::model::{default_boundary, Boundary, InputSpec, Job, Manifest, Mode, Mount, Run, Sitting, SittingRef, State};
 use crate::run::{self, RunRequest};
 use crate::secrets::{self, SecretSource};
 use anyhow::{anyhow, bail, Result};
@@ -45,6 +45,8 @@ pub struct QueueSpec {
     pub script: Option<Vec<u8>>,
     pub hands: Option<String>,
     pub sitting: Option<SittingRef>,
+    /// The script honors PRAXIS_MODE=dry (see `Manifest::dry_mode`).
+    pub dry_mode: bool,
 }
 
 pub fn new_sitting(j: &Journal, title: &str, asker: &str) -> Result<Sitting> {
@@ -110,6 +112,7 @@ pub fn queue(j: &Journal, spec: QueueSpec, names: &crate::name::Spec) -> Result<
             requires: spec.requires,
             data: spec.data,
             runs_on: spec.runs_on,
+            dry_mode: spec.dry_mode,
         },
         sitting: spec.sitting,
         supersedes: None,
@@ -209,6 +212,7 @@ pub fn review(job: &Job) -> String {
     rows.push(("secrets", list(m.secrets.clone(), "none")));
     rows.push(("inputs", list(m.inputs.iter().map(|i| format!("{}:{}", i.name, format!("{:?}", i.kind).to_lowercase())).collect(), "none")));
     rows.push(("timeout", format!("{}s", m.timeout_secs)));
+    rows.push(("dry mode", if m.dry_mode { "yes: run with PRAXIS_MODE=dry it changes nothing" } else { "no: a dry run does not run this script" }.into()));
     if let Some(r) = &m.requires {
         rows.push(("requires", serde_json::to_string(r).unwrap_or_default()));
     }
@@ -239,8 +243,36 @@ pub struct RunCtx {
     pub secret_source: Box<dyn SecretSource>,
     /// This machine's node id, recorded on every execution report.
     pub node_id: String,
+    /// `--apply`: do the job's effect. Without it the run is dry (see `run_job`).
+    pub apply: bool,
     /// start-run.sh's run records (crate::live::runs_dir): the gate refuses a name one of them is running.
     pub runs_dir: PathBuf,
+}
+
+impl RunCtx {
+    pub fn mode(&self) -> Mode {
+        if self.apply { Mode::Apply } else { Mode::Dry }
+    }
+}
+
+/// A word the shell passes through unchanged, else the word in single quotes.
+pub fn shell_word(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// The exact line that applies what a dry run just showed: the job by its name when the name means this job
+/// (`Snapshot::job_named`), else by its id, with the same inputs.
+pub fn apply_line(snap: &Snapshot, job: &Job, inputs: &BTreeMap<String, String>) -> String {
+    let named = !job.name.is_empty() && snap.job_named(&job.name).map_or(false, |x| x.id == job.id);
+    let mut line = format!("praxis run {} --apply", if named { &job.name } else { &job.id });
+    for (k, v) in inputs {
+        line.push_str(&format!(" --input {}", shell_word(&format!("{k}={v}"))));
+    }
+    line
 }
 
 fn os_version() -> String {
@@ -273,11 +305,13 @@ pub fn announce_node(j: &Journal, id: &str, tags: Vec<String>, capabilities: Vec
 pub struct RunResult {
     pub run: Run,
     pub report: Result<String, String>,
+    /// For a dry run: the exact line that applies it (`apply_line`), to be printed last.
+    pub apply_line: Option<String>,
 }
 
 fn refused_run(job: &Job, why: &str) -> Run {
     let now = clock::now_iso();
-    Run { id: new_id(&format!("refused|{}", job.id)), job: job.id.clone(), name: job.name.clone(), started_at: now.clone(), ended_at: now, exit: None, signal: None, spawn_error: None, boundary_used: job.manifest.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary: format!("refused: {why}") }
+    Run { id: new_id(&format!("refused|{}", job.id)), job: job.id.clone(), name: job.name.clone(), started_at: now.clone(), ended_at: now, exit: None, signal: None, spawn_error: None, boundary_used: job.manifest.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary: format!("refused: {why}"), dry: false }
 }
 
 fn set(j: &Journal, id: &str, st: State, by: &str, reason: &str) -> Result<()> {
@@ -286,7 +320,7 @@ fn set(j: &Journal, id: &str, st: State, by: &str, reason: &str) -> Result<()> {
 
 /// Common gate for `run` and `resume`: the job exists, is not retired or finished, its sitting is not retired, it is
 /// next in its sitting, and is signed. It picks the approval; the caller uses it up.
-fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool) -> Result<(Job, approval::Intent)> {
+fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, mode: Mode) -> Result<(Job, approval::Intent)> {
     let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {id}"))?;
     match snap.state_of(id) {
         State::Retired => bail!("{}", describe(snap, id)),
@@ -321,7 +355,7 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool) 
     }
     let intents = approval::find_intents(&ctx.chitin_jobs_dir, id);
     let now = clock::now_secs();
-    let intent = approval::pick(&job, &intents, j, now).map_err(|e: Refusal| anyhow!("{e}"))?;
+    let intent = approval::pick(&job, &intents, j, now, mode).map_err(|e: Refusal| anyhow!("{e}"))?;
     Ok((job, intent))
 }
 
@@ -346,14 +380,23 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     // Nothing is consumed or recorded as running unless the run can start.
     // Preflight with placeholders for the secrets: it checks the job, not the values, and must not ask 1Password yet.
     let placeholders: BTreeMap<String, String> = job.manifest.secrets.iter().map(|s| (s.clone(), String::new())).collect();
-    run::preflight(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: None, secrets: &placeholders })?;
+    let mode = ctx.mode();
+    let dry = mode == Mode::Dry;
+    run::preflight(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: None, dry, secrets: &placeholders })?;
+    // Dry by default: a script that has not declared it honors PRAXIS_MODE=dry is not run dry at all, because
+    // nothing then says it would change nothing.
+    if dry && !job.manifest.dry_mode {
+        bail!("job {id} declares no dry mode (queue --dry-mode), so a dry run would not be safe and its script was not run. Read it (praxis show {id}), then apply:\n{}", apply_line(&snap, &job, &ctx.inputs));
+    }
     let refuse = |e: anyhow::Error| -> Result<RunResult> {
         // A refusal is a fact too, so "why did nothing happen" has an answer in the record.
         j.append(&Event::RunRecorded { at: clock::now_iso(), run: refused_run(&job, &e.to_string()) })?;
         Err(e)
     };
     // 1. signed? (not used up yet) 2. only then fetch the secrets 3. still signed and runnable? 4. use the signature up 5. run.
-    let (job, _) = match gate(j, &snap, id, ctx, false) {
+    // A dry run needs a signature that covers it too (the script still runs), but never uses one up, moves the
+    // job's state or advances its sitting: the apply that follows is the run.
+    let (job, _) = match gate(j, &snap, id, ctx, false, mode) {
         Ok(x) => x,
         Err(e) => return refuse(e),
     };
@@ -365,20 +408,24 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     // longer hold: the job may have been retired, started elsewhere, or the signature may have expired. Look again
     // at the journal as it is now, and use the approval that passes now.
     let snap = Snapshot::from_events(&j.load()?);
-    let (job, intent) = match gate(j, &snap, id, ctx, false) {
+    let (job, intent) = match gate(j, &snap, id, ctx, false, mode) {
         Ok(x) => x,
         Err(e) => return refuse(e),
     };
-    if !j.consume(&intent.id)? {
-        return refuse(anyhow!("{}", Refusal::Replay));
+    if !dry {
+        if !j.consume(&intent.id)? {
+            return refuse(anyhow!("{}", Refusal::Replay));
+        }
+        j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: intent.id.clone(), job: id.into() })?;
+        set(j, id, State::Running, "praxis", "run started")?;
     }
-    j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: intent.id.clone(), job: id.into() })?;
-    set(j, id, State::Running, "praxis", "run started")?;
-    let outcome = run::execute(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()), secrets: &resolved }, on_line);
+    let outcome = run::execute(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()), dry, secrets: &resolved }, on_line);
     let outcome = match outcome {
         Ok(o) => o,
         Err(e) => {
-            set(j, id, State::Failed, "praxis", &format!("could not run: {e}"))?;
+            if !dry {
+                set(j, id, State::Failed, "praxis", &format!("could not run: {e}"))?;
+            }
             return Err(e);
         }
     };
@@ -388,17 +435,21 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     rep.node = ctx.node_id.clone();
     rep.placement_reason = format!("manual: the manifest names boundary {}{} (no scheduler yet)", job.manifest.boundary.as_str(), job.manifest.target.as_ref().map(|t| format!(" target {t}")).unwrap_or_default());
     j.append(&Event::ReportRecorded { at: clock::now_iso(), report: rep })?;
+    if dry {
+        let line = apply_line(&Snapshot::from_events(&j.load()?), &job, &ctx.inputs);
+        return Ok(RunResult { run: outcome.run, report: Err("a dry run is not reported to the asker".into()), apply_line: Some(line) });
+    }
     set(j, id, if outcome.run.succeeded() { State::Done } else { State::Failed }, "praxis", &outcome.run.summary)?;
     advance_sitting(j, &job)?;
     let report = if ctx.report { chitin::report(&ctx.home, &job, &outcome.run).map_err(|e| e.to_string()) } else { Err("not reported (--no-report)".into()) };
-    Ok(RunResult { run: outcome.run, report })
+    Ok(RunResult { run: outcome.run, report, apply_line: None })
 }
 
 /// Bobby has done the thing a hands step asked for. Needs his signature on the step, like a run does.
 pub fn resume(j: &Journal, id: &str, ctx: &RunCtx) -> Result<()> {
     let snap = Snapshot::from_events(&j.load()?);
     // Picked, not used up, until every check has passed: a refused resume must leave the signature usable.
-    let (job, intent) = gate(j, &snap, id, ctx, true)?;
+    let (job, intent) = gate(j, &snap, id, ctx, true, Mode::Apply)?;
     if snap.state_of(id) != State::AwaitingHands {
         bail!("step {id} is not waiting for hands yet (it is {})", snap.state_of(id).as_str());
     }
@@ -433,7 +484,7 @@ mod tests {
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
         let chitin = t.path().join("chitin-jobs");
         fs::create_dir_all(&chitin).unwrap();
-        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), runs_dir: t.path().join("runs"), secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())) };
+        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), runs_dir: t.path().join("runs"), secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())), apply: true };
         let j = Journal::open(t.path().join("praxis")).unwrap();
         World { bin: bin.to_string_lossy().into(), _t: t, j, ctx, chitin }
     }
@@ -843,6 +894,74 @@ mod tests {
         let snap = Snapshot::from_events(&w.j.load().unwrap());
         assert_eq!(snap.state_of(&job.id), State::Retired);
         assert!(snap.q_job_runs(&job.id, crate::fold::Page::first()).iter().all(|r| r.is_refusal()), "only the refusal is on the record");
+    }
+
+    fn sign_for(w: &World, job: &Job, id: &str, mode: Mode) {
+        let v = serde_json::json!({"id": id, "as":"bobby", "to": job.asker, "text": approval::intent_text_for(job, mode), "signed": {"at": clock::iso(clock::now_secs()), "verifier": "touchid"}, "delivery": {"outcome":"written"}, "closed": null});
+        fs::write(w.chitin.join(format!("{id}.json")), v.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_dry_run_changes_nothing_and_ends_with_the_line_that_applies_it() {
+        let mut w = world();
+        let mut s = spec(&w, "dry", "echo \"mode=$PRAXIS_MODE\"");
+        s.dry_mode = true;
+        let job = queue(&w.j, s).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        w.ctx.apply = false;
+        let mut lines = vec![];
+        let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
+        assert!(r.run.succeeded() && r.run.dry, "{}", r.run.summary);
+        assert_eq!(lines, vec!["mode=dry"]);
+        assert_eq!(r.apply_line.as_deref(), Some(format!("praxis run {} --apply", job.name).as_str()));
+        assert!(!w.j.is_consumed("aabbccddeeff"), "a dry run does not use the signature up");
+        assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&job.id), State::Waiting, "a dry run does not move the job");
+
+        w.ctx.apply = true;
+        let mut lines = vec![];
+        let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
+        assert!(r.run.succeeded() && !r.run.dry && r.apply_line.is_none());
+        assert_eq!(lines, vec!["mode=apply"]);
+        assert!(w.j.is_consumed("aabbccddeeff"));
+        assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&job.id), State::Done);
+    }
+
+    #[test]
+    fn a_job_without_a_dry_mode_is_not_run_dry() {
+        let mut w = world();
+        let mut s = spec(&w, "plain", "echo ran");
+        s.inputs = vec![InputSpec { name: "WHO".into(), kind: crate::model::InputKind::Text }];
+        let job = queue(&w.j, s).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        w.ctx.apply = false;
+        w.ctx.inputs.insert("WHO".into(), "it's me".into());
+        let mut lines = vec![];
+        let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap_err().to_string();
+        assert!(e.contains("declares no dry mode"), "{e}");
+        assert_eq!(e.lines().last(), Some(format!("praxis run {} --apply --input 'WHO=it'\\''s me'", job.name).as_str()), "{e}");
+        assert!(lines.is_empty(), "the script ran: {lines:?}");
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert!(snap.q_job_runs(&job.id, crate::fold::Page::first()).is_empty());
+        assert_eq!(snap.state_of(&job.id), State::Waiting);
+        assert!(!w.j.is_consumed("aabbccddeeff"));
+    }
+
+    #[test]
+    fn an_apply_is_refused_on_a_dry_signature() {
+        let mut w = world();
+        let mut s = spec(&w, "dry", "echo \"mode=$PRAXIS_MODE\"");
+        s.dry_mode = true;
+        let job = queue(&w.j, s).unwrap();
+        sign_for(&w, &job, "aabbccddeeff", Mode::Dry);
+        w.ctx.apply = false;
+        assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
+        w.ctx.apply = true;
+        let mut lines = vec![];
+        let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap_err().to_string();
+        assert!(e.contains("MODE"), "{e}");
+        assert!(lines.is_empty());
+        assert!(!w.j.is_consumed("aabbccddeeff"));
+        assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&job.id), State::Waiting);
     }
 
     #[test]

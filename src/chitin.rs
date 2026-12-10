@@ -2,9 +2,9 @@
 //! Arguments are built as argv vectors from fields. No shell string and no header parsing exist anywhere
 //! on this path, so a parenthesis, quote or newline in a title is just data (the 2026-11-07 failure:
 //! a parenthetical in the `# from:` header broke the report).
-use crate::approval::intent_text;
+use crate::approval::intent_text_for;
 use crate::env::tool_dirs;
-use crate::model::{Job, Run};
+use crate::model::{Job, Mode, Run};
 use anyhow::{anyhow, bail, Result};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -20,15 +20,16 @@ fn flat(s: &str, max: usize) -> String {
 
 /// `chitin say --queue --as bobby <asker> <text> --ask .. --why .. --effect .. --undo ..`
 /// The queuer's identity is CHITIN_TITLE, set by the caller (see `queue_env`).
-pub fn queue_argv(job: &Job) -> Vec<String> {
+/// `mode` is what the signature will cover: Bobby reads "Run:" or "Dry run:" and the signed text says the same.
+pub fn queue_argv(job: &Job, mode: Mode) -> Vec<String> {
     let m = &job.manifest;
     let mut a: Vec<String> = ["say", "--queue", "--as", "bobby"].iter().map(|s| s.to_string()).collect();
-    a.extend(["--ask".into(), flat(&format!("Run: {}", job.title), 200)]);
+    a.extend(["--ask".into(), flat(&format!("{}: {}", if mode == Mode::Dry { "Dry run" } else { "Run" }, job.title), 200)]);
     a.extend(["--why".into(), flat(&job.why, 400)]);
     a.extend(["--effect".into(), flat(&format!("{} (runs at boundary {})", m.effect, m.boundary.as_str()), 400)]);
     a.extend(["--undo".into(), flat(m.undo.as_deref().unwrap_or("see the undo script in the review"), 400)]);
     a.push(job.asker.clone());
-    a.push(intent_text(job));
+    a.push(intent_text_for(job, mode));
     a
 }
 
@@ -68,8 +69,8 @@ fn run_chitin(home: &str, argv: &[String], env: &[(String, String)]) -> Result<S
     Ok(so)
 }
 
-pub fn queue_intent(home: &str, job: &Job) -> Result<String> {
-    run_chitin(home, &queue_argv(job), &queue_env(job))
+pub fn queue_intent(home: &str, job: &Job, mode: Mode) -> Result<String> {
+    run_chitin(home, &queue_argv(job, mode), &queue_env(job))
 }
 
 pub fn report(home: &str, job: &Job, run: &Run) -> Result<String> {
@@ -85,7 +86,7 @@ mod tests {
     const NASTY: &[&str] = &["plain", "(parenthetical) here", "it's \"quoted\"", "a; b && c | d", "$(whoami) `id` $HOME", "line1\nline2\r\n# from: evil", "emoji 🦉 and ünïcode", "<tag> & {brace} [x] *?", "--flag-looking", "-", ""];
 
     fn run(ok: bool) -> Run {
-        Run { id: "r".into(), job: "0123456789ab".into(), name: String::new(), started_at: "a".into(), ended_at: "b".into(), exit: Some(if ok { 0 } else { 2 }), signal: None, spawn_error: None, boundary_used: Boundary::None, env_digest: "e".into(), output_digest: "o".into(), output_bytes: 0, approval: None, summary: "exit 0; 3 lines of output".into() }
+        Run { id: "r".into(), job: "0123456789ab".into(), name: String::new(), started_at: "a".into(), ended_at: "b".into(), exit: Some(if ok { 0 } else { 2 }), signal: None, spawn_error: None, boundary_used: Boundary::None, env_digest: "e".into(), output_digest: "o".into(), output_bytes: 0, approval: None, summary: "exit 0; 3 lines of output".into(), dry: false }
     }
 
     #[test]
@@ -99,7 +100,7 @@ mod tests {
             assert!(argv[4].starts_with("done: "), "{t:?} -> {:?}", argv[4]);
             assert!(!argv[4].contains('\n') && !argv[4].contains('\r'), "one line: {t:?}");
             assert!(argv[4].contains("[job 0123456789ab]") && argv[4].contains("exit 0; 3 lines of output"), "the parts after the title survive: {:?}", argv[4]);
-            let q = queue_argv(&j);
+            let q = queue_argv(&j, Mode::Apply);
             assert_eq!(q[..4], ["say", "--queue", "--as", "bobby"]);
             assert_eq!(q[q.len() - 2], "seat-a", "positional recipient is the asker, last two args are recipient + text");
             assert!(q[q.len() - 1].contains("praxis-digest: sha256:"));
@@ -124,9 +125,13 @@ mod tests {
     #[test]
     fn queue_carries_effect_and_undo_and_runs_as_the_asker() {
         let j = job("0123456789ab", "t", None, false);
-        let q = queue_argv(&j);
+        let q = queue_argv(&j, Mode::Apply);
         let at = |flag: &str| q[q.iter().position(|a| a == flag).unwrap() + 1].clone();
         assert_eq!(at("--ask"), "Run: job 0123456789ab");
+        assert!(q.last().unwrap().contains("praxis-mode: apply"));
+        let d = queue_argv(&j, Mode::Dry);
+        assert_eq!(d[d.iter().position(|a| a == "--ask").unwrap() + 1], "Dry run: job 0123456789ab");
+        assert!(d.last().unwrap().contains("praxis-mode: dry"));
         assert!(at("--effect").starts_with("e (runs at boundary none)"));
         assert_eq!(at("--undo"), "u");
         assert_eq!(queue_env(&j), vec![("CHITIN_TITLE".to_string(), "seat-a".to_string())]);
