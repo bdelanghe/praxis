@@ -42,6 +42,8 @@ pub struct QueueSpec {
     pub runs_on: Option<String>,
     /// The job may use Bobby's key through his ssh agent (the socket only). Signed; off unless asked for.
     pub agent: bool,
+    /// The node whose `praxis serve-starts` pass starts the job once Bobby has signed it (from his phone). Signed.
+    pub start_on_sign: Option<String>,
     pub requires: Option<crate::model::Requires>,
     pub data: Option<crate::model::DataEstimate>,
     pub script: Option<Vec<u8>>,
@@ -121,6 +123,7 @@ pub fn queue(j: &Journal, spec: QueueSpec, names: &crate::name::Spec) -> Result<
             dry_mode: spec.dry_mode,
             args: spec.args,
             agent: spec.agent,
+            start_on_sign: spec.start_on_sign,
         },
         sitting: spec.sitting,
         supersedes: spec.supersedes,
@@ -219,6 +222,10 @@ pub fn review(job: &Job) -> String {
     rows.push(("vars", list(m.vars.iter().map(|(k, v)| format!("{k}={v}")).collect(), "none")));
     rows.push(("secrets", list(m.secrets.clone(), "none")));
     rows.push(("agent", if m.agent { "yes: Bobby's ssh agent socket is passed in (his key stays in the agent)" } else { "no" }.into()));
+    rows.push(("starts", match &m.start_on_sign {
+        Some(n) => format!("when Bobby signs: praxis serve-starts on {n} starts it, with nobody at a terminal"),
+        None => "by Bobby at a terminal (praxis run)".into(),
+    }));
     rows.push(("inputs", list(m.inputs.iter().map(|i| format!("{}:{}", i.name, format!("{:?}", i.kind).to_lowercase())).collect(), "none")));
     rows.push(("timeout", format!("{}s", m.timeout_secs)));
     if !m.args.is_empty() {
@@ -818,6 +825,60 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     Ok(RunResult { run: outcome.run, report, apply_line: None, script })
 }
 
+/// What one look by `praxis serve-starts` did.
+#[derive(Debug, Default)]
+pub struct Look {
+    pub at: String,
+    /// Jobs it started, each with its run (and whether the asker was told) or why it could not start.
+    pub started: Vec<(String, Result<RunResult, String>)>,
+    /// Jobs signed to start on this node that it left, and why (no signature yet, an earlier step, ...).
+    pub left: Vec<(String, String)>,
+}
+
+impl Look {
+    /// The log of this look: one line for the look, one per job. Every wait says why and when it looks again.
+    pub fn lines(&self, node: &str, next: &str) -> Vec<String> {
+        let mut v = vec![format!("serve-starts on {node}: looked at {}; started {}, left {}; next look {next}", self.at, self.started.len(), self.left.len())];
+        for (id, r) in &self.started {
+            v.push(match r {
+                Ok(r) => format!("  started {id}: run {} {}; {}", r.run.id, r.run.summary, match &r.report {
+                    Ok(_) => "reported to the asker over chitin".to_string(),
+                    Err(e) => format!("not reported to the asker: {e}"),
+                }),
+                Err(e) => format!("  could not start {id}: {e}"),
+            });
+        }
+        for (id, why) in &self.left {
+            v.push(format!("  left {id}: {why}; looks again {next}"));
+        }
+        v
+    }
+}
+
+/// One look: starts, on this node, each job Bobby signed to be started here once his signature arrives
+/// (`start_on_sign`). A job is started only when the full run gate passes for this start, so the approval must
+/// name this node's serve pass; a job signed for a hands-on start is never started here. One pass, no loop and
+/// no timer: run it when chitin's jobs dir changes (a launchd WatchPaths or systemd path unit on it).
+pub fn serve_starts(j: &Journal, ctx: &RunCtx, on_line: &mut dyn FnMut(&str, &str)) -> Result<Look> {
+    if ctx.starter.serve.as_deref() != Some(ctx.node_id.as_str()) {
+        bail!("serve-starts runs as node {}'s serve pass; this start is {}", ctx.node_id, ctx.starter.describe());
+    }
+    let mut look = Look { at: clock::now_iso(), ..Default::default() };
+    let snap = Snapshot::from_events(&j.load()?);
+    let mut mine: Vec<Job> = snap.jobs.iter().filter(|x| x.manifest.start_on_sign.as_deref() == Some(ctx.node_id.as_str()) && x.hands.is_none() && matches!(snap.state_of(&x.id), State::Waiting | State::Failed)).cloned().collect();
+    mine.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    for job in mine {
+        // Looked at again for each job: an earlier start in this look may have changed what is runnable.
+        let snap = Snapshot::from_events(&j.load()?);
+        match gate(j, &snap, &job.id, ctx, false, ctx.mode()) {
+            // Not started, so nothing is recorded as refused: an unsigned job waiting here is the normal case.
+            Err(e) => look.left.push((job.id.clone(), e.to_string())),
+            Ok(_) => look.started.push((job.id.clone(), run_job(j, &job.id, ctx, on_line).map_err(|e| e.to_string()))),
+        }
+    }
+    Ok(look)
+}
+
 /// Bobby has done the thing a hands step asked for. Needs his signature on the step, like a run does.
 pub fn resume(j: &Journal, id: &str, ctx: &RunCtx) -> Result<()> {
     let snap = Snapshot::from_events(&j.load()?);
@@ -857,7 +918,7 @@ mod tests {
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
         let chitin = t.path().join("chitin-jobs");
         fs::create_dir_all(&chitin).unwrap();
-        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), starter: Starter { uid: approval::own_uid(), terminal: Some("/dev/ttys009".into()) }, secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())), apply: true, run_id: None, runs_dir: t.path().join("runs") };
+        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), starter: Starter { uid: approval::own_uid(), terminal: Some("/dev/ttys009".into()), serve: None }, secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())), apply: true, run_id: None, runs_dir: t.path().join("runs") };
         let j = Journal::open(t.path().join("praxis")).unwrap();
         World { bin: bin.to_string_lossy().into(), _t: t, j, ctx, chitin }
     }
@@ -1574,7 +1635,7 @@ mod tests {
         sign(&w, &job, "aabbccddeeff");
         let bobby = w.ctx.starter.clone();
         // same account, no controlling terminal: how a desktop session, a LaunchAgent or a seat starts things
-        w.ctx.starter = Starter { uid: bobby.uid, terminal: None };
+        w.ctx.starter = Starter { uid: bobby.uid, terminal: None, serve: None };
         let mut lines = vec![];
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap_err().to_string();
         assert!(e.starts_with("START") && e.contains("no terminal"), "{e}");
@@ -1588,6 +1649,62 @@ mod tests {
         let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap();
         assert!(r.run.succeeded(), "{}", r.run.summary);
         assert_eq!((r.run.approval.as_deref(), r.run.started_by.as_ref()), (Some("aabbccddeeff"), Some(&bobby)));
+    }
+
+    #[test]
+    fn a_job_signed_to_start_on_signing_is_started_by_the_serve_pass_exactly_once_and_a_hands_on_one_never() {
+        let mut w = world();
+        let bobby = w.ctx.starter.clone();
+        let pass = Starter { uid: approval::own_uid(), terminal: None, serve: Some("test-node".into()) };
+        let hands_on = queue(&w.j, spec(&w, "by hand", "echo by-hand")).unwrap();
+        let mut s = spec(&w, "from the phone", "echo from-the-phone");
+        s.start_on_sign = Some("test-node".into());
+        let phone = queue(&w.j, s).unwrap();
+        assert!(review(&phone).contains("praxis serve-starts on test-node starts it") && review(&hands_on).contains("by Bobby at a terminal"), "the review shows the start before it is signed");
+        // only the node's serve pass runs a look
+        assert!(serve_starts(&w.j, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("serve pass"));
+        w.ctx.starter = pass.clone();
+        let mut lines = vec![];
+        // before he signs: nothing starts, no refusal is recorded, and the look says why it waits
+        let look = serve_starts(&w.j, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
+        assert!(look.started.is_empty() && lines.is_empty());
+        assert_eq!(look.left.len(), 1, "only the job signed to start here is looked at: {:?}", look.left);
+        assert!(look.left[0].0 == phone.id && look.left[0].1.starts_with("NOT-APPROVED"), "{:?}", look.left);
+        let log = look.lines("test-node", "when chitin's jobs dir changes");
+        assert!(log[0].starts_with("serve-starts on test-node: looked at ") && log[0].ends_with("next look when chitin's jobs dir changes"), "{log:?}");
+        assert!(log[1].starts_with(&format!("  left {}: NOT-APPROVED", phone.id)) && log[1].ends_with("looks again when chitin's jobs dir changes"), "{log:?}");
+        assert!(Snapshot::from_events(&w.j.load().unwrap()).runs.is_empty());
+
+        // his signatures arrive: chitin writes its job files
+        sign(&w, &hands_on, "aabbccddeeff");
+        sign(&w, &phone, "112233445566");
+        // Bobby's own terminal start cannot use the approval he signed for the serve pass, and uses nothing up
+        w.ctx.starter = bobby.clone();
+        let e = run_job(&w.j, &phone.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.starts_with("START") && e.contains("serve-starts on test-node"), "{e}");
+        assert!(!w.j.is_consumed("112233445566"));
+        w.ctx.starter = pass.clone();
+        let look = serve_starts(&w.j, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
+        assert_eq!(look.started.len(), 1, "{look:?}");
+        assert_eq!(look.started[0].0, phone.id);
+        let run = &look.started[0].1.as_ref().unwrap().run;
+        assert!(run.succeeded(), "{}", run.summary);
+        assert_eq!((run.approval.as_deref(), run.started_by.as_ref()), (Some("112233445566"), Some(&pass)));
+        assert_eq!(lines, vec!["from-the-phone"]);
+        // the path watch fires again: nothing more starts
+        let again = serve_starts(&w.j, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
+        assert!(again.started.is_empty() && again.left.is_empty(), "{again:?}");
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert_eq!(snap.state_of(&phone.id), State::Done);
+        let runs = snap.q_job_runs(&phone.id, crate::fold::Page::first());
+        assert_eq!(runs.iter().filter(|r| !r.is_refusal()).count(), 1, "exactly one execution: {runs:?}");
+        assert!(runs.iter().any(|r| r.is_refusal() && r.summary.contains("START")), "the terminal attempt is on the record as a refusal");
+        assert_eq!(lines.len(), 1);
+        // the job signed for a terminal start was never started by the pass; its approval is still Bobby's
+        assert_eq!(snap.state_of(&hands_on.id), State::Waiting);
+        assert!(snap.q_job_runs(&hands_on.id, crate::fold::Page::first()).is_empty() && !w.j.is_consumed("aabbccddeeff"));
+        w.ctx.starter = bobby;
+        assert!(run_job(&w.j, &hands_on.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded(), "and Bobby starts it at a terminal");
     }
 
     #[test]

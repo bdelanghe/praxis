@@ -10,34 +10,96 @@ use serde_json::Value;
 use std::fmt;
 use std::path::Path;
 
-/// Who may start a run on an approval, as the signed text names it (`praxis-start: uid 501 at a terminal`).
-/// `praxis queue` always names its own uid and a terminal. A start matches when it runs as that uid and, if a
-/// terminal is named, has a controlling terminal. The uid is the OS's; the terminal is a fact about the process
-/// that any process of that uid can arrange (a pty), so it marks a hands-on start, it does not prove one.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct StartRule {
-    pub uid: u32,
-    pub terminal: bool,
+/// Who may start a run on an approval, as the signed text names it. `praxis queue` writes one of two, from the
+/// job's own signed `start_on_sign` field, never from whoever starts it later:
+/// - `uid 501 at a terminal`: Bobby's own hands-on start. A start matches when it runs as that uid, is not a serve
+///   pass, and has a controlling terminal. The uid is the OS's; the terminal is a fact about the process that any
+///   process of that uid can arrange (a pty), so it marks a hands-on start, it does not prove one. (`uid 501`, with
+///   no terminal, can be signed by hand for a node's own account.)
+/// - `serve-starts on phobos as uid 501`: he signs on his phone and nobody is at a terminal, so the `praxis
+///   serve-starts` pass on that node, as that uid, starts it once his signature is there. The pass is a verb, not a
+///   credential: any process of the uid can run it, and all it can do is start, on that node, what he signed to be
+///   started that way. It never uses an approval written for a hands-on start, and a hands-on start never uses it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum StartRule {
+    Uid { uid: u32, terminal: bool },
+    Serve { node: String, uid: u32 },
+}
+
+/// The verb named in a serve start line.
+pub const SERVE_STARTS: &str = "serve-starts";
+
+fn parse_uid(u: &str) -> Option<u32> {
+    if u.is_empty() || !u.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    u.parse::<u32>().ok()
 }
 
 impl StartRule {
+    /// The start line `praxis queue` writes for this job: this account, and either a terminal or the job's
+    /// signed serve node.
+    pub fn for_job(job: &Job) -> StartRule {
+        match &job.manifest.start_on_sign {
+            Some(node) => StartRule::Serve { node: node.clone(), uid: own_uid() },
+            None => StartRule::Uid { uid: own_uid(), terminal: true },
+        }
+    }
     pub fn line(&self) -> String {
-        format!("uid {}{}", self.uid, if self.terminal { " at a terminal" } else { "" })
+        match self {
+            StartRule::Uid { uid, terminal } => format!("uid {uid}{}", if *terminal { " at a terminal" } else { "" }),
+            StartRule::Serve { node, uid } => format!("{SERVE_STARTS} on {node} as uid {uid}"),
+        }
     }
     pub fn parse(s: &str) -> Option<StartRule> {
+        if let Some(rest) = s.strip_prefix(SERVE_STARTS).and_then(|r| r.strip_prefix(" on ")) {
+            let (node, uid) = rest.split_once(" as uid ")?;
+            if !crate::model::node_ok(node) {
+                return None;
+            }
+            return Some(StartRule::Serve { node: node.to_string(), uid: parse_uid(uid)? });
+        }
         let (uid, terminal) = match s.strip_suffix(" at a terminal") {
             Some(u) => (u, true),
             None => (s, false),
         };
-        let uid = uid.strip_prefix("uid ")?;
-        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        Some(StartRule { uid: uid.parse::<u32>().ok()?, terminal })
+        Some(StartRule::Uid { uid: parse_uid(uid.strip_prefix("uid ")?)?, terminal })
     }
     pub fn allows(&self, s: &Starter) -> bool {
-        s.uid == self.uid && (!self.terminal || s.terminal.is_some())
+        match self {
+            StartRule::Uid { uid, terminal } => s.serve.is_none() && s.uid == *uid && (!*terminal || s.terminal.is_some()),
+            StartRule::Serve { node, uid } => s.uid == *uid && s.serve.as_deref() == Some(node.as_str()),
+        }
     }
+}
+
+/// Where the https sign page is, so Bobby can sign from his iPhone (`fleet-run://` and `praxis://` do not open
+/// there). Set per machine; there is no default host.
+pub const SIGN_URL_BASE_ENV: &str = "PRAXIS_SIGN_URL_BASE";
+
+/// The https link to the sign page for this job: the configured base plus the job id and its digest, nothing
+/// else (no secret, no name, no title). The base must be a plain https address with no user, password or fragment.
+pub fn sign_url(base: &str, job: &Job) -> Result<String, String> {
+    let bad = |why: &str| Err(format!("{SIGN_URL_BASE_ENV} {base:?} {why}"));
+    let Some(rest) = base.strip_prefix("https://") else { return bad("is not an https address") };
+    let host = rest.split(&['/', '?'][..]).next().unwrap_or("");
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')) {
+        return bad("does not name a plain host (no user or password)");
+    }
+    if base.chars().any(|c| c.is_whitespace() || c.is_control() || c == '#') {
+        return bad("has a space, a control character or a fragment");
+    }
+    let sep = match rest.find('?') {
+        None => "?",
+        Some(_) if base.ends_with('?') || base.ends_with('&') => "",
+        Some(_) => "&",
+    };
+    Ok(format!("{base}{sep}job={}&digest=sha256:{}", job.id, job.digest()))
+}
+
+/// The sign link from this machine's `PRAXIS_SIGN_URL_BASE`; None when it is not set.
+pub fn sign_url_here(job: &Job) -> Option<Result<String, String>> {
+    std::env::var(SIGN_URL_BASE_ENV).ok().filter(|b| !b.is_empty()).map(|b| sign_url(&b, job))
 }
 
 // Plain libc calls, declared here rather than pulling in a crate (as run.rs does). uid_t is 32 bits on macOS and Linux.
@@ -70,7 +132,7 @@ pub fn this_start() -> Starter {
             })
             .unwrap_or_else(|| "/dev/tty".into())
     });
-    Starter { uid: own_uid(), terminal }
+    Starter { uid: own_uid(), terminal, serve: None }
 }
 
 /// How long after signing a run may start.
@@ -83,7 +145,9 @@ pub const SKEW_SECS: u64 = 60;
 /// The text the intent carries. Short, plain, one fact per line: Bobby reads it on the sign page.
 /// The name line is there so chitin's job record (which keeps this text) carries the job's name; the name is
 /// pattern-checked, so it cannot add a line, and it is inside the digest, so the signature binds it.
-/// The start line names who may use the approval: this account, from a terminal (see `StartRule`).
+/// The start line names who may use the approval: this account, from a terminal, or this account's serve pass on
+/// the job's signed `start_on_sign` node (see `StartRule`). The sign line, when this machine has a sign page, is
+/// the https link to it; it carries only the id and digest already in the text, and nothing reads it back.
 pub fn intent_text(job: &Job) -> String {
     intent_text_for(job, Mode::Apply)
 }
@@ -91,9 +155,15 @@ pub fn intent_text(job: &Job) -> String {
 /// The signed text for one mode. `praxis-mode: apply` lets the job do its effect; `praxis-mode: dry` lets it
 /// only run dry. The mode is its own line, ahead of the title, so a title cannot supply it.
 pub fn intent_text_for(job: &Job, mode: Mode) -> String {
+    intent_text_with(job, mode, sign_url_here(job).and_then(Result::ok).as_deref())
+}
+
+pub fn intent_text_with(job: &Job, mode: Mode, sign_url: Option<&str>) -> String {
     let name = if job.name.is_empty() { String::new() } else { format!("\npraxis-name: {}", job.name) };
-    let start = StartRule { uid: own_uid(), terminal: true }.line();
-    format!("praxis-job: {}\npraxis-digest: sha256:{}\npraxis-mode: {}\npraxis-boundary: {}\npraxis-start: {start}{name}\npraxis: {}", job.id, job.digest(), mode.as_str(), job.manifest.boundary.as_str(), one_line(&job.title))
+    // Not cut to a length like the title: a cut link is a broken one. A control character still cannot add a line.
+    let sign = sign_url.map(|u| format!("\npraxis-sign: {}", u.chars().filter(|c| !c.is_control()).collect::<String>())).unwrap_or_default();
+    let start = StartRule::for_job(job).line();
+    format!("praxis-job: {}\npraxis-digest: sha256:{}\npraxis-mode: {}\npraxis-boundary: {}\npraxis-start: {start}{name}{sign}\npraxis: {}", job.id, job.digest(), mode.as_str(), job.manifest.boundary.as_str(), one_line(&job.title))
 }
 
 /// Does what Bobby signed cover this mode? An apply needs `praxis-mode: apply`; a dry run is covered by either,
@@ -372,7 +442,7 @@ mod tests {
 
     /// A start by this test's own account from a terminal: what `intent_text` names.
     fn at_terminal() -> Starter {
-        Starter { uid: own_uid(), terminal: Some("/dev/ttys009".into()) }
+        Starter { uid: own_uid(), terminal: Some("/dev/ttys009".into()), serve: None }
     }
 
     #[test]
@@ -424,12 +494,12 @@ mod tests {
         let i = signed(&j, "i1", 1000);
         assert_eq!(field(&i.text, "praxis-start"), Some(format!("uid {} at a terminal", own_uid()).as_str()), "queue names this account and a terminal");
         // a start with no terminal (a session, a LaunchAgent, a seat) does not use it, and leaves it for Bobby's start
-        let headless = Starter { uid: own_uid(), terminal: None };
+        let headless = Starter { uid: own_uid(), terminal: None, serve: None };
         let e = authorize(&j, &[i.clone()], &jr, &headless, 1100, Mode::Apply).unwrap_err();
         assert!(matches!(e, Refusal::WrongStarter { .. }) && e.to_string().starts_with("START"), "{e}");
         assert!(!jr.is_consumed("i1"), "a refused start uses nothing up");
         // another account, even at a terminal, does not either
-        let other = Starter { uid: own_uid().wrapping_add(1), terminal: Some("/dev/pts/3".into()) };
+        let other = Starter { uid: own_uid().wrapping_add(1), terminal: Some("/dev/pts/3".into()), serve: None };
         assert!(matches!(authorize(&j, &[i.clone()], &jr, &other, 1100, Mode::Apply), Err(Refusal::WrongStarter { .. })));
         assert_eq!(authorize(&j, &[i.clone()], &jr, &at_terminal(), 1100, Mode::Apply).unwrap().id, "i1");
         // signed text that names no start is refused, never read as "anyone"
@@ -439,10 +509,57 @@ mod tests {
         assert_eq!(pick(&j, &[unbound], &jr, &at_terminal(), 1100, Mode::Apply), Err(Refusal::Unbound));
         // a hand-signed line can name a start without a terminal (a node's own account), and nothing looser
         let rule = StartRule::parse("uid 501").unwrap();
-        assert!(rule.allows(&Starter { uid: 501, terminal: None }) && !rule.allows(&Starter { uid: 502, terminal: None }));
+        assert!(rule.allows(&Starter { uid: 501, terminal: None, serve: None }) && !rule.allows(&Starter { uid: 502, terminal: None, serve: None }));
         for bad in ["uid", "uid ", "uid -1", "uid 5x", "anyone", "uid 501 at a terminal please", "uid 99999999999"] {
             assert_eq!(StartRule::parse(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_job_signed_to_start_on_signing_names_that_nodes_serve_pass_and_nothing_else_uses_it() {
+        let d = tempfile::tempdir().unwrap();
+        let jr = Journal::open(d.path()).unwrap();
+        let mut j = job("0123456789ab", "t", None, false);
+        j.manifest.start_on_sign = Some("phobos".into());
+        let i = signed(&j, "i1", 1000);
+        assert_eq!(field(&i.text, "praxis-start"), Some(format!("serve-starts on phobos as uid {}", own_uid()).as_str()), "the start he signs is the one chosen at queue");
+        let serve = |node: &str, uid: u32| Starter { uid, terminal: None, serve: Some(node.into()) };
+        // Bobby at a terminal, a session, another node's pass and another account do not use it
+        for wrong in [at_terminal(), Starter { uid: own_uid(), terminal: None, serve: None }, serve("orthrus", own_uid()), serve("phobos", own_uid().wrapping_add(1))] {
+            let e = pick(&j, &[i.clone()], &jr, &wrong, 1100, Mode::Apply).unwrap_err();
+            assert!(matches!(e, Refusal::WrongStarter { .. }) && e.to_string().contains("serve-starts on phobos"), "{wrong:?}: {e}");
+        }
+        assert_eq!(authorize(&j, &[i.clone()], &jr, &serve("phobos", own_uid()), 1100, Mode::Apply).unwrap().id, "i1");
+        // and the serve pass never uses an approval written for a hands-on start
+        let hands_on = job("ba9876543210", "t", None, false);
+        let h = signed(&hands_on, "i2", 1000);
+        assert!(matches!(pick(&hands_on, &[h], &jr, &serve("phobos", own_uid()), 1100, Mode::Apply), Err(Refusal::WrongStarter { .. })));
+        // the line round-trips, and nothing looser parses
+        let rule = StartRule::Serve { node: "phobos".into(), uid: 501 };
+        assert_eq!(StartRule::parse(&rule.line()), Some(rule));
+        for bad in ["serve-starts on phobos", "serve-starts on  as uid 501", "serve-starts on a b as uid 501", "serve-starts on bobby@phobos as uid 501", "serve-starts on phobos as uid x", "serve-starts on -x as uid 501", "node-serve on phobos as uid 501"] {
+            assert_eq!(StartRule::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_sign_url_is_https_from_the_configured_base_and_carries_only_the_id_and_digest() {
+        let j = job("0123456789ab", "t", None, false);
+        let want = format!("job=0123456789ab&digest=sha256:{}", j.digest());
+        assert_eq!(sign_url("https://sign.example.ts.net/sign", &j).unwrap(), format!("https://sign.example.ts.net/sign?{want}"));
+        assert_eq!(sign_url("https://h:8443/s?from=praxis", &j).unwrap(), format!("https://h:8443/s?from=praxis&{want}"));
+        assert_eq!(sign_url("https://h/s?", &j).unwrap(), format!("https://h/s?{want}"));
+        for bad in ["http://h/sign", "praxis://job", "fleet-run://x", "https://", "https://user:pw@h/sign", "https://h/sign#x", "https://h/si gn", "https://h/\nsign", "h/sign"] {
+            assert!(sign_url(bad, &j).is_err(), "{bad:?}");
+        }
+        let url = sign_url("https://h/sign", &j).unwrap();
+        assert!(!url.contains(&j.title) && !url.contains(&j.name) && !url.contains(&j.asker), "{url}");
+        // in the text he signs, whole (never cut like the title) and on its own line
+        let long = sign_url(&format!("https://{}.ts.net/sign", "x".repeat(60)), &j).unwrap();
+        let t = intent_text_with(&j, Mode::Apply, Some(&long));
+        assert_eq!(field(&t, "praxis-sign"), Some(long.as_str()));
+        assert_eq!(field(&t, "praxis-digest"), Some(format!("sha256:{}", j.digest()).as_str()), "the digest line is untouched");
+        assert_eq!(field(&intent_text_with(&j, Mode::Apply, None), "praxis-sign"), None, "no base, no link: there is no default host");
     }
 
     #[test]
