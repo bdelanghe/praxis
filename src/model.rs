@@ -175,6 +175,11 @@ pub struct Manifest {
     /// arguments are another job. Empty for every job queued before them, so their digests are unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    /// The job may use Bobby's key through his ssh agent: the caller's agent socket (`SSH_AUTH_SOCK`, the socket
+    /// only, never a key file) is passed in. Off by default and signed: left out of the digest when off, so a
+    /// signature for a job without it never covers one with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
 }
 
 /// What a run is for: `Dry` changes nothing, `Apply` does the job's effect. `praxis run` is dry unless
@@ -283,8 +288,12 @@ impl Manifest {
         if self.boundary != Boundary::Session && self.path.is_empty() {
             return Err("a pinned environment needs at least one /nix/store PATH dir".into());
         }
+        if self.agent && !matches!(self.boundary, Boundary::Session | Boundary::None) {
+            return Err(format!("agent (Bobby's ssh agent socket) is only for a job on this machine, boundary session or none, not {}", self.boundary.as_str()));
+        }
         for (k, _) in &self.vars {
-            if !var_name_ok(k) || k == "PATH" || k.starts_with("PRAXIS_") || k == "BASH_ENV" || k == "ENV" || k.starts_with("LD_") || k.starts_with("DYLD_") {
+            // The agent socket comes only through `agent`, never as a plain var.
+            if !var_name_ok(k) || k == "PATH" || k == "SSH_AUTH_SOCK" || k.starts_with("PRAXIS_") || k == "BASH_ENV" || k == "ENV" || k.starts_with("LD_") || k.starts_with("DYLD_") {
                 return Err(format!("var {k} is not allowed"));
             }
         }
@@ -437,6 +446,27 @@ pub struct Run {
     /// A dry run (`PRAXIS_MODE=dry`): it changed nothing, used no signature and moved no job state.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry: bool,
+    /// Who started it (or tried to), as the OS told praxis at the start. None on runs recorded before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<Starter>,
+}
+
+/// Who started a run: the real uid of the `praxis run` (or `resume`) process, and its controlling terminal, None
+/// when it has none. Read from the OS at the start, never from an argument or the environment.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Starter {
+    pub uid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+}
+
+impl Starter {
+    pub fn describe(&self) -> String {
+        match &self.terminal {
+            Some(t) => format!("uid {} at terminal {t}", self.uid),
+            None => format!("uid {} with no terminal", self.uid),
+        }
+    }
 }
 
 impl Run {
@@ -557,6 +587,7 @@ mod tests {
             runs_on: None,
             dry_mode: false,
             args: vec![],
+            agent: false,
         }
     }
 
@@ -580,7 +611,7 @@ mod tests {
 
     #[test]
     fn a_run_ends_done_stopped_killed_or_stale() {
-        let run = |exit: Option<i32>, signal: Option<i32>, summary: &str| Run { id: "r".into(), job: "j".into(), name: String::new(), started_at: "a".into(), ended_at: "b".into(), exit, signal, spawn_error: None, boundary_used: Boundary::None, env_digest: String::new(), output_digest: String::new(), output_bytes: 0, approval: None, summary: summary.into(), dry: false };
+        let run = |exit: Option<i32>, signal: Option<i32>, summary: &str| Run { id: "r".into(), job: "j".into(), name: String::new(), started_at: "a".into(), ended_at: "b".into(), exit, signal, spawn_error: None, boundary_used: Boundary::None, env_digest: String::new(), output_digest: String::new(), output_bytes: 0, approval: None, summary: summary.into(), dry: false, started_by: None };
         assert_eq!(run(Some(0), None, "exit 0; 1 lines of output").end_state(), RunState::Done);
         assert_eq!(run(Some(2), None, "exit 2; 1 lines of output").end_state(), RunState::Done, "a failure still ended on its own");
         assert_eq!(run(None, Some(9), "interrupted: praxis got SIGTERM and killed the job; 0 lines of output").end_state(), RunState::Stopped);
@@ -588,6 +619,33 @@ mod tests {
         assert_eq!(run(None, Some(15), "killed by signal 15").end_state(), RunState::Killed);
         assert_eq!(run(None, None, "stale: its process (pid 7) is gone and never recorded an end").end_state(), RunState::Stale);
         assert_eq!(RunState::Stale.as_str(), "stale");
+    }
+
+    #[test]
+    fn using_bobbys_agent_is_signed_and_only_for_a_local_job() {
+        let mk = |m: Manifest| Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: Some("aa".into()), hands: None, manifest: m, sitting: None, supersedes: None, name: "claim/test".into() };
+        let base = mk(manifest());
+        assert!(!serde_json::to_string(&manifest()).unwrap().contains("agent"), "off, it is left out, so jobs signed before it digest as they did");
+        let mut with = manifest();
+        with.agent = true;
+        assert!(with.validate("claim").is_ok());
+        assert_ne!(mk(with.clone()).digest(), base.digest(), "a signature for a job without the agent does not cover one with it");
+        let mut session = with.clone();
+        session.boundary = Boundary::Session;
+        session.reason = Some("needs his session".into());
+        assert!(session.validate("claim").is_ok());
+        let mut sandboxed = with.clone();
+        sandboxed.boundary = Boundary::Sandbox;
+        assert!(sandboxed.validate("claim").unwrap_err().contains("agent"));
+        let mut far = with.clone();
+        far.boundary = Boundary::Remote;
+        far.target = Some("host".into());
+        assert!(far.validate("claim").unwrap_err().contains("agent"), "a socket path means nothing on another machine");
+        let mut by_var = manifest();
+        by_var.vars.insert("SSH_AUTH_SOCK".into(), "/tmp/agent.sock".into());
+        assert!(by_var.validate("claim").is_err(), "the socket comes only through the signed `agent`, never as a var");
+        let old: Manifest = serde_json::from_value(serde_json::to_value(manifest()).unwrap()).unwrap();
+        assert!(!old.agent, "a manifest from before reads as off");
     }
 
     #[test]

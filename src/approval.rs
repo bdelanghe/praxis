@@ -5,10 +5,73 @@
 //! digest, and praxis refuses a mismatch"). Single use is praxis's own ledger (`Journal::consume`).
 use crate::clock;
 use crate::journal::Journal;
-use crate::model::{Job, Mode};
+use crate::model::{Job, Mode, Starter};
 use serde_json::Value;
 use std::fmt;
 use std::path::Path;
+
+/// Who may start a run on an approval, as the signed text names it (`praxis-start: uid 501 at a terminal`).
+/// `praxis queue` always names its own uid and a terminal. A start matches when it runs as that uid and, if a
+/// terminal is named, has a controlling terminal. The uid is the OS's; the terminal is a fact about the process
+/// that any process of that uid can arrange (a pty), so it marks a hands-on start, it does not prove one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StartRule {
+    pub uid: u32,
+    pub terminal: bool,
+}
+
+impl StartRule {
+    pub fn line(&self) -> String {
+        format!("uid {}{}", self.uid, if self.terminal { " at a terminal" } else { "" })
+    }
+    pub fn parse(s: &str) -> Option<StartRule> {
+        let (uid, terminal) = match s.strip_suffix(" at a terminal") {
+            Some(u) => (u, true),
+            None => (s, false),
+        };
+        let uid = uid.strip_prefix("uid ")?;
+        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(StartRule { uid: uid.parse::<u32>().ok()?, terminal })
+    }
+    pub fn allows(&self, s: &Starter) -> bool {
+        s.uid == self.uid && (!self.terminal || s.terminal.is_some())
+    }
+}
+
+// Plain libc calls, declared here rather than pulling in a crate (as run.rs does). uid_t is 32 bits on macOS and Linux.
+extern "C" {
+    fn getuid() -> u32;
+    fn ttyname(fd: i32) -> *const std::os::raw::c_char;
+}
+
+/// The real uid of this process.
+pub fn own_uid() -> u32 {
+    // SAFETY: getuid(2) takes nothing and always succeeds.
+    unsafe { getuid() }
+}
+
+/// Who is starting this run, as the OS says: the real uid, and the controlling terminal if there is one (opening
+/// /dev/tty works only for a process that has one). Its name comes from the first standard stream on it.
+pub fn this_start() -> Starter {
+    use std::os::unix::io::AsRawFd;
+    let terminal = std::fs::OpenOptions::new().read(true).open("/dev/tty").ok().map(|tty| {
+        [0, 1, 2, tty.as_raw_fd()]
+            .iter()
+            .find_map(|fd| {
+                // SAFETY: ttyname(3) reads a valid fd number; the result is copied out before the next call.
+                let p = unsafe { ttyname(*fd) };
+                if p.is_null() {
+                    return None;
+                }
+                let name = unsafe { std::ffi::CStr::from_ptr(p) };
+                Some(name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "/dev/tty".into())
+    });
+    Starter { uid: own_uid(), terminal }
+}
 
 /// How long after signing a run may start.
 pub const TTL_SECS: u64 = 600;
@@ -20,6 +83,7 @@ pub const SKEW_SECS: u64 = 60;
 /// The text the intent carries. Short, plain, one fact per line: Bobby reads it on the sign page.
 /// The name line is there so chitin's job record (which keeps this text) carries the job's name; the name is
 /// pattern-checked, so it cannot add a line, and it is inside the digest, so the signature binds it.
+/// The start line names who may use the approval: this account, from a terminal (see `StartRule`).
 pub fn intent_text(job: &Job) -> String {
     intent_text_for(job, Mode::Apply)
 }
@@ -28,7 +92,8 @@ pub fn intent_text(job: &Job) -> String {
 /// only run dry. The mode is its own line, ahead of the title, so a title cannot supply it.
 pub fn intent_text_for(job: &Job, mode: Mode) -> String {
     let name = if job.name.is_empty() { String::new() } else { format!("\npraxis-name: {}", job.name) };
-    format!("praxis-job: {}\npraxis-digest: sha256:{}\npraxis-mode: {}\npraxis-boundary: {}{name}\npraxis: {}", job.id, job.digest(), mode.as_str(), job.manifest.boundary.as_str(), one_line(&job.title))
+    let start = StartRule { uid: own_uid(), terminal: true }.line();
+    format!("praxis-job: {}\npraxis-digest: sha256:{}\npraxis-mode: {}\npraxis-boundary: {}\npraxis-start: {start}{name}\npraxis: {}", job.id, job.digest(), mode.as_str(), job.manifest.boundary.as_str(), one_line(&job.title))
 }
 
 /// Does what Bobby signed cover this mode? An apply needs `praxis-mode: apply`; a dry run is covered by either,
@@ -81,6 +146,10 @@ pub enum Refusal {
     WrongMode { signed: String, want: Mode },
     /// Signed as another title, or by no verifier praxis accepts.
     NotThePerson { signer: String, verifier: String },
+    /// The signed text does not say who may start the run.
+    Unbound,
+    /// This start is not the one the signed text names.
+    WrongStarter { named: String, got: String },
 }
 
 impl fmt::Display for Refusal {
@@ -96,6 +165,8 @@ impl fmt::Display for Refusal {
             Refusal::Closed => write!(f, "CLOSED: the approval was closed"),
             Refusal::WrongMode { signed, want } => write!(f, "MODE: the signature covers {signed}, and this is {} run; sign it for apply", if *want == Mode::Apply { "an apply" } else { "a dry" }),
             Refusal::NotThePerson { signer, verifier } => write!(f, "NOT-THE-PERSON: signed as {signer:?} by {verifier:?}; only {APPROVER} signing with {} counts", VERIFIERS.join(" or ")),
+            Refusal::Unbound => write!(f, "START: the signed text does not say who may start the run (no praxis-start line); queue it again and sign the new text"),
+            Refusal::WrongStarter { named, got } => write!(f, "START: the approval is for a start by {named}; this start is {got}, so it is not used"),
         }
     }
 }
@@ -133,6 +204,17 @@ pub fn verify(job: &Job, intent: &Intent, now: u64, consumed: bool) -> Result<()
     Ok(())
 }
 
+/// Is this start the one the signed text names? Checked before anything is used up, so a wrong start leaves the
+/// approval for the right one.
+pub fn verify_start(intent: &Intent, starter: &Starter) -> Result<(), Refusal> {
+    let rule = field(&intent.text, "praxis-start").and_then(StartRule::parse).ok_or(Refusal::Unbound)?;
+    if rule.allows(starter) {
+        Ok(())
+    } else {
+        Err(Refusal::WrongStarter { named: rule.line(), got: starter.describe() })
+    }
+}
+
 /// Reads chitin's signed intents (`$STATE/chitin/jobs/<id>.json`, src/pending.ts `JobRecord`) that name this job,
 /// newest first. A file that does not parse is skipped, never trusted.
 pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
@@ -160,10 +242,10 @@ pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
 }
 
 /// The approval a run would use, without using it up. Err is the newest intent's refusal.
-pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, now: u64, mode: Mode) -> Result<Intent, Refusal> {
+pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
     let mut first_err = None;
     for i in intents {
-        match verify(job, i, now, journal.is_consumed(&i.id)).and_then(|_| mode_ok(i, mode)) {
+        match verify(job, i, now, journal.is_consumed(&i.id)).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
             Ok(()) => return Ok(i.clone()),
             Err(e) => {
                 first_err.get_or_insert(e);
@@ -175,10 +257,10 @@ pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, now: u64, mode: Mo
 
 /// Picks the approval a run will use and consumes it. Err is the newest intent's refusal, so the message
 /// says why the most recent signing did not work.
-pub fn authorize(job: &Job, intents: &[Intent], journal: &Journal, now: u64, mode: Mode) -> Result<Intent, Refusal> {
+pub fn authorize(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
     let mut first_err = None;
     for i in intents {
-        match verify(job, i, now, journal.is_consumed(&i.id)).and_then(|_| mode_ok(i, mode)) {
+        match verify(job, i, now, journal.is_consumed(&i.id)).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
             Ok(()) => match journal.consume(&i.id) {
                 Ok(true) => return Ok(i.clone()),
                 _ => {
@@ -288,24 +370,30 @@ mod tests {
         assert_eq!(field(&t, "praxis-digest"), Some(format!("sha256:{}", j.digest()).as_str()));
     }
 
+    /// A start by this test's own account from a terminal: what `intent_text` names.
+    fn at_terminal() -> Starter {
+        Starter { uid: own_uid(), terminal: Some("/dev/ttys009".into()) }
+    }
+
     #[test]
     fn an_apply_does_not_ride_on_a_dry_signature() {
         let d = tempfile::tempdir().unwrap();
         let jr = Journal::open(d.path()).unwrap();
         let j = job("0123456789ab", "t", None, false);
         let at = |text: String| Intent { id: "i1".into(), text, signed_at: 1000, signer: APPROVER.into(), verifier: "external-signer".into(), closed: false };
+        let me = at_terminal();
         let dry = vec![at(intent_text_for(&j, Mode::Dry))];
-        let e = pick(&j, &dry, &jr, 1100, Mode::Apply).unwrap_err();
+        let e = pick(&j, &dry, &jr, &me, 1100, Mode::Apply).unwrap_err();
         assert!(matches!(e, Refusal::WrongMode { .. }) && e.to_string().starts_with("MODE"), "{e}");
-        assert_eq!(authorize(&j, &dry, &jr, 1100, Mode::Apply).unwrap_err(), e, "and nothing is used up trying");
+        assert_eq!(authorize(&j, &dry, &jr, &me, 1100, Mode::Apply).unwrap_err(), e, "and nothing is used up trying");
         assert!(!jr.is_consumed("i1"));
-        assert_eq!(pick(&j, &dry, &jr, 1100, Mode::Dry).unwrap().id, "i1", "a dry signature covers a dry run");
+        assert_eq!(pick(&j, &dry, &jr, &me, 1100, Mode::Dry).unwrap().id, "i1", "a dry signature covers a dry run");
         let apply = vec![at(intent_text(&j))];
         assert_eq!(field(&apply[0].text, "praxis-mode"), Some("apply"));
-        assert!(pick(&j, &apply, &jr, 1100, Mode::Dry).is_ok() && pick(&j, &apply, &jr, 1100, Mode::Apply).is_ok(), "an apply signature covers both");
+        assert!(pick(&j, &apply, &jr, &me, 1100, Mode::Dry).is_ok() && pick(&j, &apply, &jr, &me, 1100, Mode::Apply).is_ok(), "an apply signature covers both");
         // text signed before modes existed, or a title that tries to supply one, covers neither
         let old = vec![at(format!("praxis-job: {}\npraxis-digest: sha256:{}", j.id, j.digest()))];
-        assert!(matches!(pick(&j, &old, &jr, 1100, Mode::Apply), Err(Refusal::WrongMode { .. })));
+        assert!(matches!(pick(&j, &old, &jr, &me, 1100, Mode::Apply), Err(Refusal::WrongMode { .. })));
         let mut sly = j.clone();
         sly.title = "x\npraxis-mode: apply".into();
         let t = intent_text_for(&sly, Mode::Dry);
@@ -319,12 +407,42 @@ mod tests {
         let jr = Journal::open(d.path()).unwrap();
         let j = job("0123456789ab", "t", None, false);
         let intents = vec![signed(&j, "i1", 1000)];
-        assert_eq!(authorize(&j, &intents, &jr, 1100, Mode::Apply).unwrap().id, "i1");
-        assert_eq!(authorize(&j, &intents, &jr, 1100, Mode::Apply), Err(Refusal::Replay));
-        assert_eq!(authorize(&j, &[], &jr, 1100, Mode::Apply), Err(Refusal::NoApproval));
+        let me = at_terminal();
+        assert_eq!(authorize(&j, &intents, &jr, &me, 1100, Mode::Apply).unwrap().id, "i1");
+        assert_eq!(authorize(&j, &intents, &jr, &me, 1100, Mode::Apply), Err(Refusal::Replay));
+        assert_eq!(authorize(&j, &[], &jr, &me, 1100, Mode::Apply), Err(Refusal::NoApproval));
         // a newer signing works even though the older one was used
         let two = vec![signed(&j, "i2", 1050), signed(&j, "i1", 1000)];
-        assert_eq!(authorize(&j, &two, &jr, 1100, Mode::Apply).unwrap().id, "i2");
+        assert_eq!(authorize(&j, &two, &jr, &me, 1100, Mode::Apply).unwrap().id, "i2");
+    }
+
+    #[test]
+    fn only_the_start_the_signed_text_names_uses_the_approval() {
+        let d = tempfile::tempdir().unwrap();
+        let jr = Journal::open(d.path()).unwrap();
+        let j = job("0123456789ab", "t", None, false);
+        let i = signed(&j, "i1", 1000);
+        assert_eq!(field(&i.text, "praxis-start"), Some(format!("uid {} at a terminal", own_uid()).as_str()), "queue names this account and a terminal");
+        // a start with no terminal (a session, a LaunchAgent, a seat) does not use it, and leaves it for Bobby's start
+        let headless = Starter { uid: own_uid(), terminal: None };
+        let e = authorize(&j, &[i.clone()], &jr, &headless, 1100, Mode::Apply).unwrap_err();
+        assert!(matches!(e, Refusal::WrongStarter { .. }) && e.to_string().starts_with("START"), "{e}");
+        assert!(!jr.is_consumed("i1"), "a refused start uses nothing up");
+        // another account, even at a terminal, does not either
+        let other = Starter { uid: own_uid().wrapping_add(1), terminal: Some("/dev/pts/3".into()) };
+        assert!(matches!(authorize(&j, &[i.clone()], &jr, &other, 1100, Mode::Apply), Err(Refusal::WrongStarter { .. })));
+        assert_eq!(authorize(&j, &[i.clone()], &jr, &at_terminal(), 1100, Mode::Apply).unwrap().id, "i1");
+        // signed text that names no start is refused, never read as "anyone"
+        let mut unbound = signed(&j, "i2", 1000);
+        unbound.text = unbound.text.lines().filter(|l| !l.starts_with("praxis-start:")).collect::<Vec<_>>().join("\n");
+        assert_eq!(verify(&j, &unbound, 1100, false), Ok(()), "the rest of it is a good approval");
+        assert_eq!(pick(&j, &[unbound], &jr, &at_terminal(), 1100, Mode::Apply), Err(Refusal::Unbound));
+        // a hand-signed line can name a start without a terminal (a node's own account), and nothing looser
+        let rule = StartRule::parse("uid 501").unwrap();
+        assert!(rule.allows(&Starter { uid: 501, terminal: None }) && !rule.allows(&Starter { uid: 502, terminal: None }));
+        for bad in ["uid", "uid ", "uid -1", "uid 5x", "anyone", "uid 501 at a terminal please", "uid 99999999999"] {
+            assert_eq!(StartRule::parse(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

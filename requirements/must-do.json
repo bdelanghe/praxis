@@ -72,15 +72,19 @@
       "area": "starting",
       "must": "A run gets what it needs and nothing else: no session or seat identity of its own; when it needs Bobby's key the key stays in his agent; only Bobby's own start carries his approval, never a session's.",
       "runner_today": "SSH_AUTH_SOCK; only his start signs",
-      "status": "missing",
+      "status": "now",
       "tests": [
         "a_job_cannot_see_the_callers_secrets",
         "the_callers_path_never_reaches_a_job",
         "only_named_caller_vars_are_inherited",
-        "authorize_consumes_once"
+        "authorize_consumes_once",
+        "the_agent_socket_reaches_a_job_only_when_signed_for_and_there",
+        "using_bobbys_agent_is_signed_and_only_for_a_local_job",
+        "a_job_signed_for_the_agent_gets_the_socket_and_nothing_else",
+        "only_the_start_the_signed_text_names_uses_the_approval",
+        "a_session_start_cannot_use_bobbys_approval_and_the_run_records_its_starter"
       ],
-      "praxis_has": "a fixed env, caller secrets and the agent socket stripped, named secrets only after approval, approval only from his signed intent",
-      "gap": "a run cannot use his key through his agent (the socket is stripped), and nothing ties approval to who starts the run"
+      "praxis_has": "a fixed env, caller secrets stripped, named secrets only after approval, approval only from his signed intent; a job signed with `agent` (session or none only) gets the caller's agent socket and nothing else, so his key stays in his agent; the signed text names who may start (his uid, at a terminal) and only a start that matches uses the approval, and every run records who started it. The terminal marks a hands-on start; any process of his uid can arrange one, so it does not prove his hands."
     },
     {
       "id": 7,

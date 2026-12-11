@@ -5,7 +5,7 @@ use crate::clock;
 use crate::digest::sha256_hex;
 use crate::fold::Snapshot;
 use crate::journal::{Event, Journal};
-use crate::model::{default_boundary, Boundary, InputSpec, Job, Manifest, Mode, Mount, Run, RunStart, Sitting, SittingRef, State};
+use crate::model::{default_boundary, Boundary, InputSpec, Job, Manifest, Mode, Mount, Run, RunStart, Sitting, SittingRef, Starter, State};
 use crate::run::{self, RunRequest};
 use crate::secrets::{self, SecretSource};
 use anyhow::{anyhow, bail, Result};
@@ -40,6 +40,8 @@ pub struct QueueSpec {
     pub timeout_secs: Option<u64>,
     pub target: Option<String>,
     pub runs_on: Option<String>,
+    /// The job may use Bobby's key through his ssh agent (the socket only). Signed; off unless asked for.
+    pub agent: bool,
     pub requires: Option<crate::model::Requires>,
     pub data: Option<crate::model::DataEstimate>,
     pub script: Option<Vec<u8>>,
@@ -118,6 +120,7 @@ pub fn queue(j: &Journal, spec: QueueSpec, names: &crate::name::Spec) -> Result<
             runs_on: spec.runs_on,
             dry_mode: spec.dry_mode,
             args: spec.args,
+            agent: spec.agent,
         },
         sitting: spec.sitting,
         supersedes: spec.supersedes,
@@ -215,6 +218,7 @@ pub fn review(job: &Job) -> String {
     rows.push(("path", if m.path.is_empty() { "(the fixed session PATH)".into() } else { m.path.join(":") }));
     rows.push(("vars", list(m.vars.iter().map(|(k, v)| format!("{k}={v}")).collect(), "none")));
     rows.push(("secrets", list(m.secrets.clone(), "none")));
+    rows.push(("agent", if m.agent { "yes: Bobby's ssh agent socket is passed in (his key stays in the agent)" } else { "no" }.into()));
     rows.push(("inputs", list(m.inputs.iter().map(|i| format!("{}:{}", i.name, format!("{:?}", i.kind).to_lowercase())).collect(), "none")));
     rows.push(("timeout", format!("{}s", m.timeout_secs)));
     if !m.args.is_empty() {
@@ -249,6 +253,8 @@ pub struct RunCtx {
     pub report: bool,
     /// Where named secret items come from (1Password in production). Asked only after a job is approved.
     pub secret_source: Box<dyn SecretSource>,
+    /// Who is starting this run (`approval::this_start` in production). An approval is used only by the start it names.
+    pub starter: Starter,
     /// This machine's node id, recorded on every execution report.
     pub node_id: String,
     /// `--apply`: do the job's effect. Without it the run is dry (see `run_job`).
@@ -379,7 +385,7 @@ pub fn mark_stale(j: &Journal, node: &str) -> Result<Vec<String>> {
 /// Records the end of a started run whose process can no longer record it, and sets a job its apply left Running
 /// to Failed so it can be run again.
 fn end_open_run(j: &Journal, s: &RunStart, summary: String, what: &str) -> Result<()> {
-    let run = Run { id: s.id.clone(), job: s.job.clone(), name: s.name.clone(), started_at: s.started_at.clone(), ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: None, boundary_used: s.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary, dry: s.dry };
+    let run = Run { id: s.id.clone(), job: s.job.clone(), name: s.name.clone(), started_at: s.started_at.clone(), ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: None, boundary_used: s.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary, dry: s.dry, started_by: None };
     j.append(&Event::RunRecorded { at: clock::now_iso(), run })?;
     if !s.dry && Snapshot::from_events(&j.load()?).state_of(&s.job) == State::Running {
         set(j, &s.job, State::Failed, "praxis", &format!("run {} {what}", s.id))?;
@@ -612,9 +618,9 @@ pub struct RunResult {
 }
 
 /// `run_id`: the id a detached start already printed, so its refusal is found under it.
-fn refused_run(job: &Job, why: &str, run_id: Option<&str>) -> Run {
+fn refused_run(job: &Job, why: &str, run_id: Option<&str>, starter: &Starter) -> Run {
     let now = clock::now_iso();
-    Run { id: run_id.map(String::from).unwrap_or_else(|| new_id(&format!("refused|{}", job.id))), job: job.id.clone(), name: job.name.clone(), started_at: now.clone(), ended_at: now, exit: None, signal: None, spawn_error: None, boundary_used: job.manifest.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary: format!("refused: {why}"), dry: false }
+    Run { id: run_id.map(String::from).unwrap_or_else(|| new_id(&format!("refused|{}", job.id))), job: job.id.clone(), name: job.name.clone(), started_at: now.clone(), ended_at: now, exit: None, signal: None, spawn_error: None, boundary_used: job.manifest.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary: format!("refused: {why}"), dry: false, started_by: Some(starter.clone()) }
 }
 
 fn set(j: &Journal, id: &str, st: State, by: &str, reason: &str) -> Result<()> {
@@ -664,7 +670,7 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
     }
     let intents = approval::find_intents(&ctx.chitin_jobs_dir, id);
     let now = clock::now_secs();
-    let intent = approval::pick(&job, &intents, j, now, mode).map_err(|e: Refusal| anyhow!("{e}"))?;
+    let intent = approval::pick(&job, &intents, j, &ctx.starter, now, mode).map_err(|e: Refusal| anyhow!("{e}"))?;
     Ok((job, intent))
 }
 
@@ -679,12 +685,12 @@ pub fn check_placement(job: &Job, node_id: &str) -> Result<()> {
 
 /// A refusal is a fact too, so "why did nothing happen" has an answer in the record.
 /// The signature an apply of `job` would use, if one is waiting among chitin's signed intents; nothing is used up.
-pub fn signature(j: &Journal, job: &Job, chitin_jobs_dir: &std::path::Path, mode: Mode) -> std::result::Result<approval::Intent, Refusal> {
-    approval::pick(job, &approval::find_intents(chitin_jobs_dir, &job.id), j, clock::now_secs(), mode)
+pub fn signature(j: &Journal, job: &Job, chitin_jobs_dir: &std::path::Path, starter: &Starter, mode: Mode) -> std::result::Result<approval::Intent, Refusal> {
+    approval::pick(job, &approval::find_intents(chitin_jobs_dir, &job.id), j, starter, clock::now_secs(), mode)
 }
 
 fn record_refusal(j: &Journal, job: &Job, ctx: &RunCtx, e: anyhow::Error) -> anyhow::Error {
-    match j.append(&Event::RunRecorded { at: clock::now_iso(), run: refused_run(job, &e.to_string(), ctx.run_id.as_deref()) }) {
+    match j.append(&Event::RunRecorded { at: clock::now_iso(), run: refused_run(job, &e.to_string(), ctx.run_id.as_deref(), &ctx.starter) }) {
         Ok(()) => e,
         Err(w) => w,
     }
@@ -776,7 +782,10 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     let limits = crate::place::limits_here(&snap, &ctx.node_id);
     let outcome = run::execute_with(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()), dry, run_id: Some(rid), secrets: &resolved }, &limits, on_line);
     let outcome = match outcome {
-        Ok(o) => o,
+        Ok(mut o) => {
+            o.run.started_by = Some(ctx.starter.clone());
+            o
+        }
         Err(e) => {
             if !dry {
                 set(j, id, State::Failed, "praxis", &format!("could not run: {e}"))?;
@@ -848,7 +857,7 @@ mod tests {
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
         let chitin = t.path().join("chitin-jobs");
         fs::create_dir_all(&chitin).unwrap();
-        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())), apply: true, run_id: None, runs_dir: t.path().join("runs") };
+        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), starter: Starter { uid: approval::own_uid(), terminal: Some("/dev/ttys009".into()) }, secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())), apply: true, run_id: None, runs_dir: t.path().join("runs") };
         let j = Journal::open(t.path().join("praxis")).unwrap();
         World { bin: bin.to_string_lossy().into(), _t: t, j, ctx, chitin }
     }
@@ -1556,6 +1565,72 @@ mod tests {
         let rec = snap.script_retired_by(&r.run.id).expect("the move is in the run's record");
         assert!(rec.from.ends_with("fleet-decisions/land-x.sh") && rec.to.ends_with("fleet-decisions/retired/land-x.sh"), "{rec:?}");
         assert!(crate::import::retire_scripts(&w.j, None, true).unwrap().is_empty(), "once");
+    }
+
+    #[test]
+    fn a_session_start_cannot_use_bobbys_approval_and_the_run_records_its_starter() {
+        let mut w = world();
+        let job = queue(&w.j, spec(&w, "a", "echo ran")).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        let bobby = w.ctx.starter.clone();
+        // same account, no controlling terminal: how a desktop session, a LaunchAgent or a seat starts things
+        w.ctx.starter = Starter { uid: bobby.uid, terminal: None };
+        let mut lines = vec![];
+        let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap_err().to_string();
+        assert!(e.starts_with("START") && e.contains("no terminal"), "{e}");
+        assert!(lines.is_empty() && !w.j.is_consumed("aabbccddeeff"), "nothing ran and the approval is still Bobby's");
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert_eq!(snap.state_of(&job.id), State::Waiting);
+        let tried = snap.q_job_runs(&job.id, crate::fold::Page::first());
+        assert_eq!(tried[0].started_by.as_ref(), Some(&w.ctx.starter), "the refusal records who tried");
+        // the start the text names uses it, and the run says who started it
+        w.ctx.starter = bobby.clone();
+        let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap();
+        assert!(r.run.succeeded(), "{}", r.run.summary);
+        assert_eq!((r.run.approval.as_deref(), r.run.started_by.as_ref()), (Some("aabbccddeeff"), Some(&bobby)));
+    }
+
+    #[test]
+    fn a_job_signed_for_the_agent_gets_the_socket_and_nothing_else() {
+        let mut w = world();
+        // A stand-in agent socket that nobody answers on; no key exists anywhere in this test.
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("agent.sock");
+        let agent = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        w.ctx.caller_env.insert("SSH_AUTH_SOCK".into(), sock.to_string_lossy().into());
+        w.ctx.caller_env.insert("GITHUB_TOKEN".into(), "caller-secret".into());
+        let script = "echo \"sock=$SSH_AUTH_SOCK\"; echo \"token=$GITHUB_TOKEN\"";
+        let plain = queue(&w.j, spec(&w, "plain", script)).unwrap();
+        sign(&w, &plain, "aabbccddeeff");
+        let mut lines = vec![];
+        assert!(run_job(&w.j, &plain.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap().run.succeeded());
+        assert_eq!(lines, vec!["sock=", "token="], "not signed for it: the socket is stripped, as before");
+
+        let mut s = spec(&w, "with the agent", script);
+        s.agent = true;
+        let with = queue(&w.j, s).unwrap();
+        assert!(review(&with).contains("Bobby's ssh agent socket is passed in"), "the review shows it before it is signed");
+        // Bobby's signature on the same job without the agent does not cover it
+        let mut without = with.clone();
+        without.manifest.agent = false;
+        sign(&w, &without, "112233445566");
+        let e = run_job(&w.j, &with.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.starts_with("BIND-DIGEST"), "{e}");
+        sign(&w, &with, "223344556677");
+        let mut lines = vec![];
+        assert!(run_job(&w.j, &with.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap().run.succeeded());
+        assert_eq!(lines, vec![format!("sock={}", sock.display()), "token=".to_string()], "the socket and nothing else of the caller's");
+
+        // signed for it, but no agent here: refused before anything is used up
+        drop(agent);
+        fs::remove_file(&sock).unwrap();
+        let mut s = spec(&w, "agent gone", script);
+        s.agent = true;
+        let gone = queue(&w.j, s).unwrap();
+        sign(&w, &gone, "334455667788");
+        let e = run_job(&w.j, &gone.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.contains("no agent socket here"), "{e}");
+        assert!(!w.j.is_consumed("334455667788"));
     }
 
     #[test]
