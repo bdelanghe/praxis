@@ -410,7 +410,7 @@ pub mod tests {
     use std::collections::BTreeMap;
 
     pub fn manifest(b: Boundary) -> Manifest {
-        Manifest { boundary: b, reason: Some("test".into()), flake: None, path: vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None, runs_on: None, dry_mode: false, args: vec![] }
+        Manifest { boundary: b, reason: Some("test".into()), flake: None, path: vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None, runs_on: None, dry_mode: false, args: vec![], agent: false }
     }
     pub fn job(id: &str, at: &str, sitting: Option<(&str, u32)>, hands: bool) -> Job {
         Job { id: id.into(), title: format!("job {id}"), why: "w".into(), asker: "seat-a".into(), kind: "claim".into(), created_at: at.into(), script_sha256: (!hands).then(|| "aa".repeat(32)), hands: hands.then(|| "approve on keeper".into()), manifest: manifest(Boundary::None), sitting: sitting.map(|(i, o)| SittingRef { id: i.into(), ord: o }), supersedes: None, name: format!("job-{id}") }
@@ -511,7 +511,7 @@ pub mod tests {
     }
 
     fn run_of(id: &str, job: &str) -> Run {
-        Run { id: id.into(), job: job.into(), name: String::new(), started_at: "t".into(), ended_at: "t".into(), exit: Some(0), signal: None, spawn_error: None, boundary_used: Boundary::None, env_digest: "e".into(), output_digest: "o".into(), output_bytes: 0, approval: None, summary: "s".into(), dry: false }
+        Run { id: id.into(), job: job.into(), name: String::new(), started_at: "t".into(), ended_at: "t".into(), exit: Some(0), signal: None, spawn_error: None, boundary_used: Boundary::None, env_digest: "e".into(), output_digest: "o".into(), output_bytes: 0, approval: None, summary: "s".into(), dry: false, started_by: None }
     }
     fn report_of(run: &str, node: &str, a: Assessment) -> ExecutionReport {
         ExecutionReport { run: run.into(), node: node.into(), placement_reason: "t".into(), queue_wait_s: None, start_to_first_output_s: None, wall_s: 1.0, cpu_s: None, peak_rss_mb: None, mem_limit_mb: None, mem_pressure_max: None, swap_out_mb: None, disk_free_min_gb: None, thermal_throttled: None, on_battery: None, events_per_s: None, longest_silent_gap_s: 0.0, bytes_in: None, bytes_out: None, transfer_s: None, rtt_ms_p50: None, loss_pct: None, sampled: true, assessment: a, assessment_reason: "r".into() }

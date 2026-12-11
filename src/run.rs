@@ -131,6 +131,9 @@ pub fn preflight(req: &RunRequest) -> Result<()> {
     if let Some(extra) = req.secrets.keys().find(|k| !job.manifest.secrets.contains(k)) {
         bail!("secret item {extra} is not named by job {}; refusing to pass it", job.id);
     }
+    if job.manifest.agent && crate::env::agent_socket(&job.manifest, req.caller_env).is_none() {
+        bail!("job {} is signed to use Bobby's ssh agent and there is no agent socket here (SSH_AUTH_SOCK unset, or not a socket); nothing was started", job.id);
+    }
     for spec in &job.manifest.inputs {
         let v = req.inputs.get(&spec.name).ok_or_else(|| anyhow!("input {} is required", spec.name))?;
         spec.check(v).map_err(|e| anyhow!(e))?;
@@ -423,7 +426,7 @@ pub fn execute_with(req: &RunRequest, limits: &crate::place::Limits, on_line: &m
             let spawn_fail_report = report::build_report(&rid, &Timing { wall_s: started.elapsed().as_secs_f64(), queue_wait_s: queue_wait_s(job), ..Default::default() }, None, None);
             let what = if remote { "the launcher (limactl or ssh)" } else { req.interpreter };
             let summary = format!("could not start {what} for job {}: {e} (PATH was {})", job.id, env.get("PATH").map_or("", String::as_str));
-            return Ok(Outcome { run: Run { id: rid, job: job.id.clone(), name: job.name.clone(), started_at, ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: Some(e.to_string()), boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: 0, approval: req.approval.clone(), summary, dry: req.dry }, log, report: spawn_fail_report });
+            return Ok(Outcome { run: Run { id: rid, job: job.id.clone(), name: job.name.clone(), started_at, ended_at: clock::now_iso(), exit: None, signal: None, spawn_error: Some(e.to_string()), boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: 0, approval: req.approval.clone(), summary, dry: req.dry, started_by: None }, log, report: spawn_fail_report });
         }
     };
     watch.child = Some(child.id());
@@ -574,7 +577,7 @@ pub fn execute_with(req: &RunRequest, limits: &crate::place::Limits, on_line: &m
     } else {
         format!("exit {}; {lines} lines of output{nothing}", exit.unwrap_or(-1))
     };
-    Ok(Outcome { run: Run { id: rid, job: job.id.clone(), name: job.name.clone(), started_at, ended_at: clock::now_iso(), exit, signal, spawn_error: None, boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: log.len() as u64, approval: req.approval.clone(), summary, dry: req.dry }, log, report: run_report })
+    Ok(Outcome { run: Run { id: rid, job: job.id.clone(), name: job.name.clone(), started_at, ended_at: clock::now_iso(), exit, signal, spawn_error: None, boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: log.len() as u64, approval: req.approval.clone(), summary, dry: req.dry, started_by: None }, log, report: run_report })
 }
 
 #[cfg(test)]
@@ -594,7 +597,7 @@ mod tests {
             fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let m = Manifest { boundary: Boundary::Session, reason: Some("test".into()), flake: None, path: vec![bin.to_string_lossy().into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None, runs_on: None, dry_mode: false, args: vec![] };
+        let m = Manifest { boundary: Boundary::Session, reason: Some("test".into()), flake: None, path: vec![bin.to_string_lossy().into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None, runs_on: None, dry_mode: false, args: vec![], agent: false };
         let bytes = script.as_bytes().to_vec();
         let job = Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "seat-a".into(), kind: "legacy-script".into(), created_at: "x".into(), script_sha256: Some(sha256_hex(&bytes)), hands: None, manifest: m, sitting: None, supersedes: None, name: "legacy/test".into() };
         let caller: BTreeMap<String, String> = [("HOME", t.path().to_str().unwrap()), ("USER", "u"), ("PATH", "")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();

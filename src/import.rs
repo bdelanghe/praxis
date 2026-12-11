@@ -475,7 +475,7 @@ mod tests {
     }
 
     fn run(job: &str, id: &str, exit: Option<i32>, summary: &str, dry: bool) -> crate::model::Run {
-        crate::model::Run { id: id.into(), job: job.into(), name: String::new(), started_at: "a".into(), ended_at: "b".into(), exit, signal: None, spawn_error: None, boundary_used: Boundary::Session, env_digest: String::new(), output_digest: String::new(), output_bytes: 0, approval: None, summary: summary.into(), dry }
+        crate::model::Run { id: id.into(), job: job.into(), name: String::new(), started_at: "a".into(), ended_at: "b".into(), exit, signal: None, spawn_error: None, boundary_used: Boundary::Session, env_digest: String::new(), output_digest: String::new(), output_bytes: 0, approval: None, summary: summary.into(), dry, started_by: None }
     }
 
     #[test]

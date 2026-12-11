@@ -19,12 +19,25 @@ pub fn tool_dirs(home: &str) -> Vec<String> {
     session_path(home).split(':').map(String::from).collect()
 }
 
+/// The caller's ssh agent socket, for a job whose signed manifest asks for it (`agent`), and only when it is an
+/// absolute path to a socket that exists. The path to the socket, never a key file: the key stays in the agent.
+pub fn agent_socket(m: &Manifest, caller: &BTreeMap<String, String>) -> Option<String> {
+    use std::os::unix::fs::FileTypeExt;
+    if !m.agent {
+        return None;
+    }
+    caller.get("SSH_AUTH_SOCK").filter(|p| p.starts_with('/') && std::fs::metadata(p).map_or(false, |md| md.file_type().is_socket())).cloned()
+}
+
 pub fn build_env(m: &Manifest, caller: &BTreeMap<String, String>, inputs: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut e = BTreeMap::new();
     for k in BASE_VARS {
         if let Some(v) = caller.get(k) {
             e.insert(k.to_string(), v.clone());
         }
+    }
+    if let Some(sock) = agent_socket(m, caller) {
+        e.insert("SSH_AUTH_SOCK".into(), sock);
     }
     let home = caller.get("HOME").cloned().unwrap_or_default();
     let path = if m.boundary == Boundary::Session && m.path.is_empty() { session_path(&home) } else { m.path.join(":") };
@@ -50,7 +63,7 @@ mod tests {
     use super::*;
 
     fn m(b: Boundary, path: &[&str]) -> Manifest {
-        Manifest { boundary: b, reason: Some("r".into()), flake: None, path: path.iter().map(|s| s.to_string()).collect(), vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 5, target: None, requires: None, data: None, runs_on: None, dry_mode: false, args: vec![] }
+        Manifest { boundary: b, reason: Some("r".into()), flake: None, path: path.iter().map(|s| s.to_string()).collect(), vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 5, target: None, requires: None, data: None, runs_on: None, dry_mode: false, args: vec![], agent: false }
     }
     fn caller(path: &str) -> BTreeMap<String, String> {
         [("PATH", path), ("HOME", "/Users/x"), ("USER", "x"), ("SSH_AUTH_SOCK", "/tmp/agent"), ("OP_SERVICE_ACCOUNT_TOKEN", "secret"), ("AWS_SECRET_ACCESS_KEY", "s")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
@@ -70,6 +83,36 @@ mod tests {
         let e = build_env(&m(Boundary::None, &["/nix/store/a/bin"]), &caller("/x"), &BTreeMap::new());
         assert_eq!(e.keys().cloned().collect::<Vec<_>>(), vec!["HOME", "PATH", "USER"]);
         assert!(!e.contains_key("OP_SERVICE_ACCOUNT_TOKEN") && !e.contains_key("SSH_AUTH_SOCK"));
+    }
+
+    #[test]
+    fn the_agent_socket_reaches_a_job_only_when_signed_for_and_there() {
+        // A stand-in agent: a socket nobody answers on. No key exists anywhere in this test.
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("agent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let file = d.path().join("id_ed25519");
+        std::fs::write(&file, "not a key").unwrap();
+        let with_sock = |p: &std::path::Path| {
+            let mut c = caller("/x");
+            c.insert("SSH_AUTH_SOCK".into(), p.to_string_lossy().into());
+            c
+        };
+        let mut signed = m(Boundary::None, &["/nix/store/a/bin"]);
+        signed.agent = true;
+        let e = build_env(&signed, &with_sock(sock.as_path()), &BTreeMap::new());
+        assert_eq!(e["SSH_AUTH_SOCK"].as_str(), sock.to_str().unwrap());
+        assert_eq!(e.keys().cloned().collect::<Vec<_>>(), vec!["HOME", "PATH", "SSH_AUTH_SOCK", "USER"], "the socket and nothing else of the caller's");
+        assert!(!e.contains_key("OP_SERVICE_ACCOUNT_TOKEN") && !e.contains_key("AWS_SECRET_ACCESS_KEY"));
+        // not signed for it: stripped, as before
+        assert!(!build_env(&m(Boundary::None, &["/nix/store/a/bin"]), &with_sock(sock.as_path()), &BTreeMap::new()).contains_key("SSH_AUTH_SOCK"));
+        // signed for it, but no socket there: a key file, a missing path, a relative path, or nothing set
+        for p in [file.clone(), d.path().join("gone.sock"), std::path::PathBuf::from("agent.sock")] {
+            assert!(!build_env(&signed, &with_sock(p.as_path()), &BTreeMap::new()).contains_key("SSH_AUTH_SOCK"), "{p:?}");
+        }
+        let mut unset = caller("/x");
+        unset.remove("SSH_AUTH_SOCK");
+        assert_eq!(agent_socket(&signed, &unset), None);
     }
 
     #[test]

@@ -39,7 +39,8 @@ const USAGE: &str = "usage:
   praxis live <name>                           is a run of <name> live, praxis's or start-run's? 0 and one line: yes; 1: no; 2: cannot tell
   praxis queue --name NAME --title T --why W --asker SEAT --kind K --effect E (--undo T | --undo-script FILE)
         [--boundary session|none|sandbox|vm|remote] [--target LIMA_INSTANCE|[USER@]HOST] [--runs-on anywhere|NODE] [--reason R] [--flake REF] [--path DIR]... [--var K=V]...
-        [--network] [--mount ro:/p|rw:/p]... [--secret ITEM]... [--input NAME:word|digits|text]...
+        [--network] [--agent] [--mount ro:/p|rw:/p]... [--secret ITEM]... [--input NAME:word|digits|text]...
+        (--agent: the job may use Bobby's key through his ssh agent; only the socket is passed, signed, session or none only)
         [--require-os macos|linux] [--require-arch aarch64|x86_64] [--require-mem-gb N] [--require-gui]
         [--require-capability C]... [--max-cost N] [--work build|compile|test|nix|large-clone|heavy]... [--data-in BYTES] [--data-out BYTES]
         [--timeout SECS] [--sitting ID --ord N] [--hands TEXT] [--dry-mode] [--sign apply|dry] [--no-chitin] (<script-file> | -)
@@ -124,6 +125,7 @@ fn ctx(inputs: BTreeMap<String, String>, report: bool, apply: bool) -> Result<Ru
     };
     Ok(RunCtx {
         secret_source,
+        starter: praxis::approval::this_start(),
         node_id: std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into()),
         chitin_jobs_dir: std::env::var("PRAXIS_CHITIN_JOBS").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(&home).join(".local/state/chitin/jobs")),
         runs_dir: praxis::live::runs_dir(&home),
@@ -327,7 +329,7 @@ fn start_script(a: Vec<String>) -> Result<Vec<String>> {
     } else {
         eprintln!("job {} for {}, already queued for this script{}; review: praxis show {}", job.id, job.name, if args.is_empty() { "" } else { " and these arguments" }, job.id);
     }
-    let signing = match ops::signature(&j, job, &c.chitin_jobs_dir, Mode::Apply) {
+    let signing = match ops::signature(&j, job, &c.chitin_jobs_dir, &c.starter, Mode::Apply) {
         Ok(_) => "signed: an apply starts it".to_string(),
         Err(Refusal::NoApproval) if !s.queued => "awaiting Bobby's signature (asked for when it was queued); once signed, start it again with --apply".into(),
         Err(Refusal::NoApproval) => ask_signature(job, "it needs Bobby's signature", no_chitin),
@@ -367,7 +369,7 @@ fn fleet_run(a: Vec<String>) -> Result<(String, Vec<String>)> {
                 let c = ctx(BTreeMap::new(), false, false)?;
                 eprintln!(
                     "{}",
-                    match ops::signature(&j, &job, &c.chitin_jobs_dir, Mode::Apply) {
+                    match ops::signature(&j, &job, &c.chitin_jobs_dir, &c.starter, Mode::Apply) {
                         Ok(_) => format!("signed: fleet-run {id} --yes starts it"),
                         Err(Refusal::NoApproval) => ask_signature(&job, "it needs Bobby's signature", false),
                         Err(e) => ask_signature(&job, &format!("its signature does not hold ({e})"), false),
@@ -617,6 +619,7 @@ fn real_main() -> Result<()> {
                 s.vars.insert(k, v);
             }
             s.network = flag(&mut a, "--network");
+            s.agent = flag(&mut a, "--agent");
             for m in opts(&mut a, "--mount")? {
                 let (mode, p) = m.split_once(':').ok_or_else(|| anyhow!("--mount ro:/path or rw:/path"))?;
                 s.mounts.push(Mount { path: p.to_string(), rw: match mode { "rw" => true, "ro" => false, _ => bail!("--mount ro:/path or rw:/path") } });
