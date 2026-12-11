@@ -1,7 +1,7 @@
 //! praxis: list | show <id> | run <id> | start-script <script> | fleet-run | capabilities | live <name> | runs | serve-runs
-//! | follow <run> | stop <run> | log <id> | queue | sitting | retire | resume | sync-node | node-serve | node | serve-starts
-//! | query | sync | import-fleet-run, and for jobs to call: gh | once | github | wait (injob)
-//! list, show, queue, node and sync-node take --json; query always prints JSON. Nothing here reads the caller's PATH.
+//! | follow <run> | stop <run> | log <id> | queue | queue-batch | sitting | retire | resume | sync-node | node-serve | node
+//! | serve-starts | query | sync | import-fleet-run, and for jobs to call: gh | once | github | wait (injob)
+//! list, show, queue, queue-batch, node and sync-node take --json; query always prints JSON. Nothing here reads the caller's PATH.
 use anyhow::{anyhow, bail, Context, Result};
 use praxis::fold::{Page, Snapshot};
 use praxis::journal::Journal;
@@ -45,6 +45,10 @@ const USAGE: &str = "usage:
         [--require-os macos|linux] [--require-arch aarch64|x86_64] [--require-mem-gb N] [--require-gui]
         [--require-capability C]... [--max-cost N] [--work build|compile|test|nix|large-clone|heavy]... [--data-in BYTES] [--data-out BYTES]
         [--timeout SECS] [--sitting ID --ord N] [--hands TEXT] [--dry-mode] [--sign apply|dry] [--no-chitin] (<script-file> | -)
+  praxis queue-batch <id|name>... [--no-chitin] [--json]
+        one signature for the safe jobs (queued with --no-chitin), each still runs once; a job that widens (agent,
+        secrets, sudo, network, sandbox off or looser than its kind, writes to hooks or settings) is left out,
+        named with its reasons, and signed alone (praxis queue without --no-chitin)
   praxis sitting new --title T --asker SEAT
   praxis retire <id|name> --reason R [--by WHO]
   praxis retire [--dry-run|--apply]            imported fleet-decisions scripts whose job has had its first real run:
@@ -692,6 +696,38 @@ fn real_main() -> Result<()> {
                     (None, Err(e)) => bail!("{id}: {e}"),
                 },
                 Some(n) => println!("{id}: {n}  (signed: runs_on {n})"),
+            }
+        }
+        "queue-batch" => {
+            let no_chitin = flag(&mut a, "--no-chitin");
+            if a.is_empty() {
+                bail!("queue-batch <id|name>... [--no-chitin] [--json]");
+            }
+            let j = journal()?;
+            let ids = a.iter().map(|x| job_id(&j, x)).collect::<Result<Vec<_>>>()?;
+            let b = ops::queue_batch(&j, &ids)?;
+            // The same request queue makes, for the batch: one intent over chitin, and the https sign link.
+            let signing = if no_chitin { "not asked for a signature (--no-chitin)".to_string() } else {
+                match chitin::queue_batch_intent(&home()?, &b) { Ok(o) => format!("one signature requested over chitin ({o})"), Err(e) => format!("chitin did not take the signature request: {e}") }
+            };
+            let link = praxis::approval::batch_sign_url_here(&b).unwrap_or_else(|| Err(format!("no sign link: {} is not set", praxis::approval::SIGN_URL_BASE_ENV)));
+            let left: Vec<(String, String, String)> = b.left_out.iter().map(|(x, w)| (x.id.clone(), x.name.clone(), praxis::widening::reasons(w))).collect();
+            if json {
+                return print_json(&serde_json::json!({
+                    "batch": b.id, "digest": b.digest, "jobs": b.jobs.iter().map(|x| &x.id).collect::<Vec<_>>(), "start": b.start.line(),
+                    "left_out": left.iter().map(|(id, name, why)| serde_json::json!({ "id": id, "name": name, "reasons": why })).collect::<Vec<_>>(),
+                    "sign_url": link.as_ref().ok(), "signing": signing
+                }));
+            }
+            println!("batch {}: one signature for {} jobs, each runs once\n{signing}\n{}", b.id, b.jobs.len(), ops::visible(&match &link { Ok(u) => format!("sign: {u}"), Err(e) => e.clone() }));
+            for x in &b.jobs {
+                println!("  {}  {}  {}", x.id, x.name, ops::visible(&x.title));
+            }
+            if !left.is_empty() {
+                println!("left out, signed alone:");
+                for (id, name, why) in &left {
+                    println!("  {id} {name}: {}; queue it alone for its own signature", ops::visible(why));
+                }
             }
         }
         "node" => {
