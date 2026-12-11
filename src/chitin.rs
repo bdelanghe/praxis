@@ -18,11 +18,12 @@ fn flat(s: &str, max: usize) -> String {
     if t.chars().count() <= max { t } else { format!("{}…", t.chars().take(max - 1).collect::<String>()) }
 }
 
-/// `chitin say --queue --as bobby <asker> <text> --ask .. --why .. --effect .. --undo ..`
+/// `chitin say --queue --as bobby <asker> <text> --ask .. --why .. --effect .. --undo yes|partly --undo-how ..`
 /// The queuer's identity is CHITIN_TITLE, set by the caller (see `queue_env`).
 /// `mode` is what the signature will cover: Bobby reads "Run:" or "Dry run:" and the signed text says the same.
 pub fn queue_argv(job: &Job, mode: Mode) -> Vec<String> {
-    say_queue(&format!("{}: {}", if mode == Mode::Dry { "Dry run" } else { "Run" }, job.title), &job.why, &effect(job), undo(job), &job.asker, intent_text_for(job, mode))
+    let (can, how) = undo(job);
+    say_queue(&format!("{}: {}", if mode == Mode::Dry { "Dry run" } else { "Run" }, job.title), &job.why, &effect(job), can, &how, &job.asker, intent_text_for(job, mode))
 }
 
 /// The same request for a batch: one intent, one signature, every safe job in it. The ask, why, effect and undo
@@ -32,23 +33,35 @@ pub fn queue_batch_argv(b: &Batch) -> Vec<String> {
         b.jobs.iter().map(f).collect::<Vec<_>>().join("; ")
     }
     let ask = format!("Run {} jobs: {}", b.jobs.len(), each(b, |j| j.title.clone()));
-    say_queue(&ask, &each(b, |j| format!("{}: {}", j.title, j.why)), &each(b, |j| format!("{}: {}", j.title, effect(j))), &each(b, |j| format!("{}: {}", j.title, undo(j))), &b.asker, batch_text(b))
+    // "yes" only when every job in it has an undo script; one with manual undo text makes the whole batch "partly".
+    let can = if b.jobs.iter().all(|j| undo(j).0 == "yes") { "yes" } else { "partly" };
+    say_queue(&ask, &each(b, |j| format!("{}: {}", j.title, j.why)), &each(b, |j| format!("{}: {}", j.title, effect(j))), can, &each(b, |j| format!("{}: {}", j.title, undo(j).1)), &b.asker, batch_text(b))
 }
 
 fn effect(job: &Job) -> String {
     format!("{} (runs at boundary {})", job.manifest.effect, job.manifest.boundary.as_str())
 }
 
-fn undo(job: &Job) -> &str {
-    job.manifest.undo.as_deref().unwrap_or("see the undo script in the review")
+/// chitin's signing request takes undo as `yes|no|partly` (`--undo`) and how (`--undo-how`); it refuses free text in
+/// `--undo`. Praxis can itself undo only what an undo script does, so a job with one is "yes"; a job with manual undo
+/// text only is "partly", and the text says how. The request never claims more than Praxis can do. (A job declares one
+/// or the other: `Manifest::validate`.)
+fn undo(job: &Job) -> (&'static str, String) {
+    let text = job.manifest.undo.clone().filter(|u| !u.trim().is_empty());
+    if job.manifest.undo_script_sha256.is_some() {
+        ("yes", text.unwrap_or_else(|| "run the undo script in the review".into()))
+    } else {
+        ("partly", text.unwrap_or_else(|| "no undo was declared".into()))
+    }
 }
 
-fn say_queue(ask: &str, why: &str, effect: &str, undo: &str, to: &str, text: String) -> Vec<String> {
+fn say_queue(ask: &str, why: &str, effect: &str, undo_can: &str, undo_how: &str, to: &str, text: String) -> Vec<String> {
     let mut a: Vec<String> = ["say", "--queue", "--as", "bobby"].iter().map(|s| s.to_string()).collect();
     a.extend(["--ask".into(), flat(ask, 200)]);
     a.extend(["--why".into(), flat(why, 400)]);
     a.extend(["--effect".into(), flat(effect, 400)]);
-    a.extend(["--undo".into(), flat(undo, 400)]);
+    a.extend(["--undo".into(), undo_can.to_string()]);
+    a.extend(["--undo-how".into(), flat(undo_how, 400)]);
     a.push(to.to_string());
     a.push(text);
     a
@@ -162,8 +175,26 @@ mod tests {
         assert_eq!(d[d.iter().position(|a| a == "--ask").unwrap() + 1], "Dry run: job 0123456789ab");
         assert!(d.last().unwrap().contains("praxis-mode: dry"));
         assert!(at("--effect").starts_with("e (runs at boundary none)"));
-        assert_eq!(at("--undo"), "u");
+        assert_eq!(at("--undo"), "partly", "manual undo text only: Praxis cannot undo it itself");
+        assert_eq!(at("--undo-how"), "u");
         assert_eq!(queue_env(&j), vec![("CHITIN_TITLE".to_string(), "seat-a".to_string())]);
+    }
+
+    #[test]
+    fn undo_is_what_chitin_takes_yes_only_with_an_undo_script() {
+        // chitin refuses anything but yes|no|partly in --undo ("a signing request needs undo (yes|no|partly)").
+        let mut j = job("0123456789ab", "t", None, false);
+        j.manifest.undo_script_sha256 = Some("ab".repeat(32));
+        let q = queue_argv(&j, Mode::Apply);
+        let at = |flag: &str| q[q.iter().position(|a| a == flag).unwrap() + 1].clone();
+        assert_eq!((at("--undo").as_str(), at("--undo-how").as_str()), ("yes", "u"));
+        j.manifest.undo = None;
+        let q = queue_argv(&j, Mode::Apply);
+        assert_eq!(q[q.iter().position(|a| a == "--undo-how").unwrap() + 1], "run the undo script in the review");
+        for q in [queue_argv(&j, Mode::Dry), queue_argv(&job("0123456789ab", "t", None, false), Mode::Apply)] {
+            let can = &q[q.iter().position(|a| a == "--undo").unwrap() + 1];
+            assert!(["yes", "no", "partly"].contains(&can.as_str()), "{can}");
+        }
     }
 
     #[test]
@@ -180,6 +211,8 @@ mod tests {
         assert_eq!(q[..4], ["say", "--queue", "--as", "bobby"]);
         assert_eq!(at("--ask"), "Run 2 jobs: job 0123456789ab; job ba9876543210");
         assert!(at("--effect").starts_with("job 0123456789ab: e (runs at boundary sandbox); job ba9876543210: e"));
+        assert_eq!(at("--undo"), "partly", "no job in it has an undo script");
+        assert_eq!(at("--undo-how"), "job 0123456789ab: u; job ba9876543210: u");
         assert_eq!((q[q.len() - 2].as_str(), q[q.len() - 1].clone()), ("seat-a", batch_text(&batch)));
         assert_eq!(asker_env(&batch.asker), vec![("CHITIN_TITLE".to_string(), "seat-a".to_string())]);
     }
