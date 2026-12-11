@@ -2,7 +2,7 @@
 //! Arguments are built as argv vectors from fields. No shell string and no header parsing exist anywhere
 //! on this path, so a parenthesis, quote or newline in a title is just data (the 2026-11-07 failure:
 //! a parenthetical in the `# from:` header broke the report).
-use crate::approval::intent_text_for;
+use crate::approval::{batch_text, intent_text_for, Batch};
 use crate::env::tool_dirs;
 use crate::model::{Job, Mode, Run};
 use anyhow::{anyhow, bail, Result};
@@ -22,19 +22,44 @@ fn flat(s: &str, max: usize) -> String {
 /// The queuer's identity is CHITIN_TITLE, set by the caller (see `queue_env`).
 /// `mode` is what the signature will cover: Bobby reads "Run:" or "Dry run:" and the signed text says the same.
 pub fn queue_argv(job: &Job, mode: Mode) -> Vec<String> {
-    let m = &job.manifest;
+    say_queue(&format!("{}: {}", if mode == Mode::Dry { "Dry run" } else { "Run" }, job.title), &job.why, &effect(job), undo(job), &job.asker, intent_text_for(job, mode))
+}
+
+/// The same request for a batch: one intent, one signature, every safe job in it. The ask, why, effect and undo
+/// name each job; the text lists each with its digest, and what was left out (`approval::batch_text`).
+pub fn queue_batch_argv(b: &Batch) -> Vec<String> {
+    fn each(b: &Batch, f: impl Fn(&Job) -> String) -> String {
+        b.jobs.iter().map(f).collect::<Vec<_>>().join("; ")
+    }
+    let ask = format!("Run {} jobs: {}", b.jobs.len(), each(b, |j| j.title.clone()));
+    say_queue(&ask, &each(b, |j| format!("{}: {}", j.title, j.why)), &each(b, |j| format!("{}: {}", j.title, effect(j))), &each(b, |j| format!("{}: {}", j.title, undo(j))), &b.asker, batch_text(b))
+}
+
+fn effect(job: &Job) -> String {
+    format!("{} (runs at boundary {})", job.manifest.effect, job.manifest.boundary.as_str())
+}
+
+fn undo(job: &Job) -> &str {
+    job.manifest.undo.as_deref().unwrap_or("see the undo script in the review")
+}
+
+fn say_queue(ask: &str, why: &str, effect: &str, undo: &str, to: &str, text: String) -> Vec<String> {
     let mut a: Vec<String> = ["say", "--queue", "--as", "bobby"].iter().map(|s| s.to_string()).collect();
-    a.extend(["--ask".into(), flat(&format!("{}: {}", if mode == Mode::Dry { "Dry run" } else { "Run" }, job.title), 200)]);
-    a.extend(["--why".into(), flat(&job.why, 400)]);
-    a.extend(["--effect".into(), flat(&format!("{} (runs at boundary {})", m.effect, m.boundary.as_str()), 400)]);
-    a.extend(["--undo".into(), flat(m.undo.as_deref().unwrap_or("see the undo script in the review"), 400)]);
-    a.push(job.asker.clone());
-    a.push(intent_text_for(job, mode));
+    a.extend(["--ask".into(), flat(ask, 200)]);
+    a.extend(["--why".into(), flat(why, 400)]);
+    a.extend(["--effect".into(), flat(effect, 400)]);
+    a.extend(["--undo".into(), flat(undo, 400)]);
+    a.push(to.to_string());
+    a.push(text);
     a
 }
 
 pub fn queue_env(job: &Job) -> Vec<(String, String)> {
-    vec![("CHITIN_TITLE".into(), job.asker.clone())]
+    asker_env(&job.asker)
+}
+
+fn asker_env(asker: &str) -> Vec<(String, String)> {
+    vec![("CHITIN_TITLE".into(), asker.to_string())]
 }
 
 /// The report back to the asker, built from fields.
@@ -71,6 +96,10 @@ fn run_chitin(home: &str, argv: &[String], env: &[(String, String)]) -> Result<S
 
 pub fn queue_intent(home: &str, job: &Job, mode: Mode) -> Result<String> {
     run_chitin(home, &queue_argv(job, mode), &queue_env(job))
+}
+
+pub fn queue_batch_intent(home: &str, b: &Batch) -> Result<String> {
+    run_chitin(home, &queue_batch_argv(b), &asker_env(&b.asker))
 }
 
 pub fn report(home: &str, job: &Job, run: &Run) -> Result<String> {
@@ -135,6 +164,18 @@ mod tests {
         assert!(at("--effect").starts_with("e (runs at boundary none)"));
         assert_eq!(at("--undo"), "u");
         assert_eq!(queue_env(&j), vec![("CHITIN_TITLE".to_string(), "seat-a".to_string())]);
+    }
+
+    #[test]
+    fn a_batch_is_one_request_from_its_asker_naming_each_job() {
+        let batch = Batch::of(&[job("0123456789ab", "t", None, false), job("ba9876543210", "t", None, false)]).unwrap();
+        let q = queue_batch_argv(&batch);
+        let at = |flag: &str| q[q.iter().position(|a| a == flag).unwrap() + 1].clone();
+        assert_eq!(q[..4], ["say", "--queue", "--as", "bobby"]);
+        assert_eq!(at("--ask"), "Run 2 jobs: job 0123456789ab; job ba9876543210");
+        assert!(at("--effect").starts_with("job 0123456789ab: e (runs at boundary none); job ba9876543210: e"));
+        assert_eq!((q[q.len() - 2].as_str(), q[q.len() - 1].clone()), ("seat-a", batch_text(&batch)));
+        assert_eq!(asker_env(&batch.asker), vec![("CHITIN_TITLE".to_string(), "seat-a".to_string())]);
     }
 
     #[test]

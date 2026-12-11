@@ -259,14 +259,21 @@
       "area": "in-job",
       "must": "Signed work: a job that needs Bobby's signature makes an intent on the sign page; safe items are batched; widenings are signed one at a time; the job names what it left out.",
       "runner_today": "feedback: signing fatigue",
-      "status": "missing",
+      "status": "now",
       "tests": [
         "authorize_consumes_once",
         "a_job_changed_after_signing_is_refused",
-        "a_sitting_runs_in_order_pauses_for_hands_and_resumes"
+        "a_sitting_runs_in_order_pauses_for_hands_and_resumes",
+        "each_widening_is_named_with_its_reason",
+        "a_plain_job_at_its_kinds_boundary_widens_nothing",
+        "a_batch_of_safe_jobs_is_one_signature_and_each_runs_once",
+        "a_changed_job_in_a_signed_batch_is_refused_while_the_others_still_run",
+        "a_widening_job_is_left_out_named_with_its_reason_and_needs_its_own_signature",
+        "a_batch_of_widenings_alone_is_refused",
+        "a_signed_batch_runs_each_safe_job_once_in_order_and_leaves_the_widening_to_its_own_signature",
+        "queue_batch_asks_once_for_the_safe_jobs_and_names_the_widening_it_left_out"
       ],
-      "praxis_has": "each job is a single-use intent bound to its digest; sittings order steps",
-      "gap": "no batching of safe items into one signature, no widening rule, no left-out list"
+      "praxis_has": "each job is a single-use intent bound to its digest, sent over chitin with the https sign link; sittings order steps. `praxis queue-batch <job>...` makes one intent for the safe jobs: its signed text lists each job with its own digest, so one signature starts each once (used up per job) and a job changed after signing is refused while the others still run. Whether a job widens is read from its own signed fields in one rule (agent, secrets, sudo or root, network, sandbox off or looser than its kind, a writable mount reaching hooks or settings); a widening is left out of the batch, named with its reasons under \"left out, signed alone:\" in the signed text and the output, and signed alone; a batch signature never covers a widening, whatever its text says; `show` names what a job widens before it is signed"
     },
     {
       "id": 18,

@@ -40,6 +40,13 @@ only ids, no secrets. A job queued with `--start-on-sign NODE` is signed with th
 exits; run it from a launchd `WatchPaths` or systemd `.path` unit on `PRAXIS_CHITIN_JOBS`, not a timer. It never
 starts a job signed for a terminal start, and `praxis run` never uses an approval signed for it.
 
+Batched signing: `praxis queue-batch <job>...` (jobs queued with `--no-chitin`) asks for one signature for the
+safe jobs. The signed text lists each job with its own digest, so each still runs once and a job changed after
+signing is refused while the others run. A job that widens what it may do (agent, secrets, sudo or root, network,
+the sandbox off or looser than its kind, a writable mount reaching hooks or settings; `src/widening.rs`, read from
+the job's signed fields) is left out, listed under `left out, signed alone:` with its reasons, and signed alone. A
+batch signature never covers a widening, whatever its text says. `praxis show` names what a job widens.
+
 ## What Praxis must be able to do
 
 `requirements/must-do.json` is Bobby's list (2026-12-10) of what Praxis must do before it replaces the runner (start-run.sh, runs.sh). Each item is `now`, `pr` or `missing`, and `tests/must_do.rs` holds every claim to evidence: a `now` item names the tests that show it, a `pr` item links its pull request, and a `missing` item says what is missing. Praxis is done when every item is `now`.

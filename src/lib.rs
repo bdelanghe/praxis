@@ -10,7 +10,8 @@
 //! - `run`: spawn a job, capture everything, never return an empty failure.
 //! - `injob`: the verbs a job calls (every GitHub call through cake, rate limits waited out; `praxis gh` refused;
 //!   `praxis once` and `praxis github`: work already done is skipped; `praxis wait`: every wait logged).
-//! - `approval`: bind a chitin-approved intent to a job by its digest.
+//! - `approval`: bind a chitin-approved intent to a job by its digest (one job, or a batch of safe jobs).
+//! - `widening`: what widens a job, from its signed fields; a widening is signed alone, never in a batch.
 //! - `chitin`: argv for queueing an intent and reporting back (no shell strings).
 //! - `facto`: the graph projection and its HTTP sync.
 //! - `import`: the one-time read of fleet-run's pending jobs, and of fleet-decisions scripts by their declared names,
@@ -46,3 +47,4 @@ pub mod report;
 pub mod run;
 pub mod sandbox;
 pub mod secrets;
+pub mod widening;
