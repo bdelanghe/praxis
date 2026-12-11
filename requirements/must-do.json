@@ -110,12 +110,16 @@
       "area": "starting",
       "must": "Bobby can start a job from his iPhone through an https sign URL (fleet-run:// does not open on iOS).",
       "runner_today": "feedback: jobs via Praxis from iOS",
-      "status": "missing",
+      "status": "now",
       "tests": [
-        "queue_carries_effect_and_undo_and_runs_as_the_asker"
+        "queue_carries_effect_and_undo_and_runs_as_the_asker",
+        "the_sign_url_is_https_from_the_configured_base_and_carries_only_the_id_and_digest",
+        "starting_on_signing_is_signed_and_only_for_a_plain_script_job_on_its_node",
+        "a_job_signed_to_start_on_signing_names_that_nodes_serve_pass_and_nothing_else_uses_it",
+        "a_job_signed_to_start_on_signing_is_started_by_the_serve_pass_exactly_once_and_a_hands_on_one_never",
+        "a_job_signed_from_the_https_link_is_started_once_by_serve_starts"
       ],
-      "praxis_has": "queue sends a signing request over chitin",
-      "gap": "Praxis's own links are praxis://job/<id>; it gives no https sign URL and nothing starts the run after he signs"
+      "praxis_has": "queue sends a signing request over chitin; with PRAXIS_SIGN_URL_BASE set (no default host) the request text, queue and show carry an https sign link to the sign page with only the job id and digest (praxis://job/<id> stays); `queue --start-on-sign NODE` is signed and makes the start line `serve-starts on NODE as uid N`, and `praxis serve-starts` (one logged look, run from a launchd WatchPaths or systemd path unit on chitin's jobs dir) starts such a job once his signature lands, exactly once; it never starts a job signed for a terminal start, and `praxis run` never uses an approval signed for the serve pass"
     },
     {
       "id": 9,

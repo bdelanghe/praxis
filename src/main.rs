@@ -1,6 +1,6 @@
 //! praxis: list | show <id> | run <id> | start-script <script> | fleet-run | capabilities | live <name> | runs | serve-runs
-//! | follow <run> | stop <run> | log <id> | queue | sitting | retire | resume | sync-node | node-serve | node | query | sync
-//! | import-fleet-run, and for jobs to call: gh | once | github | wait (injob)
+//! | follow <run> | stop <run> | log <id> | queue | sitting | retire | resume | sync-node | node-serve | node | serve-starts
+//! | query | sync | import-fleet-run, and for jobs to call: gh | once | github | wait (injob)
 //! list, show, queue, node and sync-node take --json; query always prints JSON. Nothing here reads the caller's PATH.
 use anyhow::{anyhow, bail, Context, Result};
 use praxis::fold::{Page, Snapshot};
@@ -41,6 +41,7 @@ const USAGE: &str = "usage:
         [--boundary session|none|sandbox|vm|remote] [--target LIMA_INSTANCE|[USER@]HOST] [--runs-on anywhere|NODE] [--reason R] [--flake REF] [--path DIR]... [--var K=V]...
         [--network] [--agent] [--mount ro:/p|rw:/p]... [--secret ITEM]... [--input NAME:word|digits|text]...
         (--agent: the job may use Bobby's key through his ssh agent; only the socket is passed, signed, session or none only)
+        [--start-on-sign NODE]  (signed: NODE's serve-starts pass starts it once Bobby signs, e.g. from his phone; no inputs)
         [--require-os macos|linux] [--require-arch aarch64|x86_64] [--require-mem-gb N] [--require-gui]
         [--require-capability C]... [--max-cost N] [--work build|compile|test|nix|large-clone|heavy]... [--data-in BYTES] [--data-out BYTES]
         [--timeout SECS] [--sitting ID --ord N] [--hands TEXT] [--dry-mode] [--sign apply|dry] [--no-chitin] (<script-file> | -)
@@ -52,6 +53,8 @@ const USAGE: &str = "usage:
   praxis resume <id|name>                      Bobby did what a hands step asked
   praxis sync-node <node> [--target HOST] [--no-report]   push jobs placed on <node> (anywhere jobs the chooser picks it for, too), pull its results (ssh out only)
   praxis node-serve                            the forced command on a node (PRAXIS_NODE, PRAXIS_NO_SECRETS)
+  praxis serve-starts [--no-report]            one look: start each job signed to start on signing on this node
+        (PRAXIS_NODE); run it from a launchd WatchPaths or systemd path unit on PRAXIS_CHITIN_JOBS, not a timer
   praxis node announce --id NAME [--kind phobos|planar|exe] [--tag T]... [--capability C]... [--gui]   record what this machine is
   praxis place <id|name>                       the node the chooser picks for a job, and why (changes nothing)
   praxis node list [--json]
@@ -63,7 +66,8 @@ const USAGE: &str = "usage:
         --declared (a fleet-decisions folder): only scripts with a `# job: <name>` line become jobs, under exactly
         that name; the rest are listed as skipped with the reason. A changed script is a new version of its job.
         After a job's first real successful run its script moves into DIR/retired/ (see praxis retire)
-env: PRAXIS_JOB_NAME_SPEC (the shared fleet:job-name/1 spec; default ~/.local/state/fleet-decisions/job-name.spec.json), PRAXIS_NODE (this machine's node id, recorded on reports), PRAXIS_STATE (default ~/.local/state/praxis), RUNS_DIR (start-run.sh's run records; default ~/.local/state/runs), PRAXIS_CHITIN_JOBS (default ~/.local/state/chitin/jobs), FACTO_URL, PRAXIS_CHITIN";
+env: PRAXIS_JOB_NAME_SPEC (the shared fleet:job-name/1 spec; default ~/.local/state/fleet-decisions/job-name.spec.json), PRAXIS_NODE (this machine's node id, recorded on reports), PRAXIS_STATE (default ~/.local/state/praxis), RUNS_DIR (start-run.sh's run records; default ~/.local/state/runs), PRAXIS_CHITIN_JOBS (default ~/.local/state/chitin/jobs), FACTO_URL, PRAXIS_CHITIN,
+     PRAXIS_SIGN_URL_BASE (the https sign page, e.g. on the tailnet; no default host: unset, no sign link is made)";
 
 fn opt(a: &mut Vec<String>, name: &str) -> Result<Option<String>> {
     match a.iter().position(|x| x == name) {
@@ -141,6 +145,11 @@ fn ctx(inputs: BTreeMap<String, String>, report: bool, apply: bool) -> Result<Ru
 
 fn kv(s: &str) -> Result<(String, String)> {
     s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).ok_or_else(|| anyhow!("expected NAME=value, got {s:?}"))
+}
+
+/// The https sign link for a job, or why there is none (shown, never a failure: the job is queued either way).
+fn sign_link(job: &praxis::model::Job) -> Result<String, String> {
+    praxis::approval::sign_url_here(job).unwrap_or_else(|| Err(format!("no sign link: {} is not set", praxis::approval::SIGN_URL_BASE_ENV)))
 }
 
 fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
@@ -253,9 +262,10 @@ fn show(j: &Journal, arg: &str, json: bool) -> Result<()> {
         bail!("nothing to show");
     };
     if json {
-        return print_json(&serde_json::json!({ "job": job, "state": snap.state_of(&id), "note": snap.state_note(&id), "digest": job.digest(), "runs": snap.q_job_runs(&id, Page::first()) }));
+        return print_json(&serde_json::json!({ "job": job, "state": snap.state_of(&id), "note": snap.state_note(&id), "digest": job.digest(), "link": praxis::fold::job_link(&id), "sign_url": sign_link(job).ok(), "runs": snap.q_job_runs(&id, Page::first()) }));
     }
-    println!("{}\n", ops::visible(&ops::describe(&snap, &id)));
+    println!("{}", ops::visible(&ops::describe(&snap, &id)));
+    println!("{}\n", ops::visible(&match sign_link(job) { Ok(u) => format!("sign: {u}"), Err(e) => e }));
     println!("{}", ops::review(job));
     let listing = |sha: &str| -> Result<()> {
         for (n, l) in String::from_utf8_lossy(&j.get_blob(sha)?).lines().enumerate() {
@@ -620,6 +630,7 @@ fn real_main() -> Result<()> {
             }
             s.network = flag(&mut a, "--network");
             s.agent = flag(&mut a, "--agent");
+            s.start_on_sign = opt(&mut a, "--start-on-sign")?;
             for m in opts(&mut a, "--mount")? {
                 let (mode, p) = m.split_once(':').ok_or_else(|| anyhow!("--mount ro:/path or rw:/path"))?;
                 s.mounts.push(Mount { path: p.to_string(), rw: match mode { "rw" => true, "ro" => false, _ => bail!("--mount ro:/path or rw:/path") } });
@@ -664,9 +675,9 @@ fn real_main() -> Result<()> {
                 match chitin::queue_intent(&home()?, &job, sign) { Ok(o) => format!("signature requested over chitin ({o})"), Err(e) => format!("queued, but chitin did not take the signature request: {e}") }
             };
             if json {
-                return print_json(&serde_json::json!({ "id": job.id, "link": praxis::fold::job_link(&job.id), "digest": job.digest(), "signing": signing }));
+                return print_json(&serde_json::json!({ "id": job.id, "link": praxis::fold::job_link(&job.id), "sign_url": sign_link(&job).ok(), "digest": job.digest(), "signing": signing }));
             }
-            println!("queued {}  {}\n{signing}", job.id, praxis::fold::job_link(&job.id));
+            println!("queued {}  {}\n{signing}\n{}", job.id, praxis::fold::job_link(&job.id), match sign_link(&job) { Ok(u) => format!("sign: {u}"), Err(e) => e });
         }
         "place" => {
             let j = journal()?;
@@ -717,6 +728,22 @@ fn real_main() -> Result<()> {
             let cfg = praxis::nodesync::ServeCfg { node, allow_secrets: std::env::var("PRAXIS_NO_SECRETS").is_err() };
             let (stdin, stdout) = (std::io::stdin(), std::io::stdout());
             praxis::nodesync::serve(&journal()?, &cfg, &mut stdin.lock(), &mut stdout.lock())?;
+        }
+        "serve-starts" => {
+            // One look, then exit. Started when chitin's jobs dir changes (a signature arrived), so it is event-driven.
+            let node = std::env::var("PRAXIS_NODE").map_err(|_| anyhow!("PRAXIS_NODE must name this node: serve-starts starts only jobs signed to start on it"))?;
+            let report = !flag(&mut a, "--no-report");
+            let mut c = ctx(BTreeMap::new(), report, true)?;
+            c.node_id = node.clone();
+            c.starter.serve = Some(node.clone());
+            let next = format!("when {} changes", c.chitin_jobs_dir.display());
+            use std::io::Write;
+            let look = ops::serve_starts(&journal()?, &c, &mut |stream, line| {
+                let _ = if stream == "err" { writeln!(std::io::stderr().lock(), "{line}") } else { writeln!(std::io::stdout().lock(), "{line}") };
+            })?;
+            for l in look.lines(&node, &next) {
+                let _ = writeln!(std::io::stderr().lock(), "{}", ops::visible(&l));
+            }
         }
         "sync-node" => {
             let target = opt(&mut a, "--target")?;

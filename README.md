@@ -32,6 +32,14 @@ an approval for; the push never grants execution. Example authorized_keys line o
 `command="env PRAXIS_NODE=orthrus PRAXIS_NO_SECRETS=1 /path/to/praxis node-serve",restrict ssh-ed25519 AAAA...`
 The cypher in `queries/` has not been run against a live facto.
 
+Signing from the phone: set `PRAXIS_SIGN_URL_BASE` to the https address of the sign page (there is no default
+host). Then the signing request, `praxis queue` and `praxis show` carry `<base>?job=<id>&digest=sha256:<hex>`,
+only ids, no secrets. A job queued with `--start-on-sign NODE` is signed with the start line
+`praxis-start: serve-starts on NODE as uid N`: once his signature lands in `PRAXIS_CHITIN_JOBS`,
+`praxis serve-starts` (with `PRAXIS_NODE=NODE`, same uid) starts it, once. That command is one logged look and
+exits; run it from a launchd `WatchPaths` or systemd `.path` unit on `PRAXIS_CHITIN_JOBS`, not a timer. It never
+starts a job signed for a terminal start, and `praxis run` never uses an approval signed for it.
+
 ## What Praxis must be able to do
 
 `requirements/must-do.json` is Bobby's list (2026-12-10) of what Praxis must do before it replaces the runner (start-run.sh, runs.sh). Each item is `now`, `pr` or `missing`, and `tests/must_do.rs` holds every claim to evidence: a `now` item names the tests that show it, a `pr` item links its pull request, and a `missing` item says what is missing. Praxis is done when every item is `now`.
