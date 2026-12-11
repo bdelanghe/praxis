@@ -8,6 +8,8 @@ let
     options.home.packages = lib.mkOption { type = lib.types.listOf lib.types.package; default = [ ]; };
     options.home.sessionVariables = lib.mkOption { type = lib.types.attrsOf lib.types.str; default = { }; };
     options.assertions = lib.mkOption { type = lib.types.listOf lib.types.unspecified; default = [ ]; };
+    options.home.homeDirectory = lib.mkOption { type = lib.types.str; default = "/Users/me"; };
+    options.launchd.agents = lib.mkOption { type = lib.types.attrsOf lib.types.unspecified; default = { }; };
   };
   evalWith = p: praxis: (lib.evalModules {
     modules = [ stubs self.homeManagerModules.default { _module.args.pkgs = p; programs.praxis = praxis; } ];
@@ -46,7 +48,18 @@ let
   noKey = evalWith linuxPkgs { node = "planar-1"; nodeServe.enable = true; };
   noNode = evalWith linuxPkgs { nodeServe = { enable = true; authorizedKey = phobosKey; }; };
   onDarwin = evalWith darwinPkgs { node = "planar-1"; nodeServe = { enable = true; authorizedKey = phobosKey; }; };
+  started = evalWith darwinPkgs { enable = true; package = fake; node = "phobos"; signUrlBase = "https://phobos.example/approve"; serveStarts.enable = true; };
+  startAgent = started.launchd.agents.praxis-serve-starts;
+  startsNoNode = evalWith darwinPkgs { enable = true; serveStarts.enable = true; };
+  startsOnLinux = evalWith linuxPkgs { enable = true; node = "planar-1"; serveStarts.enable = true; };
   checks = [
+    (lib.assertMsg (off.launchd.agents == { } && on.launchd.agents == { }) "serveStarts: off by default, no agent")
+    (lib.assertMsg (failed started == [ ]) "serveStarts on macOS with a node: no assertion fails")
+    (lib.assertMsg (startAgent.config.ProgramArguments == [ "${started.programs.praxis.finalPackage}/bin/praxis" "serve-starts" ]) "serveStarts: the agent runs the wrapped praxis serve-starts")
+    (lib.assertMsg (startAgent.config.WatchPaths == [ "/Users/me/.local/state/chitin/jobs" ] && startAgent.config.RunAtLoad) "serveStarts: woken by chitin's jobs dir (praxis's default) and once at load, never a timer")
+    (lib.assertMsg (started.programs.praxis.environment.PRAXIS_SIGN_URL_BASE == "https://phobos.example/approve" && started.programs.praxis.environment.PRAXIS_NODE == "phobos") "serveStarts: the wrapper names the node and the sign link")
+    (lib.assertMsg (lib.any (m: lib.hasInfix "needs programs.praxis.node" m) (failed startsNoNode)) "serveStarts without a node: its assertion fails")
+    (lib.assertMsg (lib.any (m: lib.hasInfix "macOS only" m) (failed startsOnLinux)) "serveStarts on Linux: its assertion fails")
     (lib.assertMsg (off.home.packages == [ ]) "disabled: nothing installed")
     (lib.assertMsg (plain.home.packages == [ self.packages.${system}.praxis ]) "enabled, no settings: this flake's praxis, unwrapped")
     (lib.assertMsg (plain.programs.praxis.environment == { }) "no settings: no variables")
