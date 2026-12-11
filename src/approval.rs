@@ -388,6 +388,8 @@ pub enum Refusal {
     WrongStarter { named: String, got: String },
     /// A batch signature names a job that widens; a widening is signed alone.
     Widening { reasons: String },
+    /// A detached run's start ticket does not hold (`starter_for_detached_run`).
+    Ticket(String),
 }
 
 impl fmt::Display for Refusal {
@@ -406,6 +408,7 @@ impl fmt::Display for Refusal {
             Refusal::Unbound => write!(f, "START: the signed text does not say who may start the run (no praxis-start line); queue it again and sign the new text"),
             Refusal::WrongStarter { named, got } => write!(f, "START: the approval is for a start by {named}; this start is {got}, so it is not used"),
             Refusal::Widening { reasons } => write!(f, "WIDENING: this job widens what it may do ({reasons}); a batch signature never covers it, it is signed alone"),
+            Refusal::Ticket(why) => write!(f, "START: {why}; a detached run starts only on the ticket its foreground start, at a terminal, issued"),
         }
     }
 }
@@ -520,6 +523,78 @@ pub fn authorize(job: &Job, intents: &[Intent], journal: &Journal, starter: &Sta
         }
     }
     Err(first_err.unwrap_or(Refusal::NoApproval))
+}
+
+/// What a foreground `praxis run --apply` hands the run it detaches (the review's rule for #31 against #28): the
+/// signature is checked at the terminal, before the run detaches, and the detached run, which has no terminal, starts
+/// on this instead of opening /dev/tty. It binds the run id, the job, its digest (script, manifest, arguments), its
+/// boundary, a digest of the inputs, the approval it was checked against, and the start that checked it.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct StartTicket {
+    pub run: String,
+    pub job: String,
+    pub digest: String,
+    pub boundary: String,
+    pub inputs: String,
+    pub intent: String,
+    pub starter: Starter,
+}
+
+impl StartTicket {
+    /// The journal key a terminal start writes when it issues the ticket: only `foreground_start_ticket` writes it, so a
+    /// ticket made by hand (by a process with no terminal) names no issued key and is refused.
+    fn issued_key(&self) -> String {
+        let canon = serde_json::to_string(self).unwrap_or_default();
+        format!("start-ticket_{}_{}", self.run, &crate::digest::sha256_hex(canon.as_bytes())[..32])
+    }
+    fn redeemed_key(&self) -> String {
+        format!("start-ticket-run_{}", self.run)
+    }
+}
+
+/// sha256 of the inputs as the start was given them.
+pub fn inputs_digest(inputs: &std::collections::BTreeMap<String, String>) -> String {
+    crate::digest::sha256_hex(serde_json::to_string(inputs).unwrap_or_default().as_bytes())
+}
+
+/// In the foreground, before the run detaches: the approval must pass now for this start, which must be the one it
+/// names (a terminal, for a hands-on start). Uses the approval up only in the detached run (`authorize` there); here it
+/// records that a terminal start issued this ticket, once. Err is the refusal; the run must not detach.
+/// Only an apply runs detached (`praxis run --apply`), so the approval must cover an apply.
+pub fn foreground_start_ticket(job: &Job, inputs: &std::collections::BTreeMap<String, String>, run_id: &str, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64) -> Result<StartTicket, Refusal> {
+    let i = pick(job, intents, journal, starter, now, Mode::Apply)?;
+    let t = StartTicket { run: run_id.into(), job: job.id.clone(), digest: job.digest(), boundary: job.manifest.boundary.as_str().into(), inputs: inputs_digest(inputs), intent: i.id, starter: starter.clone() };
+    match journal.consume(&t.issued_key()) {
+        Ok(true) => Ok(t),
+        _ => Err(Refusal::Ticket(format!("run {run_id} already has a start ticket"))),
+    }
+}
+
+/// In the detached run: the start to check the signature with, in place of `this_start()`. The ticket must have been
+/// issued by a terminal start (`foreground_start_ticket`), for this run, this job as it is now (digest and boundary)
+/// and these inputs, by this account, and not used before. The approval is then checked again as usual (`authorize`
+/// with the returned start), so an expired, replayed or changed signature is still refused.
+pub fn starter_for_detached_run(ticket: &StartTicket, job: &Job, inputs: &std::collections::BTreeMap<String, String>, run_id: &str, journal: &Journal) -> Result<Starter, Refusal> {
+    let bad = |why: &str| Err(Refusal::Ticket(format!("run {run_id}: {why}")));
+    if ticket.run != run_id || ticket.job != job.id {
+        return bad("the start ticket is for another run or job");
+    }
+    if ticket.digest != job.digest() || ticket.boundary != job.manifest.boundary.as_str() {
+        return bad("the job changed since its start was checked");
+    }
+    if ticket.inputs != inputs_digest(inputs) {
+        return bad("the start ticket is for other inputs");
+    }
+    if ticket.starter.uid != own_uid() || ticket.starter.serve.is_some() {
+        return bad("the start ticket is for another account or start");
+    }
+    if !journal.is_consumed(&ticket.issued_key()) {
+        return bad("no terminal start issued this start ticket");
+    }
+    match journal.consume(&ticket.redeemed_key()) {
+        Ok(true) => Ok(ticket.starter.clone()),
+        _ => bad("this run's start ticket was already used"),
+    }
 }
 
 #[cfg(test)]
@@ -649,6 +724,44 @@ mod tests {
     }
 
     #[test]
+    fn a_detached_run_starts_on_the_ticket_its_terminal_start_issued_and_needs_no_terminal() {
+        let d = tempfile::tempdir().unwrap();
+        let jr = Journal::open(d.path()).unwrap();
+        let j = job("0123456789ab", "t", None, false);
+        let intents = vec![signed(&j, "i1", 1000)];
+        let inputs: std::collections::BTreeMap<String, String> = [("WHO".to_string(), "bobby".to_string())].into();
+        let detached = Starter { uid: own_uid(), terminal: None, serve: None };
+        // no terminal and no ticket: refused, as before
+        assert!(matches!(authorize(&j, &intents, &jr, &detached, 1100, Mode::Apply), Err(Refusal::WrongStarter { .. })));
+        // a start with no terminal cannot issue a ticket either
+        assert!(matches!(foreground_start_ticket(&j, &inputs, "aaaaaaaaaaaa", &intents, &jr, &detached, 1100), Err(Refusal::WrongStarter { .. })));
+        // at the terminal: the ticket is issued, nothing is used up yet
+        let t = foreground_start_ticket(&j, &inputs, "aaaaaaaaaaaa", &intents, &jr, &at_terminal(), 1100).unwrap();
+        assert_eq!((t.intent.as_str(), t.boundary.as_str(), t.digest.clone()), ("i1", "none", j.digest()));
+        assert!(!jr.is_consumed(&intents[0].use_key(&j.id)));
+        assert!(foreground_start_ticket(&j, &inputs, "aaaaaaaaaaaa", &intents, &jr, &at_terminal(), 1100).is_err(), "one ticket per run");
+        // what the detached run may not start on: another run, a changed job or boundary, other inputs, a made-up ticket
+        let refused = |t: &StartTicket, job: &Job, inputs: &std::collections::BTreeMap<String, String>, run: &str| matches!(starter_for_detached_run(t, job, inputs, run, &jr), Err(Refusal::Ticket(_)));
+        assert!(refused(&t, &j, &inputs, "bbbbbbbbbbbb"));
+        let mut changed = j.clone();
+        changed.manifest.network = true;
+        assert!(refused(&t, &changed, &inputs, "aaaaaaaaaaaa"));
+        let mut wider = j.clone();
+        wider.manifest.boundary = crate::model::Boundary::Session;
+        assert!(refused(&t, &wider, &inputs, "aaaaaaaaaaaa"));
+        assert!(refused(&t, &j, &std::collections::BTreeMap::new(), "aaaaaaaaaaaa"));
+        let mut forged = t.clone();
+        forged.starter.terminal = Some("/dev/ttys001".into());
+        assert!(refused(&forged, &j, &inputs, "aaaaaaaaaaaa"), "a ticket no terminal start issued is refused");
+        // the issued ticket: the run starts without a terminal of its own, and the signature is used once
+        let starter = starter_for_detached_run(&t, &j, &inputs, "aaaaaaaaaaaa", &jr).unwrap();
+        assert_eq!(starter, at_terminal());
+        assert_eq!(authorize(&j, &intents, &jr, &starter, 1100, Mode::Apply).unwrap().id, "i1");
+        assert!(refused(&t, &j, &inputs, "aaaaaaaaaaaa"), "a ticket starts one run once");
+        assert!(Refusal::Ticket("x".into()).to_string().starts_with("START"));
+    }
+
+    #[test]
     fn authorize_consumes_once() {
         let d = tempfile::tempdir().unwrap();
         let jr = Journal::open(d.path()).unwrap();
@@ -744,11 +857,18 @@ mod tests {
         Intent { id: id.into(), text: batch_text(b), signed_at: at, signer: APPROVER.into(), verifier: "external-signer".into(), closed: false }
     }
 
+    /// A job the sandbox bounds: the only kind a batch can hold (`widening::widenings`).
+    fn safe(id: &str) -> Job {
+        let mut j = job(id, "t", None, false);
+        j.manifest.boundary = crate::model::Boundary::Sandbox;
+        j
+    }
+
     #[test]
     fn a_batch_of_safe_jobs_is_one_signature_and_each_runs_once() {
         let d = tempfile::tempdir().unwrap();
         let jr = Journal::open(d.path().join("j")).unwrap();
-        let (a, b) = (job("0123456789ab", "t", None, false), job("ba9876543210", "t", None, false));
+        let (a, b) = (safe("0123456789ab"), safe("ba9876543210"));
         let batch = Batch::of(&[a.clone(), b.clone(), a.clone()]).unwrap();
         assert_eq!(batch.jobs.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), vec![a.id.as_str(), b.id.as_str()], "each job once, in the order asked");
         assert!(batch.left_out.is_empty());
@@ -774,7 +894,7 @@ mod tests {
         assert_eq!(authorize(&b, &[i.clone()], &jr, &me, 1100, Mode::Apply), Err(Refusal::Replay));
         assert_eq!((i.use_key(&a.id), signed(&a, "i9", 1000).use_key(&a.id)), (format!("i1_{}", a.id), "i9".to_string()), "a single intent is used up as before");
         // it covers only the jobs it lists, and only within the window
-        let c = job("cccccccccccc", "t", None, false);
+        let c = safe("cccccccccccc");
         assert_eq!(verify(&c, &i, 1100, false), Err(Refusal::WrongJob));
         assert!(matches!(verify(&a, &i, 1000 + TTL_SECS + 1, false), Err(Refusal::Expired { .. })));
         // chitin's record of it is found for each job it lists, and for no other
@@ -791,10 +911,33 @@ mod tests {
     }
 
     #[test]
+    fn a_job_whose_boundary_is_none_is_never_batched_and_is_signed_alone() {
+        // none is undeclared, and undeclared is never safe: Batch::of leaves it out, and a batch text that lists it
+        // anyway is refused for it, while its own signature still starts it.
+        let d = tempfile::tempdir().unwrap();
+        let jr = Journal::open(d.path()).unwrap();
+        let a = safe("0123456789ab");
+        let none = job("cccccccccccc", "t", None, false);
+        assert_eq!(none.manifest.boundary, crate::model::Boundary::None);
+        let batch = Batch::of(&[a.clone(), none.clone()]).unwrap();
+        assert_eq!(batch.jobs.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), vec![a.id.as_str()]);
+        assert_eq!(batch.left_out.iter().map(|(j, r)| (j.id.as_str(), r.clone())).collect::<Vec<_>>(), vec![(none.id.as_str(), vec![Widening::Undeclared])]);
+        assert!(Batch::of(&[none.clone()]).unwrap_err().starts_with("nothing to batch"), "a batch of it alone is refused");
+        let i = batch_signed(&batch, "i1", 1000);
+        let me = at_terminal();
+        assert_eq!(authorize(&none, &[i.clone()], &jr, &me, 1100, Mode::Apply), Err(Refusal::WrongJob));
+        let mut forged = i.clone();
+        forged.text = format!("{}\n{BATCH_JOB}{} sha256:{} {}", i.text, none.id, none.digest(), none.name);
+        let e = authorize(&none, &[forged], &jr, &me, 1100, Mode::Apply).unwrap_err();
+        assert!(matches!(e, Refusal::Widening { .. }) && e.to_string().contains("boundary is none"), "{e}");
+        assert_eq!(authorize(&none, &[signed(&none, "i2", 1000)], &jr, &me, 1100, Mode::Apply).unwrap().id, "i2", "alone, it is signed and starts");
+    }
+
+    #[test]
     fn a_changed_job_in_a_signed_batch_is_refused_while_the_others_still_run() {
         let d = tempfile::tempdir().unwrap();
         let jr = Journal::open(d.path()).unwrap();
-        let (a, b) = (job("0123456789ab", "t", None, false), job("ba9876543210", "t", None, false));
+        let (a, b) = (safe("0123456789ab"), safe("ba9876543210"));
         let i = batch_signed(&Batch::of(&[a.clone(), b.clone()]).unwrap(), "i1", 1000);
         let me = at_terminal();
         let mut swapped = b.clone();
@@ -813,14 +956,14 @@ mod tests {
     fn a_widening_job_is_left_out_named_with_its_reason_and_needs_its_own_signature() {
         let d = tempfile::tempdir().unwrap();
         let jr = Journal::open(d.path()).unwrap();
-        let a = job("0123456789ab", "t", None, false);
+        let a = safe("0123456789ab");
         let mut w = job("cccccccccccc", "t", None, false);
         w.manifest.agent = true;
         let batch = Batch::of(&[a.clone(), w.clone()]).unwrap();
         assert_eq!(batch.jobs.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), vec![a.id.as_str()]);
-        assert_eq!(batch.left_out.iter().map(|(j, r)| (j.id.as_str(), r.clone())).collect::<Vec<_>>(), vec![(w.id.as_str(), vec![Widening::Agent])]);
+        assert_eq!(batch.left_out.iter().map(|(j, r)| (j.id.as_str(), r.clone())).collect::<Vec<_>>(), vec![(w.id.as_str(), vec![Widening::Agent, Widening::Undeclared])]);
         let i = batch_signed(&batch, "i1", 1000);
-        assert!(i.text.contains(&format!("\nleft out, signed alone:\n  {} {}: uses Bobby's key through his ssh agent\n", w.id, w.name)), "{}", i.text);
+        assert!(i.text.contains(&format!("\nleft out, signed alone:\n  {} {}: uses Bobby's key through his ssh agent; {}\n", w.id, w.name, Widening::Undeclared)), "{}", i.text);
         let me = at_terminal();
         assert_eq!(authorize(&w, &[i.clone()], &jr, &me, 1100, Mode::Apply), Err(Refusal::WrongJob), "named as left out is not signed");
         // a batch text that lists it anyway (made by hand) is refused: the rule is read from the job's own fields
@@ -848,11 +991,11 @@ mod tests {
         assert!(e.starts_with("nothing to batch") && e.contains("signed alone") && e.contains("queue it alone") && e.contains(&format!("{} {}: reaches the network", w.id, w.name)), "{e}");
         assert!(Batch::of(&[]).is_err());
         // the safe jobs of one batch come from one seat and start one way
-        let a = job("0123456789ab", "t", None, false);
-        let mut other_seat = job("ba9876543210", "t", None, false);
+        let a = safe("0123456789ab");
+        let mut other_seat = safe("ba9876543210");
         other_seat.asker = "seat-b".into();
         assert!(Batch::of(&[a.clone(), other_seat]).unwrap_err().contains("one seat"));
-        let mut phone = job("ba9876543210", "t", None, false);
+        let mut phone = safe("ba9876543210");
         phone.manifest.start_on_sign = Some("phobos".into());
         assert!(Batch::of(&[a.clone(), phone]).unwrap_err().contains("started one way"));
     }

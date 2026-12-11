@@ -24,7 +24,7 @@ fn text(o: &Output) -> String {
 }
 
 fn queue(home: &Path, script: &Path, name: &str, extra: &[&str]) -> String {
-    let mut args = vec!["queue", "--json", "--name", name, "--title", name, "--why", "because", "--asker", "seat-a", "--kind", "claim", "--path", "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin", "--effect", "prints a line", "--undo", "nothing to undo", "--no-chitin"];
+    let mut args = vec!["queue", "--json", "--name", name, "--title", name, "--why", "because", "--asker", "seat-a", "--kind", "claim", "--boundary", "sandbox", "--path", "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin", "--effect", "prints a line", "--undo", "nothing to undo", "--no-chitin"];
     args.extend_from_slice(extra);
     args.push(script.to_str().unwrap());
     let q = praxis(home, &args);

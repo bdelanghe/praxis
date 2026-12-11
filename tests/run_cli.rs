@@ -66,7 +66,8 @@ fn queue_signed(home: &Path, name: &str, script: &str, extra: &[&str]) -> String
 }
 
 /// Writes Bobby's apply signature for job `id` (digest `digest`) where chitin keeps signed intents.
-/// Signed by hand for this account with no terminal: the detached run has none, and a test may run without one.
+/// Signed by hand for this account with no terminal: a test may run without one (the detached run starts on the
+/// ticket its foreground start issued, so it needs none of its own).
 fn sign_apply(home: &Path, id: &str, digest: &str) {
     fs::create_dir_all(home.join("chitin-jobs")).unwrap();
     let approval = serde_json::json!({ "id": "aabbccddeeff", "as": "bobby", "to": "seat-a", "text": format!("praxis-job: {id}\npraxis-digest: sha256:{digest}\npraxis-mode: apply\npraxis-start: uid {}\n", praxis::approval::own_uid()), "signed": { "at": praxis::clock::iso(praxis::clock::now_secs()), "verifier": "webauthn" }, "delivery": { "outcome": "written" }, "closed": null });

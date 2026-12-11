@@ -349,22 +349,34 @@ pub fn start_lock(j: &Journal) -> Result<std::fs::File> {
 /// and a digest of its inputs, as the foreground checked them (`check_start`). The detached run (`praxis __run`)
 /// refuses to run without the ticket that matches (`check_detached_start_ticket`). This is how the foreground
 /// start's checks reach the detached run, which has no terminal of its own.
-pub fn detached_start_ticket(job: &Job, inputs: &BTreeMap<String, String>, run_id: &str) -> String {
-    let inputs = sha256_hex(serde_json::to_string(inputs).unwrap_or_default().as_bytes());
-    serde_json::json!({ "run": run_id, "job": job.id, "digest": job.digest(), "boundary": job.manifest.boundary.as_str(), "inputs": inputs }).to_string()
+/// The ticket is `approval::StartTicket`: it also names the approval and the start that checked it, and is issued
+/// once, by this start, only when the signature passes for it now (`approval::foreground_start_ticket`).
+pub fn detached_start_ticket(j: &Journal, job: &Job, inputs: &BTreeMap<String, String>, run_id: &str, ctx: &RunCtx) -> Result<String> {
+    let intents = approval::find_intents(&ctx.chitin_jobs_dir, &job.id);
+    let t = approval::foreground_start_ticket(job, inputs, run_id, &intents, j, &ctx.starter, clock::now_secs()).map_err(|e| anyhow!("{e}"))?;
+    Ok(serde_json::to_string(&t)?)
+}
+
+/// What a start ticket must say about the run it starts: the run, the job as it is now, its boundary and the inputs.
+fn start_ticket_fields(job: &Job, inputs: &BTreeMap<String, String>, run_id: &str) -> serde_json::Value {
+    serde_json::json!({ "run": run_id, "job": job.id, "digest": job.digest(), "boundary": job.manifest.boundary.as_str(), "inputs": approval::inputs_digest(inputs) })
 }
 
 /// The detached run's side of `detached_start_ticket`: the ticket it was handed must name this run, this job as it
 /// is now, its boundary and these inputs. A run started any other way, or for anything else, is refused.
-pub fn check_detached_start_ticket(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, run_id: &str, ticket: &str) -> Result<()> {
+/// Then the ticket must be the one a terminal start issued, not used before (`approval::starter_for_detached_run`);
+/// its start is the one the detached run checks the signature with, in place of its own, which has no terminal.
+pub fn check_detached_start_ticket(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, run_id: &str, ticket: &str) -> Result<Starter> {
     let snap = Snapshot::from_events(&j.load()?);
     let job = snap.job(id).ok_or_else(|| anyhow!("no job {id}"))?;
-    let want: serde_json::Value = serde_json::from_str(&detached_start_ticket(job, inputs, run_id))?;
-    match serde_json::from_str::<serde_json::Value>(ticket.trim()) {
-        Ok(got) if got == want => Ok(()),
+    let want = start_ticket_fields(job, inputs, run_id);
+    let got = match serde_json::from_str::<serde_json::Value>(ticket.trim()) {
+        Ok(got) if want.as_object().is_some_and(|w| w.iter().all(|(k, v)| got.get(k) == Some(v))) => got,
         Ok(_) => bail!("START: run {run_id} was handed a start ticket for another run, job, digest, boundary or inputs; nothing was run"),
         Err(_) => bail!("START: run {run_id} was not handed a start ticket; a detached run starts only from praxis run --apply in the foreground; nothing was run"),
-    }
+    };
+    let t: approval::StartTicket = serde_json::from_value(got).map_err(|_| anyhow!("{}", Refusal::Ticket(format!("run {run_id}: the start ticket names no approval or start"))))?;
+    approval::starter_for_detached_run(&t, job, inputs, run_id, j).map_err(|e| anyhow!("{e}"))
 }
 
 /// Where a detached run's output goes while it runs.
@@ -1773,44 +1785,59 @@ mod tests {
     fn a_signed_batch_runs_each_safe_job_once_in_order_and_leaves_the_widening_to_its_own_signature() {
         let w = world();
         let s = new_sitting(&w.j, "two claims", "seat-a").unwrap();
-        // safe: a claim at its kind's boundary, pinned, no network, no secrets, no agent
-        let safe = |title: &str, script: &str, ord: u32| {
+        // safe: a claim in the sandbox, pinned, no network, no secrets, no agent
+        let claim = |title: &str, script: &str, boundary: Boundary| {
             let mut q = spec(&w, title, script);
             q.kind = "claim".into();
-            q.boundary = Some(Boundary::None);
+            q.boundary = Some(boundary);
             q.reason = None;
             q.path = vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()];
+            q
+        };
+        let safe = |title: &str, script: &str, ord: u32| {
+            let mut q = claim(title, script, Boundary::Sandbox);
             q.sitting = Some(SittingRef { id: s.id.clone(), ord });
             queue(&w.j, q).unwrap()
         };
         let first = safe("first", "echo first", 0);
         let second = safe("second", "echo second", 1);
         let wide = queue(&w.j, spec(&w, "wide", "echo wide")).unwrap();
-        let b = queue_batch(&w.j, &[second.id.clone(), first.id.clone(), wide.id.clone()]).unwrap();
+        // a claim at its kind's own boundary none: undeclared, so never batched
+        let undeclared = queue(&w.j, claim("undeclared", "echo undeclared", Boundary::None)).unwrap();
+        let b = queue_batch(&w.j, &[second.id.clone(), first.id.clone(), wide.id.clone(), undeclared.id.clone()]).unwrap();
         assert_eq!(b.jobs.len(), 2);
-        assert_eq!(b.left_out.iter().map(|(j, r)| (j.id.clone(), r.clone())).collect::<Vec<_>>(), vec![(wide.id.clone(), vec![crate::widening::Widening::Uncontained])]);
-        assert!(review(&first).contains("nothing: it may share one signature") && review(&wide).contains("runs uncontained in Bobby's session; signed alone"), "the review says which before it is signed");
+        assert_eq!(b.left_out.iter().map(|(j, r)| (j.id.clone(), r.clone())).collect::<Vec<_>>(), vec![(wide.id.clone(), vec![crate::widening::Widening::Uncontained]), (undeclared.id.clone(), vec![crate::widening::Widening::Undeclared])]);
+        assert!(review(&first).contains("nothing: it may share one signature") && review(&wide).contains("runs uncontained in Bobby's session; signed alone") && review(&undeclared).contains("boundary is none"), "the review says which before it is signed");
         let v = serde_json::json!({"id": "abababababab", "as":"bobby", "to": b.asker, "text": approval::batch_text(&b), "signed": {"at": clock::iso(clock::now_secs()), "verifier": "external-signer"}, "delivery": {"outcome":"written"}, "closed": null});
         fs::write(w.chitin.join("abababababab.json"), v.to_string()).unwrap();
-        // one signature, but the sitting's order still holds and a refused start uses nothing up
-        assert!(run_job(&w.j, &second.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("waits for earlier step"));
-        assert!(!w.j.is_consumed(&format!("abababababab_{}", second.id)));
-        let mut lines = vec![];
-        for j in [&first, &second] {
-            let r = run_job(&w.j, &j.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
-            assert!(r.run.succeeded() && r.run.approval.as_deref() == Some("abababababab"), "{}", r.run.summary);
+        if crate::sandbox::available() {
+            // one signature, but the sitting's order still holds and a refused start uses nothing up
+            assert!(run_job(&w.j, &second.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("waits for earlier step"));
+            assert!(!w.j.is_consumed(&format!("abababababab_{}", second.id)));
+            let mut lines = vec![];
+            for j in [&first, &second] {
+                let r = run_job(&w.j, &j.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
+                assert!(r.run.succeeded() && r.run.approval.as_deref() == Some("abababababab"), "{}", r.run.summary);
+            }
+            assert_eq!(lines, vec!["first", "second"]);
+            let snap = Snapshot::from_events(&w.j.load().unwrap());
+            assert_eq!(snap.sitting_state(&s.id), State::Done);
+            assert!(w.j.is_consumed(&format!("abababababab_{}", first.id)) && w.j.is_consumed(&format!("abababababab_{}", second.id)));
+            // a job already done is not signed again
+            assert!(queue_batch(&w.j, &[first.id.clone()]).unwrap_err().to_string().contains("is done"));
+        } else {
+            // no sandbox here: the batched jobs are refused, never run uncontained, and nothing is used up
+            let e = run_job(&w.j, &first.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+            assert!(e.contains("boundary sandbox needs"), "{e}");
+            assert!(!w.j.is_consumed(&format!("abababababab_{}", first.id)));
         }
-        assert_eq!(lines, vec!["first", "second"]);
-        let snap = Snapshot::from_events(&w.j.load().unwrap());
-        assert_eq!(snap.sitting_state(&s.id), State::Done);
-        assert!(w.j.is_consumed(&format!("abababababab_{}", first.id)) && w.j.is_consumed(&format!("abababababab_{}", second.id)));
-        // the widening was named, not signed: it waits for its own signature
-        let e = run_job(&w.j, &wide.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
-        assert!(e.starts_with("NOT-APPROVED"), "{e}");
-        sign(&w, &wide, "cdcdcdcdcdcd");
-        assert!(run_job(&w.j, &wide.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
-        // a job already done is not signed again
-        assert!(queue_batch(&w.j, &[first.id.clone()]).unwrap_err().to_string().contains("is done"));
+        // the widenings were named, not signed: each waits for its own signature
+        for (j, id) in [(&wide, "cdcdcdcdcdcd"), (&undeclared, "efefefefefef")] {
+            let e = run_job(&w.j, &j.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+            assert!(e.starts_with("NOT-APPROVED"), "{e}");
+            sign(&w, j, id);
+            assert!(run_job(&w.j, &j.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
+        }
     }
 
     #[test]

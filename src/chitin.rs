@@ -168,12 +168,18 @@ mod tests {
 
     #[test]
     fn a_batch_is_one_request_from_its_asker_naming_each_job() {
-        let batch = Batch::of(&[job("0123456789ab", "t", None, false), job("ba9876543210", "t", None, false)]).unwrap();
+        // Only jobs the sandbox bounds are batched (widening::widenings).
+        let sandboxed = |id: &str| {
+            let mut j = job(id, "t", None, false);
+            j.manifest.boundary = Boundary::Sandbox;
+            j
+        };
+        let batch = Batch::of(&[sandboxed("0123456789ab"), sandboxed("ba9876543210")]).unwrap();
         let q = queue_batch_argv(&batch);
         let at = |flag: &str| q[q.iter().position(|a| a == flag).unwrap() + 1].clone();
         assert_eq!(q[..4], ["say", "--queue", "--as", "bobby"]);
         assert_eq!(at("--ask"), "Run 2 jobs: job 0123456789ab; job ba9876543210");
-        assert!(at("--effect").starts_with("job 0123456789ab: e (runs at boundary none); job ba9876543210: e"));
+        assert!(at("--effect").starts_with("job 0123456789ab: e (runs at boundary sandbox); job ba9876543210: e"));
         assert_eq!((q[q.len() - 2].as_str(), q[q.len() - 1].clone()), ("seat-a", batch_text(&batch)));
         assert_eq!(asker_env(&batch.asker), vec![("CHITIN_TITLE".to_string(), "seat-a".to_string())]);
     }
