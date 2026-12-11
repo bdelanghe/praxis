@@ -803,7 +803,8 @@ fn real_main() -> Result<()> {
             let snap = Snapshot::from_events(&j.load()?);
             for run in rep.pulled.finished_runs() {
                 let key = format!("report-{}", run.id);
-                if no_report || j.is_consumed(&key) {
+                // No seat yet: nothing to send, and no per-pass line for every run (each run is reported once a seat exists).
+                if no_report || chitin::REPORT_SEAT.is_none() || j.is_consumed(&key) {
                     continue;
                 }
                 if let Some(job) = snap.job(&run.job) {

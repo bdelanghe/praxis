@@ -81,9 +81,13 @@ pub fn report_text(job: &Job, run: &Run) -> String {
     flat(&format!("{verdict}: {} [job {}] {}", job.title, job.id, run.summary), REPORT_MAX)
 }
 
-/// `chitin say --as bobby <asker> <text>`
-pub fn report_argv(job: &Job, run: &Run) -> Vec<String> {
-    vec!["say".into(), "--as".into(), "bobby".into(), job.asker.clone(), report_text(job, run)]
+/// The seat praxis reports runs from. None until praxis has a chitin seat of its own: a report is never sent as bobby (a
+/// bot does not speak as him, and his key needs him at the Mac), so until then the result stays in the journal.
+pub const REPORT_SEAT: Option<&str> = None;
+
+/// `chitin say --as <seat> <asker> <text>`
+pub fn report_argv(seat: &str, job: &Job, run: &Run) -> Vec<String> {
+    vec!["say".into(), "--as".into(), seat.into(), job.asker.clone(), report_text(job, run)]
 }
 
 /// Finds a tool by searching praxis's own fixed dirs, never the caller's PATH.
@@ -116,7 +120,8 @@ pub fn queue_batch_intent(home: &str, b: &Batch) -> Result<String> {
 }
 
 pub fn report(home: &str, job: &Job, run: &Run) -> Result<String> {
-    run_chitin(home, &report_argv(job, run), &[])
+    let seat = REPORT_SEAT.ok_or_else(|| anyhow!("praxis has no chitin seat of its own yet and never reports as bobby; the result is in the journal (praxis show {})", job.id))?;
+    run_chitin(home, &report_argv(seat, job, run), &[])
 }
 
 #[cfg(test)]
@@ -132,13 +137,24 @@ mod tests {
     }
 
     #[test]
+    fn a_report_is_never_sent_as_bobby() {
+        // With no seat of its own, report() refuses before it looks for chitin at all: nothing is run, nothing is sent as bobby.
+        assert!(REPORT_SEAT.map_or(true, |s| s != "bobby"), "the report seat is never bobby");
+        if REPORT_SEAT.is_none() {
+            let j = job("0123456789ab", "t", None, false);
+            let e = report("/nonexistent-praxis-home", &j, &run(true)).unwrap_err().to_string();
+            assert!(e.contains("never reports as bobby") && e.contains("praxis show 0123456789ab"), "{e}");
+        }
+    }
+
+    #[test]
     fn titles_with_punctuation_are_data_in_a_single_argv_element_each() {
         for t in NASTY {
             let mut j = job("0123456789ab", "t", None, false);
             j.title = if t.is_empty() { "x".into() } else { t.to_string() };
-            let argv = report_argv(&j, &run(true));
+            let argv = report_argv("praxis", &j, &run(true));
             assert_eq!(argv.len(), 5, "{t:?}");
-            assert_eq!(&argv[..4], ["say", "--as", "bobby", "seat-a"]);
+            assert_eq!(&argv[..4], ["say", "--as", "praxis", "seat-a"]);
             assert!(argv[4].starts_with("done: "), "{t:?} -> {:?}", argv[4]);
             assert!(!argv[4].contains('\n') && !argv[4].contains('\r'), "one line: {t:?}");
             assert!(argv[4].contains("[job 0123456789ab]") && argv[4].contains("exit 0; 3 lines of output"), "the parts after the title survive: {:?}", argv[4]);
