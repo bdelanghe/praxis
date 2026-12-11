@@ -410,7 +410,7 @@ pub mod tests {
     use std::collections::BTreeMap;
 
     pub fn manifest(b: Boundary) -> Manifest {
-        Manifest { boundary: b, reason: Some("test".into()), flake: None, path: vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None, runs_on: None, dry_mode: false, args: vec![], agent: false }
+        Manifest { boundary: b, reason: Some("test".into()), flake: None, path: vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()], vars: BTreeMap::new(), network: false, mounts: vec![], secrets: vec![], inputs: vec![], effect: "e".into(), undo: Some("u".into()), undo_script_sha256: None, timeout_secs: 10, target: None, requires: None, data: None, runs_on: None, dry_mode: false, args: vec![], agent: false, start_on_sign: None }
     }
     pub fn job(id: &str, at: &str, sitting: Option<(&str, u32)>, hands: bool) -> Job {
         Job { id: id.into(), title: format!("job {id}"), why: "w".into(), asker: "seat-a".into(), kind: "claim".into(), created_at: at.into(), script_sha256: (!hands).then(|| "aa".repeat(32)), hands: hands.then(|| "approve on keeper".into()), manifest: manifest(Boundary::None), sitting: sitting.map(|(i, o)| SittingRef { id: i.into(), ord: o }), supersedes: None, name: format!("job-{id}") }

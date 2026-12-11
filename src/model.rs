@@ -180,6 +180,17 @@ pub struct Manifest {
     /// signature for a job without it never covers one with it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent: bool,
+    /// The node whose `praxis serve-starts` pass starts the job as soon as Bobby's signature arrives: he signs on
+    /// his phone and nobody is at a terminal. Signed, and written into the text he signs as its start line (see
+    /// `approval::StartRule`). Left out of the digest when unset, so jobs signed before it digest as they did.
+    /// None = Bobby starts it himself (`praxis run` at a terminal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_on_sign: Option<String>,
+}
+
+/// A plain node id: no leading dash, no user part, no shell or option syntax, no space.
+pub fn node_ok(s: &str) -> bool {
+    target_ok(s) && !s.contains('@')
 }
 
 /// What a run is for: `Dry` changes nothing, `Apply` does the job's effect. `praxis run` is dry unless
@@ -288,6 +299,17 @@ impl Manifest {
         if self.boundary != Boundary::Session && self.path.is_empty() {
             return Err("a pinned environment needs at least one /nix/store PATH dir".into());
         }
+        if let Some(n) = &self.start_on_sign {
+            if !node_ok(n) {
+                return Err(format!("start_on_sign {n:?} is a plain node id"));
+            }
+            if let Some(r) = self.runs_on.as_deref().filter(|r| *r != "anywhere" && *r != n) {
+                return Err(format!("start_on_sign names node {n}, but the job runs on {r}"));
+            }
+            if !self.inputs.is_empty() {
+                return Err("a job started on signing takes no inputs (nobody is there to type them); leave start_on_sign off and start it with praxis run".into());
+            }
+        }
         if self.agent && !matches!(self.boundary, Boundary::Session | Boundary::None) {
             return Err(format!("agent (Bobby's ssh agent socket) is only for a job on this machine, boundary session or none, not {}", self.boundary.as_str()));
         }
@@ -367,6 +389,9 @@ impl Job {
         match (&self.script_sha256, &self.hands) {
             (Some(_), None) | (None, Some(_)) => {}
             _ => return Err("a job has exactly one of a script or a hands instruction".into()),
+        }
+        if self.hands.is_some() && self.manifest.start_on_sign.is_some() {
+            return Err("a hands step is Bobby's to resume; it is not started on signing".into());
         }
         self.manifest.validate(&self.kind)
     }
@@ -458,13 +483,21 @@ pub struct Starter {
     pub uid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
+    /// Set only by `praxis serve-starts`, to this node's id: the start is that node's serve pass. A rule written
+    /// for a hands-on start never matches it, and a serve rule matches nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve: Option<String>,
 }
 
 impl Starter {
     pub fn describe(&self) -> String {
-        match &self.terminal {
+        let who = match &self.terminal {
             Some(t) => format!("uid {} at terminal {t}", self.uid),
             None => format!("uid {} with no terminal", self.uid),
+        };
+        match &self.serve {
+            Some(n) => format!("serve-starts on {n}, {who}"),
+            None => who,
         }
     }
 }
@@ -588,6 +621,7 @@ mod tests {
             dry_mode: false,
             args: vec![],
             agent: false,
+            start_on_sign: None,
         }
     }
 
@@ -666,6 +700,36 @@ mod tests {
             assert!(m.validate("claim").is_err(), "{bad:?}");
         }
         assert_eq!(mk(manifest()).digest(), base);
+    }
+
+    #[test]
+    fn starting_on_signing_is_signed_and_only_for_a_plain_script_job_on_its_node() {
+        let mk = |m: Manifest| Job { id: "0123456789ab".into(), title: "t".into(), why: "w".into(), asker: "a".into(), kind: "claim".into(), created_at: "x".into(), script_sha256: Some("aa".into()), hands: None, manifest: m, sitting: None, supersedes: None, name: "claim/test".into() };
+        let base = mk(manifest()).digest();
+        assert!(!serde_json::to_string(&manifest()).unwrap().contains("start_on_sign"), "unset, it is left out, so jobs signed before it digest as they did");
+        let mut on = manifest();
+        on.start_on_sign = Some("phobos".into());
+        assert!(on.validate("claim").is_ok());
+        assert_ne!(mk(on.clone()).digest(), base, "a signature for a hands-on start does not cover a start on signing");
+        let mut placed = on.clone();
+        placed.runs_on = Some("phobos".into());
+        assert!(placed.validate("claim").is_ok());
+        placed.runs_on = Some("anywhere".into());
+        assert!(placed.validate("claim").is_ok());
+        placed.runs_on = Some("orthrus".into());
+        assert!(placed.validate("claim").unwrap_err().contains("runs on orthrus"), "the serve pass of one node never starts a job placed on another");
+        let mut typed = on.clone();
+        typed.inputs = vec![InputSpec { name: "CODE".into(), kind: InputKind::Digits }];
+        assert!(typed.validate("claim").unwrap_err().contains("no inputs"), "nobody is there to type an input");
+        for bad in ["-oProxyCommand=x", "a b", "", "x;y", "$(x)", "bobby@phobos", "phobos as uid 0"] {
+            let mut m = manifest();
+            m.start_on_sign = Some(bad.into());
+            assert!(m.validate("claim").is_err(), "{bad:?}");
+        }
+        let mut hands = mk(on);
+        hands.script_sha256 = None;
+        hands.hands = Some("plug it in".into());
+        assert!(hands.validate().unwrap_err().contains("hands step"));
     }
 
     #[test]
