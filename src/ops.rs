@@ -157,6 +157,23 @@ fn advance_sitting(j: &Journal, just_changed: &Job) -> Result<()> {
     Ok(())
 }
 
+/// Gathers queued jobs for one signature (`approval::Batch`): each must still be waiting for a start (or failed,
+/// to run again). The safe ones are batched; the ones that widen are left out and named with their reasons.
+/// Nothing is recorded: the batch is the text Bobby signs, and each job is still gated and used up on its own.
+pub fn queue_batch(j: &Journal, ids: &[String]) -> Result<approval::Batch> {
+    let snap = Snapshot::from_events(&j.load()?);
+    let mut jobs = vec![];
+    for id in ids {
+        let job = snap.job(id).ok_or_else(|| anyhow!("no job {id}"))?;
+        match snap.state_of(id) {
+            State::Waiting | State::Failed | State::AwaitingHands => {}
+            other => bail!("job {id} is {}; only a job still to be started is signed", other.as_str()),
+        }
+        jobs.push(job.clone());
+    }
+    approval::Batch::of(&jobs).map_err(|e| anyhow!(e))
+}
+
 pub fn retire(j: &Journal, id: &str, by: &str, reason: &str) -> Result<()> {
     if reason.trim().is_empty() {
         bail!("retiring says why");
@@ -226,6 +243,8 @@ pub fn review(job: &Job) -> String {
         Some(n) => format!("when Bobby signs: praxis serve-starts on {n} starts it, with nobody at a terminal"),
         None => "by Bobby at a terminal (praxis run)".into(),
     }));
+    let w = crate::widening::widenings(job);
+    rows.push(("widens", if w.is_empty() { "nothing: it may share one signature with other safe jobs (praxis queue-batch)".into() } else { format!("{}; signed alone", crate::widening::reasons(&w)) }));
     rows.push(("inputs", list(m.inputs.iter().map(|i| format!("{}:{}", i.name, format!("{:?}", i.kind).to_lowercase())).collect(), "none")));
     rows.push(("timeout", format!("{}s", m.timeout_secs)));
     if !m.args.is_empty() {
@@ -769,7 +788,7 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
         Err(e) => return refuse(e),
     };
     if !dry {
-        if !j.consume(&intent.id)? {
+        if !j.consume(&intent.use_key(id))? {
             return refuse(anyhow!("{}", Refusal::Replay));
         }
         j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: intent.id.clone(), job: id.into() })?;
@@ -887,7 +906,7 @@ pub fn resume(j: &Journal, id: &str, ctx: &RunCtx) -> Result<()> {
     if snap.state_of(id) != State::AwaitingHands {
         bail!("step {id} is not waiting for hands yet (it is {})", snap.state_of(id).as_str());
     }
-    if !j.consume(&intent.id)? {
+    if !j.consume(&intent.use_key(id))? {
         bail!("{}", Refusal::Replay);
     }
     j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: intent.id.clone(), job: id.into() })?;
@@ -1748,6 +1767,50 @@ mod tests {
         let e = run_job(&w.j, &gone.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("no agent socket here"), "{e}");
         assert!(!w.j.is_consumed("334455667788"));
+    }
+
+    #[test]
+    fn a_signed_batch_runs_each_safe_job_once_in_order_and_leaves_the_widening_to_its_own_signature() {
+        let w = world();
+        let s = new_sitting(&w.j, "two claims", "seat-a").unwrap();
+        // safe: a claim at its kind's boundary, pinned, no network, no secrets, no agent
+        let safe = |title: &str, script: &str, ord: u32| {
+            let mut q = spec(&w, title, script);
+            q.kind = "claim".into();
+            q.boundary = Some(Boundary::None);
+            q.reason = None;
+            q.path = vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()];
+            q.sitting = Some(SittingRef { id: s.id.clone(), ord });
+            queue(&w.j, q).unwrap()
+        };
+        let first = safe("first", "echo first", 0);
+        let second = safe("second", "echo second", 1);
+        let wide = queue(&w.j, spec(&w, "wide", "echo wide")).unwrap();
+        let b = queue_batch(&w.j, &[second.id.clone(), first.id.clone(), wide.id.clone()]).unwrap();
+        assert_eq!(b.jobs.len(), 2);
+        assert_eq!(b.left_out.iter().map(|(j, r)| (j.id.clone(), r.clone())).collect::<Vec<_>>(), vec![(wide.id.clone(), vec![crate::widening::Widening::Uncontained])]);
+        assert!(review(&first).contains("nothing: it may share one signature") && review(&wide).contains("runs uncontained in Bobby's session; signed alone"), "the review says which before it is signed");
+        let v = serde_json::json!({"id": "abababababab", "as":"bobby", "to": b.asker, "text": approval::batch_text(&b), "signed": {"at": clock::iso(clock::now_secs()), "verifier": "external-signer"}, "delivery": {"outcome":"written"}, "closed": null});
+        fs::write(w.chitin.join("abababababab.json"), v.to_string()).unwrap();
+        // one signature, but the sitting's order still holds and a refused start uses nothing up
+        assert!(run_job(&w.j, &second.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("waits for earlier step"));
+        assert!(!w.j.is_consumed(&format!("abababababab_{}", second.id)));
+        let mut lines = vec![];
+        for j in [&first, &second] {
+            let r = run_job(&w.j, &j.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
+            assert!(r.run.succeeded() && r.run.approval.as_deref() == Some("abababababab"), "{}", r.run.summary);
+        }
+        assert_eq!(lines, vec!["first", "second"]);
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert_eq!(snap.sitting_state(&s.id), State::Done);
+        assert!(w.j.is_consumed(&format!("abababababab_{}", first.id)) && w.j.is_consumed(&format!("abababababab_{}", second.id)));
+        // the widening was named, not signed: it waits for its own signature
+        let e = run_job(&w.j, &wide.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(e.starts_with("NOT-APPROVED"), "{e}");
+        sign(&w, &wide, "cdcdcdcdcdcd");
+        assert!(run_job(&w.j, &wide.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
+        // a job already done is not signed again
+        assert!(queue_batch(&w.j, &[first.id.clone()]).unwrap_err().to_string().contains("is done"));
     }
 
     #[test]

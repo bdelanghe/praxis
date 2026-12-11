@@ -6,6 +6,7 @@
 use crate::clock;
 use crate::journal::Journal;
 use crate::model::{Job, Mode, Starter};
+use crate::widening::{reasons, widenings, Widening};
 use serde_json::Value;
 use std::fmt;
 use std::path::Path;
@@ -80,6 +81,15 @@ pub const SIGN_URL_BASE_ENV: &str = "PRAXIS_SIGN_URL_BASE";
 /// The https link to the sign page for this job: the configured base plus the job id and its digest, nothing
 /// else (no secret, no name, no title). The base must be a plain https address with no user, password or fragment.
 pub fn sign_url(base: &str, job: &Job) -> Result<String, String> {
+    sign_link(base, &format!("job={}&digest=sha256:{}", job.id, job.digest()))
+}
+
+/// The https link to the sign page for a batch: the batch id and the digest of its job lines, nothing else.
+pub fn batch_sign_url(base: &str, b: &Batch) -> Result<String, String> {
+    sign_link(base, &format!("batch={}&digest=sha256:{}", b.id, b.digest))
+}
+
+fn sign_link(base: &str, query: &str) -> Result<String, String> {
     let bad = |why: &str| Err(format!("{SIGN_URL_BASE_ENV} {base:?} {why}"));
     let Some(rest) = base.strip_prefix("https://") else { return bad("is not an https address") };
     let host = rest.split(&['/', '?'][..]).next().unwrap_or("");
@@ -94,12 +104,21 @@ pub fn sign_url(base: &str, job: &Job) -> Result<String, String> {
         Some(_) if base.ends_with('?') || base.ends_with('&') => "",
         Some(_) => "&",
     };
-    Ok(format!("{base}{sep}job={}&digest=sha256:{}", job.id, job.digest()))
+    Ok(format!("{base}{sep}{query}"))
+}
+
+fn sign_base() -> Option<String> {
+    std::env::var(SIGN_URL_BASE_ENV).ok().filter(|b| !b.is_empty())
 }
 
 /// The sign link from this machine's `PRAXIS_SIGN_URL_BASE`; None when it is not set.
 pub fn sign_url_here(job: &Job) -> Option<Result<String, String>> {
-    std::env::var(SIGN_URL_BASE_ENV).ok().filter(|b| !b.is_empty()).map(|b| sign_url(&b, job))
+    sign_base().map(|b| sign_url(&b, job))
+}
+
+/// The batch's sign link from this machine's `PRAXIS_SIGN_URL_BASE`; None when it is not set.
+pub fn batch_sign_url_here(b: &Batch) -> Option<Result<String, String>> {
+    sign_base().map(|base| batch_sign_url(&base, b))
 }
 
 // Plain libc calls, declared here rather than pulling in a crate (as run.rs does). uid_t is 32 bits on macOS and Linux.
@@ -186,6 +205,141 @@ pub const APPROVER: &str = "bobby";
 /// executable (Touch ID on the Mac) or a passkey. Any other value, or none, is not a person's signature.
 pub const VERIFIERS: &[&str] = &["external-signer", "webauthn"];
 
+/// The line key that lists one job of a batch: `praxis-batch-job: <id> sha256:<digest> <name>`.
+const BATCH_JOB: &str = "praxis-batch-job: ";
+
+/// One signature for several safe jobs (Bobby's rule: batch the safe acts into one signature, name what was left
+/// out, sign each widening alone). Its text lists every job with its own digest, so the one signature binds each of
+/// them: each runs once (`Intent::use_key`), and each is refused if it changed after signing. A job that widens
+/// (`widening::widenings`) is never in it: it is left out, named with its reasons, and signed alone.
+#[derive(Clone, Debug)]
+pub struct Batch {
+    /// The first 12 hex of `digest`: names the batch on the sign link.
+    pub id: String,
+    /// sha256 of the job lines, so the link names exactly this set of jobs at these digests.
+    pub digest: String,
+    pub asker: String,
+    pub start: StartRule,
+    pub jobs: Vec<Job>,
+    /// Jobs asked for that widen, each with its reasons. Not covered by the signature.
+    pub left_out: Vec<(Job, Vec<Widening>)>,
+}
+
+impl Batch {
+    /// Sorts the jobs into the safe ones, signed together, and the widenings, left out. Refused when nothing is
+    /// left to batch (a widening is queued alone), or when the safe jobs do not share one asker and one start
+    /// (the intent comes from one seat and its start line names one start).
+    pub fn of(jobs: &[Job]) -> Result<Batch, String> {
+        if jobs.is_empty() {
+            return Err("a batch needs at least one job".into());
+        }
+        let (mut safe, mut left_out): (Vec<Job>, Vec<(Job, Vec<Widening>)>) = (vec![], vec![]);
+        for j in jobs {
+            if safe.iter().chain(left_out.iter().map(|(x, _)| x)).any(|x| x.id == j.id) {
+                continue;
+            }
+            match widenings(j) {
+                w if w.is_empty() => safe.push(j.clone()),
+                w => left_out.push((j.clone(), w)),
+            }
+        }
+        if safe.is_empty() {
+            let named = left_out.iter().map(|(j, w)| format!("{} {}: {}", j.id, j.name, reasons(w))).collect::<Vec<_>>().join(" | ");
+            return Err(format!("nothing to batch: each job widens what it may do, and a widening is signed alone; queue it alone (praxis queue, without --no-chitin) [{named}]"));
+        }
+        let asker = safe[0].asker.clone();
+        if let Some(o) = safe.iter().find(|j| j.asker != asker) {
+            return Err(format!("a batch is asked for by one seat: {} is from {asker}, {} is from {}", safe[0].id, o.id, o.asker));
+        }
+        let start = StartRule::for_job(&safe[0]);
+        if let Some(o) = safe.iter().find(|j| StartRule::for_job(j) != start) {
+            return Err(format!("a batch is started one way: {} starts by {}, {} by {}", safe[0].id, start.line(), o.id, StartRule::for_job(o).line()));
+        }
+        let digest = crate::digest::sha256_hex(batch_lines(&safe).as_bytes());
+        Ok(Batch { id: digest[..12].to_string(), digest, asker, start, jobs: safe, left_out })
+    }
+}
+
+fn batch_lines(jobs: &[Job]) -> String {
+    jobs.iter().map(|j| format!("{BATCH_JOB}{} sha256:{} {}", j.id, j.digest(), j.name)).collect::<Vec<_>>().join("\n")
+}
+
+/// The text of a batch intent: what Bobby reads on the sign page. One line per job (id, digest, name), the start
+/// line, then what was left out and why, under a plain heading. Every line is built from fields with control
+/// characters removed, so nothing in a left-out job can add a job line.
+pub fn batch_text(b: &Batch) -> String {
+    batch_text_with(b, batch_sign_url_here(b).and_then(Result::ok).as_deref())
+}
+
+pub fn batch_text_with(b: &Batch, sign_url: Option<&str>) -> String {
+    let flat = |s: &str| s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>();
+    // praxis-batch-id and praxis-batch-digest are what the sign page matches a `?batch=<id>&digest=sha256:<hex>` link
+    // against (chitin#211), as it matches praxis-job and praxis-digest for one job's link.
+    // A batch is asked for to start its jobs, so it is signed for apply, which covers a dry run of each too
+    // (`mode_ok`); text with no mode line covers neither.
+    let mut t = format!(
+        "praxis-batch: {} jobs, one signature; each runs once\npraxis-batch-id: {}\npraxis-batch-digest: sha256:{}\n{}\npraxis-mode: {}\npraxis-start: {}",
+        b.jobs.len(),
+        b.id,
+        b.digest,
+        batch_lines(&b.jobs),
+        Mode::Apply.as_str(),
+        b.start.line()
+    );
+    if !b.left_out.is_empty() {
+        t.push_str("\nleft out, signed alone:");
+        for (j, w) in &b.left_out {
+            t.push_str(&format!("\n  {} {}: {}", j.id, flat(&j.name), flat(&reasons(w))));
+        }
+    }
+    if let Some(u) = sign_url {
+        t.push_str(&format!("\npraxis-sign: {}", flat(u)));
+    }
+    let titles = b.jobs.iter().map(|j| j.title.as_str()).collect::<Vec<_>>().join("; ");
+    t.push_str(&format!("\npraxis: {} jobs from {}: {}", b.jobs.len(), b.asker, one_line(&titles)));
+    t
+}
+
+fn is_batch(text: &str) -> bool {
+    text.lines().any(|l| l.starts_with(BATCH_JOB))
+}
+
+/// The digests a batch text lists for this job (one, unless the text was made by hand).
+fn batch_digests<'a>(text: &'a str, job_id: &str) -> Vec<&'a str> {
+    text.lines()
+        .filter_map(|l| l.strip_prefix(BATCH_JOB))
+        .filter_map(|r| {
+            let mut w = r.split_whitespace();
+            (w.next()? == job_id).then(|| w.next()).flatten()
+        })
+        .collect()
+}
+
+/// Does this signed text name this job: its own intent, or a line of a batch?
+fn names_job(text: &str, job_id: &str) -> bool {
+    if is_batch(text) {
+        !batch_digests(text, job_id).is_empty()
+    } else {
+        field(text, "praxis-job") == Some(job_id)
+    }
+}
+
+/// The digest the signed text binds for this job.
+fn signed_digest<'a>(text: &'a str, job_id: &str) -> Result<&'a str, Refusal> {
+    let d = if is_batch(text) {
+        match batch_digests(text, job_id).as_slice() {
+            [d] => *d,
+            _ => return Err(Refusal::WrongJob),
+        }
+    } else {
+        if field(text, "praxis-job") != Some(job_id) {
+            return Err(Refusal::WrongJob);
+        }
+        field(text, "praxis-digest").ok_or(Refusal::MissingDigest)?
+    };
+    d.strip_prefix("sha256:").ok_or(Refusal::MissingDigest)
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Intent {
     pub id: String,
@@ -195,6 +349,18 @@ pub struct Intent {
     pub signer: String,
     pub verifier: String,
     pub closed: bool,
+}
+
+impl Intent {
+    /// The key the single-use ledger records when this approval starts this job: the intent itself, or for a batch,
+    /// the intent and the job, so one signature starts each job in it once.
+    pub fn use_key(&self, job_id: &str) -> String {
+        if is_batch(&self.text) {
+            format!("{}_{job_id}", self.id)
+        } else {
+            self.id.clone()
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -220,6 +386,8 @@ pub enum Refusal {
     Unbound,
     /// This start is not the one the signed text names.
     WrongStarter { named: String, got: String },
+    /// A batch signature names a job that widens; a widening is signed alone.
+    Widening { reasons: String },
 }
 
 impl fmt::Display for Refusal {
@@ -237,6 +405,7 @@ impl fmt::Display for Refusal {
             Refusal::NotThePerson { signer, verifier } => write!(f, "NOT-THE-PERSON: signed as {signer:?} by {verifier:?}; only {APPROVER} signing with {} counts", VERIFIERS.join(" or ")),
             Refusal::Unbound => write!(f, "START: the signed text does not say who may start the run (no praxis-start line); queue it again and sign the new text"),
             Refusal::WrongStarter { named, got } => write!(f, "START: the approval is for a start by {named}; this start is {got}, so it is not used"),
+            Refusal::Widening { reasons } => write!(f, "WIDENING: this job widens what it may do ({reasons}); a batch signature never covers it, it is signed alone"),
         }
     }
 }
@@ -247,17 +416,25 @@ fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// Is `intent` a valid, unused approval for `job` right now?
+/// The text is either the job's own intent or a batch that lists it; either way its digest must match. A batch
+/// never covers a job that widens, whatever its text says: the rule is read from the job's own signed fields.
 pub fn verify(job: &Job, intent: &Intent, now: u64, consumed: bool) -> Result<(), Refusal> {
-    if field(&intent.text, "praxis-job") != Some(job.id.as_str()) {
+    if !names_job(&intent.text, &job.id) {
         return Err(Refusal::WrongJob);
     }
     if intent.signer != APPROVER || !VERIFIERS.contains(&intent.verifier.as_str()) {
         return Err(Refusal::NotThePerson { signer: intent.signer.clone(), verifier: intent.verifier.clone() });
     }
-    let signed = field(&intent.text, "praxis-digest").and_then(|d| d.strip_prefix("sha256:")).ok_or(Refusal::MissingDigest)?;
+    let signed = signed_digest(&intent.text, &job.id)?;
     let current = job.digest();
     if signed != current {
         return Err(Refusal::Mismatch { signed: signed.to_string(), now: current });
+    }
+    if is_batch(&intent.text) {
+        let w = widenings(job);
+        if !w.is_empty() {
+            return Err(Refusal::Widening { reasons: reasons(&w) });
+        }
     }
     if intent.closed {
         return Err(Refusal::Closed);
@@ -295,7 +472,7 @@ pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
         .filter_map(|e| {
             let j: Value = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
             let text = j.get("text")?.as_str()?.to_string();
-            field(&text, "praxis-job").filter(|id| *id == job_id)?;
+            names_job(&text, job_id).then_some(())?;
             let signed = j.get("signed")?;
             Some(Intent {
                 id: j.get("id")?.as_str()?.to_string(),
@@ -315,7 +492,7 @@ pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
 pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
     let mut first_err = None;
     for i in intents {
-        match verify(job, i, now, journal.is_consumed(&i.id)).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
+        match verify(job, i, now, journal.is_consumed(&i.use_key(&job.id))).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
             Ok(()) => return Ok(i.clone()),
             Err(e) => {
                 first_err.get_or_insert(e);
@@ -330,8 +507,8 @@ pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter,
 pub fn authorize(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
     let mut first_err = None;
     for i in intents {
-        match verify(job, i, now, journal.is_consumed(&i.id)).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
-            Ok(()) => match journal.consume(&i.id) {
+        match verify(job, i, now, journal.is_consumed(&i.use_key(&job.id))).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
+            Ok(()) => match journal.consume(&i.use_key(&job.id)) {
                 Ok(true) => return Ok(i.clone()),
                 _ => {
                     first_err.get_or_insert(Refusal::Replay);
@@ -560,6 +737,124 @@ mod tests {
         assert_eq!(field(&t, "praxis-sign"), Some(long.as_str()));
         assert_eq!(field(&t, "praxis-digest"), Some(format!("sha256:{}", j.digest()).as_str()), "the digest line is untouched");
         assert_eq!(field(&intent_text_with(&j, Mode::Apply, None), "praxis-sign"), None, "no base, no link: there is no default host");
+    }
+
+    /// What chitin keeps after Bobby signs a batch intent.
+    fn batch_signed(b: &Batch, id: &str, at: u64) -> Intent {
+        Intent { id: id.into(), text: batch_text(b), signed_at: at, signer: APPROVER.into(), verifier: "external-signer".into(), closed: false }
+    }
+
+    #[test]
+    fn a_batch_of_safe_jobs_is_one_signature_and_each_runs_once() {
+        let d = tempfile::tempdir().unwrap();
+        let jr = Journal::open(d.path().join("j")).unwrap();
+        let (a, b) = (job("0123456789ab", "t", None, false), job("ba9876543210", "t", None, false));
+        let batch = Batch::of(&[a.clone(), b.clone(), a.clone()]).unwrap();
+        assert_eq!(batch.jobs.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), vec![a.id.as_str(), b.id.as_str()], "each job once, in the order asked");
+        assert!(batch.left_out.is_empty());
+        let i = batch_signed(&batch, "i1", 1000);
+        // the text lists each job with its own digest, under one start line; it is not a single job's intent
+        let t = &i.text;
+        assert_eq!(t.lines().filter(|l| l.starts_with(BATCH_JOB)).count(), 2);
+        for j in [&a, &b] {
+            assert!(t.lines().any(|l| l == format!("{BATCH_JOB}{} sha256:{} {}", j.id, j.digest(), j.name)), "{t}");
+        }
+        assert_eq!(field(t, "praxis-start"), Some(format!("uid {} at a terminal", own_uid()).as_str()));
+        assert_eq!((field(t, "praxis-job"), field(t, "praxis-digest")), (None, None));
+        // the lines the sign page matches a batch link against: the link's batch id and digest, exactly
+        let digest_line = format!("sha256:{}", batch.digest);
+        assert_eq!((field(t, "praxis-batch-id"), field(t, "praxis-batch-digest")), (Some(batch.id.as_str()), Some(digest_line.as_str())));
+        assert_eq!(batch_sign_url("https://sign.example/approve/", &batch).unwrap(), format!("https://sign.example/approve/?batch={}&digest={digest_line}", batch.id));
+        assert!(t.starts_with("praxis-batch: 2 jobs, one signature; each runs once") && !t.contains("left out"), "{t}");
+        // one signature starts each job once
+        let me = at_terminal();
+        assert_eq!(authorize(&a, &[i.clone()], &jr, &me, 1100, Mode::Apply).unwrap().id, "i1");
+        assert_eq!(authorize(&b, &[i.clone()], &jr, &me, 1100, Mode::Apply).unwrap().id, "i1");
+        assert_eq!(authorize(&a, &[i.clone()], &jr, &me, 1100, Mode::Apply), Err(Refusal::Replay));
+        assert_eq!(authorize(&b, &[i.clone()], &jr, &me, 1100, Mode::Apply), Err(Refusal::Replay));
+        assert_eq!((i.use_key(&a.id), signed(&a, "i9", 1000).use_key(&a.id)), (format!("i1_{}", a.id), "i9".to_string()), "a single intent is used up as before");
+        // it covers only the jobs it lists, and only within the window
+        let c = job("cccccccccccc", "t", None, false);
+        assert_eq!(verify(&c, &i, 1100, false), Err(Refusal::WrongJob));
+        assert!(matches!(verify(&a, &i, 1000 + TTL_SECS + 1, false), Err(Refusal::Expired { .. })));
+        // chitin's record of it is found for each job it lists, and for no other
+        let dir = d.path().join("chitin");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("i1.json"), serde_json::json!({"id":"aabbccddeeff","text":t,"signed":{"at":"2026-11-07T18:08:07Z","verifier":"webauthn"},"closed":null}).to_string()).unwrap();
+        assert_eq!((find_intents(&dir, &a.id).len(), find_intents(&dir, &b.id).len(), find_intents(&dir, &c.id).len()), (1, 1, 0));
+        // the sign link names the batch and the digest of its job lines, nothing else
+        let url = batch_sign_url("https://h/sign", &batch).unwrap();
+        assert_eq!(url, format!("https://h/sign?batch={}&digest=sha256:{}", batch.id, batch.digest));
+        assert_eq!(batch.id, batch.digest[..12]);
+        assert_eq!(field(&batch_text_with(&batch, Some(&url)), "praxis-sign"), Some(url.as_str()));
+        assert_ne!(Batch::of(&[a.clone()]).unwrap().digest, batch.digest, "another set of jobs is another batch");
+    }
+
+    #[test]
+    fn a_changed_job_in_a_signed_batch_is_refused_while_the_others_still_run() {
+        let d = tempfile::tempdir().unwrap();
+        let jr = Journal::open(d.path()).unwrap();
+        let (a, b) = (job("0123456789ab", "t", None, false), job("ba9876543210", "t", None, false));
+        let i = batch_signed(&Batch::of(&[a.clone(), b.clone()]).unwrap(), "i1", 1000);
+        let me = at_terminal();
+        let mut swapped = b.clone();
+        swapped.script_sha256 = Some("bb".repeat(32));
+        let e = authorize(&swapped, &[i.clone()], &jr, &me, 1100, Mode::Apply).unwrap_err();
+        assert!(matches!(e, Refusal::Mismatch { .. }) && e.to_string().starts_with("BIND-DIGEST"), "{e}");
+        let mut widened = b.clone();
+        widened.manifest.network = true;
+        assert!(matches!(authorize(&widened, &[i.clone()], &jr, &me, 1100, Mode::Apply), Err(Refusal::Mismatch { .. })), "widened after signing: a new signature, alone");
+        assert!(!jr.is_consumed(&i.use_key(&b.id)), "a refused job uses nothing up");
+        assert_eq!(authorize(&a, &[i.clone()], &jr, &me, 1100, Mode::Apply).unwrap().id, "i1", "the unchanged job still runs");
+        assert_eq!(authorize(&b, &[i.clone()], &jr, &me, 1100, Mode::Apply).unwrap().id, "i1", "and so does the one as it was signed");
+    }
+
+    #[test]
+    fn a_widening_job_is_left_out_named_with_its_reason_and_needs_its_own_signature() {
+        let d = tempfile::tempdir().unwrap();
+        let jr = Journal::open(d.path()).unwrap();
+        let a = job("0123456789ab", "t", None, false);
+        let mut w = job("cccccccccccc", "t", None, false);
+        w.manifest.agent = true;
+        let batch = Batch::of(&[a.clone(), w.clone()]).unwrap();
+        assert_eq!(batch.jobs.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), vec![a.id.as_str()]);
+        assert_eq!(batch.left_out.iter().map(|(j, r)| (j.id.as_str(), r.clone())).collect::<Vec<_>>(), vec![(w.id.as_str(), vec![Widening::Agent])]);
+        let i = batch_signed(&batch, "i1", 1000);
+        assert!(i.text.contains(&format!("\nleft out, signed alone:\n  {} {}: uses Bobby's key through his ssh agent\n", w.id, w.name)), "{}", i.text);
+        let me = at_terminal();
+        assert_eq!(authorize(&w, &[i.clone()], &jr, &me, 1100, Mode::Apply), Err(Refusal::WrongJob), "named as left out is not signed");
+        // a batch text that lists it anyway (made by hand) is refused: the rule is read from the job's own fields
+        let mut forged = i.clone();
+        forged.text = format!("{}\n{BATCH_JOB}{} sha256:{} {}", i.text, w.id, w.digest(), w.name);
+        let e = authorize(&w, &[forged], &jr, &me, 1100, Mode::Apply).unwrap_err();
+        assert!(matches!(e, Refusal::Widening { .. }) && e.to_string().starts_with("WIDENING") && e.to_string().contains("ssh agent"), "{e}");
+        assert!(!jr.is_consumed(&format!("i1_{}", w.id)));
+        // its own signature, alone, starts it; the safe job runs on the batch
+        assert_eq!(authorize(&w, &[signed(&w, "i2", 1000)], &jr, &me, 1100, Mode::Apply).unwrap().id, "i2");
+        assert_eq!(authorize(&a, &[i.clone()], &jr, &me, 1100, Mode::Apply).unwrap().id, "i1");
+        // nothing in a left-out job can add a job line to the text he signs
+        let mut sly = job("dddddddddddd", "t", None, false);
+        sly.manifest.mounts = vec![crate::model::Mount { path: format!("/x/hooks/\n{BATCH_JOB}eeeeeeeeeeee sha256:{} x", a.digest()), rw: true }];
+        let t = batch_text(&Batch::of(&[a.clone(), sly]).unwrap());
+        assert_eq!(t.lines().filter(|l| l.starts_with(BATCH_JOB)).count(), 1, "{t}");
+        assert!(batch_digests(&t, "eeeeeeeeeeee").is_empty() && t.contains("may change enforcement hooks"), "{t}");
+    }
+
+    #[test]
+    fn a_batch_of_widenings_alone_is_refused() {
+        let mut w = job("cccccccccccc", "t", None, false);
+        w.manifest.network = true;
+        let e = Batch::of(&[w.clone()]).unwrap_err();
+        assert!(e.starts_with("nothing to batch") && e.contains("signed alone") && e.contains("queue it alone") && e.contains(&format!("{} {}: reaches the network", w.id, w.name)), "{e}");
+        assert!(Batch::of(&[]).is_err());
+        // the safe jobs of one batch come from one seat and start one way
+        let a = job("0123456789ab", "t", None, false);
+        let mut other_seat = job("ba9876543210", "t", None, false);
+        other_seat.asker = "seat-b".into();
+        assert!(Batch::of(&[a.clone(), other_seat]).unwrap_err().contains("one seat"));
+        let mut phone = job("ba9876543210", "t", None, false);
+        phone.manifest.start_on_sign = Some("phobos".into());
+        assert!(Batch::of(&[a.clone(), phone]).unwrap_err().contains("started one way"));
     }
 
     #[test]
