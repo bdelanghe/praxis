@@ -81,9 +81,10 @@ pub fn report_text(job: &Job, run: &Run) -> String {
     flat(&format!("{verdict}: {} [job {}] {}", job.title, job.id, run.summary), REPORT_MAX)
 }
 
-/// The seat praxis reports runs from. None until praxis has a chitin seat of its own: a report is never sent as bobby (a
-/// bot does not speak as him, and his key needs him at the Mac), so until then the result stays in the journal.
-pub const REPORT_SEAT: Option<&str> = None;
+/// The seat praxis reports runs from: its own, `praxis` (Bobby signed it 2026-12-11, chitin 2ae4ff7141b2; home declares it on
+/// phobos with exactly personal-desktop as its edge). A report is never sent as bobby: a bot does not speak as him. None would
+/// keep the result in the journal only.
+pub const REPORT_SEAT: Option<&str> = Some("praxis");
 
 /// `chitin say --as <seat> <asker> <text>`
 pub fn report_argv(seat: &str, job: &Job, run: &Run) -> Vec<String> {
@@ -140,6 +141,10 @@ mod tests {
     fn a_report_is_never_sent_as_bobby() {
         // With no seat of its own, report() refuses before it looks for chitin at all: nothing is run, nothing is sent as bobby.
         assert!(REPORT_SEAT.map_or(true, |s| s != "bobby"), "the report seat is never bobby");
+        if let Some(seat) = REPORT_SEAT {
+            let argv = report_argv(seat, &job("0123456789ab", "t", None, false), &run(true));
+            assert_eq!(&argv[..4], ["say", "--as", "praxis", "seat-a"], "a report goes out as praxis's own seat, to the asker");
+        }
         if REPORT_SEAT.is_none() {
             let j = job("0123456789ab", "t", None, false);
             let e = report("/nonexistent-praxis-home", &j, &run(true)).unwrap_err().to_string();
