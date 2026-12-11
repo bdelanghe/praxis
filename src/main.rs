@@ -168,7 +168,7 @@ extern "C" {
 /// Starts the run of job `id` as `praxis __run` in a session of its own and returns the one line that says so.
 /// A new session has no controlling terminal, so closing the tab, terminal or session that started it sends it
 /// no hangup, and it is in no process group of the caller's. Its output goes to `<state>/runs/<run id>.log`.
-fn start_detached(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, report: bool) -> Result<String> {
+fn start_detached(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, report: bool, rc: &RunCtx) -> Result<String> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::process::CommandExt;
     let rid = ops::new_id(&format!("run|{id}"));
@@ -194,7 +194,8 @@ fn start_detached(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, repo
     let snap = Snapshot::from_events(&j.load()?);
     let job = snap.job(id).ok_or_else(|| anyhow!("no job {id}"))?;
     let label = if job.name.is_empty() { job.id.clone() } else { job.name.clone() };
-    let ticket = ops::detached_start_ticket(job, inputs, &rid);
+    // Issued here, at the terminal, only if the signature passes for this start now; the run cannot detach without it.
+    let ticket = ops::detached_start_ticket(j, job, inputs, &rid, rc)?;
     let mut child = c.spawn().context("start the run")?;
     {
         use std::io::Write;
@@ -467,7 +468,7 @@ fn real_main() -> Result<()> {
             if cmd == "run" && apply {
                 // An apply starts detached and returns at once with one line. Refusals still come back here first.
                 ops::check_start(&j, &id, &c)?;
-                println!("{}", start_detached(&j, &id, &inputs, report)?);
+                println!("{}", start_detached(&j, &id, &inputs, report, &c)?);
                 return Ok(());
             }
             if cmd == "__run" {
@@ -478,7 +479,8 @@ fn real_main() -> Result<()> {
                 // The foreground start's ticket, on stdin: no ticket that matches, no run.
                 let mut ticket = String::new();
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut ticket).context("read the start ticket")?;
-                ops::check_detached_start_ticket(&j, &id, &inputs, &rid, &ticket)?;
+                // It has no terminal of its own: it starts as the terminal start that issued the ticket.
+                c.starter = ops::check_detached_start_ticket(&j, &id, &inputs, &rid, &ticket)?;
                 c.run_id = Some(rid);
             }
             // Writes here never panic: after a hangup or a closed pipe (`praxis run x | head`) println! would panic on the

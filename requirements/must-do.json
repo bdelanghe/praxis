@@ -82,9 +82,10 @@
         "using_bobbys_agent_is_signed_and_only_for_a_local_job",
         "a_job_signed_for_the_agent_gets_the_socket_and_nothing_else",
         "only_the_start_the_signed_text_names_uses_the_approval",
-        "a_session_start_cannot_use_bobbys_approval_and_the_run_records_its_starter"
+        "a_session_start_cannot_use_bobbys_approval_and_the_run_records_its_starter",
+        "a_detached_run_starts_on_the_ticket_its_terminal_start_issued_and_needs_no_terminal"
       ],
-      "praxis_has": "a fixed env, caller secrets stripped, named secrets only after approval, approval only from his signed intent; a job signed with `agent` (session or none only) gets the caller's agent socket and nothing else, so his key stays in his agent; the signed text names who may start (his uid, at a terminal) and only a start that matches uses the approval, and every run records who started it. The terminal marks a hands-on start; any process of his uid can arrange one, so it does not prove his hands."
+      "praxis_has": "a fixed env, caller secrets stripped, named secrets only after approval, approval only from his signed intent; a job signed with `agent` (session or none only) gets the caller's agent socket and nothing else, so his key stays in his agent; the signed text names who may start (his uid, at a terminal) and only a start that matches uses the approval, and every run records who started it; a detached run has no terminal and starts only on a ticket its terminal start issued, bound to the run, the job's digest and boundary and the inputs. The terminal marks a hands-on start; any process of his uid can arrange one, so it does not prove his hands."
     },
     {
       "id": 7,
@@ -270,10 +271,12 @@
         "a_changed_job_in_a_signed_batch_is_refused_while_the_others_still_run",
         "a_widening_job_is_left_out_named_with_its_reason_and_needs_its_own_signature",
         "a_batch_of_widenings_alone_is_refused",
+        "only_a_boundary_that_really_bounds_the_job_can_be_batched",
+        "a_job_whose_boundary_is_none_is_never_batched_and_is_signed_alone",
         "a_signed_batch_runs_each_safe_job_once_in_order_and_leaves_the_widening_to_its_own_signature",
         "queue_batch_asks_once_for_the_safe_jobs_and_names_the_widening_it_left_out"
       ],
-      "praxis_has": "each job is a single-use intent bound to its digest, sent over chitin with the https sign link; sittings order steps. `praxis queue-batch <job>...` makes one intent for the safe jobs: its signed text lists each job with its own digest, so one signature starts each once (used up per job) and a job changed after signing is refused while the others still run. Whether a job widens is read from its own signed fields in one rule (agent, secrets, sudo or root, network, sandbox off or looser than its kind, a writable mount reaching hooks or settings); a widening is left out of the batch, named with its reasons under \"left out, signed alone:\" in the signed text and the output, and signed alone; a batch signature never covers a widening, whatever its text says; `show` names what a job widens before it is signed"
+      "praxis_has": "each job is a single-use intent bound to its digest, sent over chitin with the https sign link; sittings order steps. `praxis queue-batch <job>...` makes one intent for the safe jobs: its signed text lists each job with its own digest, so one signature starts each once (used up per job) and a job changed after signing is refused while the others still run. Whether a job widens is read from its own signed fields in one rule (agent, secrets, sudo or root, network, any boundary but sandbox, since only the sandbox enforces the manifest here (session uncontained, none undeclared, vm or remote unenforced), or looser than its kind, a writable mount reaching hooks or settings, a home dot-dir such as chitin's approvals or Praxis's state, Library or /private/etc); a widening is left out of the batch, named with its reasons under \"left out, signed alone:\" in the signed text and the output, and signed alone; a batch signature never covers a widening, whatever its text says; `show` names what a job widens before it is signed"
     },
     {
       "id": 18,
