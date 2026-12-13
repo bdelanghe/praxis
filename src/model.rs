@@ -51,7 +51,12 @@ pub const KINDS: &[(&str, Boundary)] = &[
     ("host-ceremony", Boundary::None),
     ("legacy-script", Boundary::Session),
     ("needs-session", Boundary::Session),
+    // A seat stands until stopped: no deadline (timeout_secs 0), and praxis starts it again after it exits.
+    ("seat", Boundary::None),
 ];
+
+/// The kind that stands until stopped and is started again when it exits.
+pub const SEAT_KIND: &str = "seat";
 
 pub fn default_boundary(kind: &str) -> Option<Boundary> {
     KINDS.iter().find(|(k, _)| *k == kind).map(|(_, b)| *b)
@@ -243,7 +248,11 @@ impl Manifest {
         if self.undo.as_deref().map_or(true, |u| u.trim().is_empty()) && self.undo_script_sha256.is_none() {
             return Err("a job declares its undo (text, or an undo script)".into());
         }
-        if self.timeout_secs == 0 || self.timeout_secs > 86_400 {
+        if kind == SEAT_KIND {
+            if self.timeout_secs != 0 {
+                return Err("a seat stands until stopped: timeout_secs is 0".into());
+            }
+        } else if self.timeout_secs == 0 || self.timeout_secs > 86_400 {
             return Err("timeout_secs is 1..86400".into());
         }
         let reason_ok = self.reason.as_deref().map_or(false, |r| !r.trim().is_empty());
@@ -641,6 +650,18 @@ mod tests {
         other_args.args = vec!["--slow".into()];
         assert!(mk(with_args.clone()).digest() != before && mk(with_args).digest() != mk(other_args).digest(), "the arguments are signed");
         assert_eq!((Mode::parse("dry"), Mode::parse("apply"), Mode::parse("x")), (Some(Mode::Dry), Some(Mode::Apply), None));
+    }
+
+    #[test]
+    fn a_seat_has_no_deadline_and_other_kinds_must() {
+        let mut m = manifest();
+        m.boundary = Boundary::None;
+        m.timeout_secs = 0;
+        assert_eq!(m.validate(SEAT_KIND), Ok(()), "a seat stands until stopped");
+        assert_eq!(m.validate("claim"), Err("timeout_secs is 1..86400".into()), "any other kind keeps its deadline");
+        m.timeout_secs = 600;
+        assert_eq!(m.validate(SEAT_KIND), Err("a seat stands until stopped: timeout_secs is 0".into()));
+        assert_eq!(default_boundary(SEAT_KIND), Some(Boundary::None));
     }
 
     #[test]

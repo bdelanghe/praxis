@@ -47,6 +47,13 @@ the sandbox off or looser than its kind, a writable mount reaching hooks or sett
 the job's signed fields) is left out, listed under `left out, signed alone:` with its reasons, and signed alone. A
 batch signature never covers a widening, whatever its text says. `praxis show` names what a job widens.
 
+Seats: a job of kind `seat` stands until stopped. It has no deadline (`timeout_secs` 0, the default for the kind;
+any other value is refused), and when it exits praxis starts it again after 30 s, inside the same run: one
+signature covers the whole stand. `praxis stop`, or SIGTERM from whatever supervises praxis, sends the seat's
+process group SIGTERM and kills it 5 s later if it has not ended. Each exit is said in the run's log, and the run's
+summary counts the starts. Its dry run is one start. A seat is a widening, so it is always signed alone. It is meant
+for long-lived sessions such as fleet seats (a script that runs `rc-pty.sh claude ...`).
+
 ## What Praxis must be able to do
 
 `requirements/must-do.json` is Bobby's list (2026-12-10) of what Praxis must do before it replaces the runner (start-run.sh, runs.sh). Each item is `now`, `pr` or `missing`, and `tests/must_do.rs` holds every claim to evidence: a `now` item names the tests that show it, a `pr` item links its pull request, and a `missing` item says what is missing. Praxis is done when every item is `now`.

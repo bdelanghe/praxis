@@ -92,6 +92,8 @@ pub fn queue(j: &Journal, spec: QueueSpec, names: &crate::name::Spec) -> Result<
             bail!("no sitting {}", r.id);
         }
     }
+    // A seat has no deadline unless one is given (and then validation refuses it); every other kind gets 10 minutes.
+    let timeout_secs = spec.timeout_secs.unwrap_or(if spec.kind == crate::model::SEAT_KIND { 0 } else { 600 });
     let job = Job {
         id: new_id(&format!("{}|{}", spec.title, script_sha256.as_deref().unwrap_or("hands"))),
         name: spec.name,
@@ -115,7 +117,7 @@ pub fn queue(j: &Journal, spec: QueueSpec, names: &crate::name::Spec) -> Result<
             effect: spec.effect,
             undo: spec.undo,
             undo_script_sha256,
-            timeout_secs: spec.timeout_secs.unwrap_or(600),
+            timeout_secs,
             target: spec.target,
             requires: spec.requires,
             data: spec.data,
@@ -246,7 +248,7 @@ pub fn review(job: &Job) -> String {
     let w = crate::widening::widenings(job);
     rows.push(("widens", if w.is_empty() { "nothing: it may share one signature with other safe jobs (praxis queue-batch)".into() } else { format!("{}; signed alone", crate::widening::reasons(&w)) }));
     rows.push(("inputs", list(m.inputs.iter().map(|i| format!("{}:{}", i.name, format!("{:?}", i.kind).to_lowercase())).collect(), "none")));
-    rows.push(("timeout", format!("{}s", m.timeout_secs)));
+    rows.push(("timeout", if m.timeout_secs == 0 { "none: a seat runs until stopped and starts again after it exits".into() } else { format!("{}s", m.timeout_secs) }));
     if !m.args.is_empty() {
         rows.push(("arguments", m.args.iter().map(|x| format!("{x:?}")).collect::<Vec<_>>().join(" ")));
     }
@@ -818,7 +820,9 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     }
     drop(hold);
     let limits = crate::place::limits_here(&snap, &ctx.node_id);
-    let outcome = run::execute_with(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()), dry, run_id: Some(rid), secrets: &resolved }, &limits, on_line);
+    let req = RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()), dry, run_id: Some(rid), secrets: &resolved };
+    // A seat stands until stopped, starting again after each exit; its dry run is one start, like any job's.
+    let outcome = if job.kind == crate::model::SEAT_KIND && !dry { run::execute_seat(&req, &limits, run::SEAT_BACKOFF, on_line) } else { run::execute_with(&req, &limits, on_line) };
     let outcome = match outcome {
         Ok(mut o) => {
             o.run.started_by = Some(ctx.starter.clone());
