@@ -56,6 +56,8 @@ const USAGE: &str = "usage:
                                                why any stays; --apply moves them (never deletes) and records each move
   praxis resume <id|name>                      Bobby did what a hands step asked
   praxis sync-node <node> [--target HOST] [--no-report]   push jobs placed on <node> (anywhere jobs the chooser picks it for, too), pull its results (ssh out only)
+  praxis sync-node <node> --request push|pull  one half of a pass, for a carrier that is not ssh (a chitin message): prints the bytes <node>'s node-serve reads
+  praxis sync-node <node> --answer push|pull   the other half: what that node-serve wrote, on stdin; a late or repeated answer only dedupes
   praxis node-serve                            the forced command on a node (PRAXIS_NODE, PRAXIS_NO_SECRETS)
   praxis serve-starts [--no-report]            one look: start each job signed to start on signing on this node
         (PRAXIS_NODE); run it from a launchd WatchPaths or systemd path unit on PRAXIS_CHITIN_JOBS, not a timer
@@ -786,7 +788,25 @@ fn real_main() -> Result<()> {
         "sync-node" => {
             let target = opt(&mut a, "--target")?;
             let no_report = flag(&mut a, "--no-report");
-            let node = a.first().ok_or_else(|| anyhow!("sync-node <node> [--target HOST] [--no-report]"))?.clone();
+            let request = opt(&mut a, "--request")?;
+            let answer = opt(&mut a, "--answer")?;
+            let usage = "sync-node <node> [--target HOST] [--no-report] | sync-node <node> --request push|pull | sync-node <node> --answer push|pull";
+            let node = a.first().ok_or_else(|| anyhow!(usage))?.clone();
+            if (request.is_some() && answer.is_some()) || ((request.is_some() || answer.is_some()) && target.is_some()) {
+                bail!("{usage}");
+            }
+            if let Some(half) = request.as_deref() {
+                // One half of a pass, for a carrier that is not a pipe: the bytes `node-serve` on <node> reads.
+                use std::io::Write;
+                let j = journal()?;
+                let body = match half {
+                    "push" => praxis::nodesync::push_request(&j, &node)?.body,
+                    "pull" => praxis::nodesync::pull_request(&j, &node)?,
+                    _ => bail!("{usage}"),
+                };
+                std::io::stdout().lock().write_all(&body)?;
+                return Ok(());
+            }
             let home = home()?;
             let ssh = chitin::resolve_tool("ssh", &home).ok_or_else(|| anyhow!("ssh was not found in the fixed tool dirs (set PRAXIS_SSH)"))?;
             let caller = caller_env();
@@ -799,7 +819,22 @@ fn real_main() -> Result<()> {
             env.insert("PATH".into(), praxis::env::session_path(&home));
             let t = praxis::nodesync::SshTransport { program: ssh, target: target.unwrap_or_else(|| node.clone()), env };
             let j = journal()?;
-            let rep = praxis::nodesync::sync_node(&j, &node, &t)?;
+            let rep = match answer.as_deref() {
+                None => praxis::nodesync::sync_node(&j, &node, &t)?,
+                // The other half: what `node-serve` on <node> wrote, on stdin. Finished runs are reported as in a full pass.
+                Some(half) => {
+                    use std::io::Read;
+                    let mut bytes = vec![];
+                    std::io::stdin().lock().read_to_end(&mut bytes)?;
+                    let mut rep = praxis::nodesync::SyncReport::default();
+                    match half {
+                        "push" => (rep.push_accepted, rep.push_rejected) = praxis::nodesync::take_push_answer(&node, &bytes)?,
+                        "pull" => rep.pulled = praxis::nodesync::take_pull_answer(&j, &node, &bytes)?,
+                        _ => bail!("{usage}"),
+                    }
+                    rep
+                }
+            };
             let snap = Snapshot::from_events(&j.load()?);
             for run in rep.pulled.finished_runs() {
                 let key = format!("report-{}", run.id);

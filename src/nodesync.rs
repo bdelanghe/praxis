@@ -474,27 +474,72 @@ pub fn sync_node(local: &Journal, node: &str, t: &dyn Transport) -> Result<SyncR
         bail!("node id {node:?} is not a plain name");
     }
     let mut rep = SyncReport::default();
+    let push = push_request(local, node)?;
+    rep.dispatched = push.dispatched;
+    rep.pushed_events = push.events;
+    let (accepted, rejected) = take_push_answer(node, &t.call(&push.body)?)?;
+    rep.push_accepted = accepted;
+    rep.push_rejected = rejected;
+    rep.pulled = take_pull_answer(local, node, &t.call(&pull_request(local, node)?)?)?;
+    Ok(rep)
+}
 
-    rep.dispatched = dispatch(local, node)?;
+/// The push half's request: what `node-serve` on `node` reads. Building it places on `node` the `anywhere` jobs the
+/// chooser picks it for (`dispatch`), so the claim is journaled before anything leaves.
+#[derive(Debug, Default)]
+pub struct PushRequest {
+    pub body: Vec<u8>,
+    pub events: usize,
+    pub dispatched: Vec<String>,
+}
+
+/// `sync_node`'s halves, apart, for a carrier that cannot answer in the same call (a message, not a pipe): build a
+/// request here, move its bytes to the node's `node-serve` by any means, and give what it wrote to the matching
+/// `take_*_answer`. The carrier is no more trusted than ssh is: every check stays in `accept_push` on the node and in
+/// `accept_pull` here, and a late, repeated or reordered answer only dedupes.
+pub fn push_request(local: &Journal, node: &str) -> Result<PushRequest> {
+    if !target_ok(node) {
+        bail!("node id {node:?} is not a plain name");
+    }
+    let dispatched = dispatch(local, node)?;
     let lines = push_lines(local, node)?;
-    rep.pushed_events = lines.iter().filter(|l| matches!(l, Line::Event { .. })).count();
+    let events = lines.iter().filter(|l| matches!(l, Line::Event { .. })).count();
     let mut body = format!("{}\n", serde_json::to_string(&Request::Push)?).into_bytes();
     for l in &lines {
         body.extend_from_slice(serde_json::to_string(l)?.as_bytes());
         body.push(b'\n');
     }
-    let resp = String::from_utf8_lossy(&t.call(&body)?).to_string();
+    Ok(PushRequest { body, events, dispatched })
+}
+
+/// Reads the node's answer to a push: how many events it took, and what it turned away and why.
+pub fn take_push_answer(node: &str, answer: &[u8]) -> Result<(usize, Vec<String>)> {
+    let resp = String::from_utf8_lossy(answer).to_string();
     let last = resp.lines().rev().find(|l| !l.trim().is_empty()).ok_or_else(|| anyhow!("{node} answered the push with nothing"))?;
     let v: serde_json::Value = serde_json::from_str(last).with_context(|| format!("{node} answered the push with {last:?}"))?;
     if v["ok"] != true {
         bail!("{node} refused the push: {}", v["error"]);
     }
-    rep.push_accepted = v["accepted"].as_u64().unwrap_or(0) as usize;
-    rep.push_rejected = v["rejected"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    let accepted = v["accepted"].as_u64().unwrap_or(0) as usize;
+    let rejected = v["rejected"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    Ok((accepted, rejected))
+}
 
-    let from = read_cursor(local, node);
-    let body = format!("{}\n", serde_json::to_string(&Request::Pull { from })?);
-    let resp = String::from_utf8_lossy(&t.call(body.as_bytes())?).to_string();
+/// The pull half's request: results from this journal's cursor for `node` on.
+pub fn pull_request(local: &Journal, node: &str) -> Result<Vec<u8>> {
+    if !target_ok(node) {
+        bail!("node id {node:?} is not a plain name");
+    }
+    Ok(format!("{}\n", serde_json::to_string(&Request::Pull { from: read_cursor(local, node) })?).into_bytes())
+}
+
+/// Takes the node's answer to a pull. The cursor moves only after the results are appended. An answer to an older
+/// request moves it back, and the next pull then re-offers events this journal already has, which dedupe.
+pub fn take_pull_answer(local: &Journal, node: &str, answer: &[u8]) -> Result<PullOutcome> {
+    if !target_ok(node) {
+        bail!("node id {node:?} is not a plain name");
+    }
+    let resp = String::from_utf8_lossy(answer).to_string();
     let mut lines: Vec<Line> = vec![];
     let mut next = None;
     for l in resp.lines().filter(|l| !l.trim().is_empty()) {
@@ -509,9 +554,9 @@ pub fn sync_node(local: &Journal, node: &str, t: &dyn Transport) -> Result<SyncR
         }
     }
     let next = next.ok_or_else(|| anyhow!("{node}'s pull answer had no cursor; nothing was taken"))?;
-    rep.pulled = accept_pull(local, &lines, node)?;
+    let pulled = accept_pull(local, &lines, node)?;
     write_cursor(local, node, next)?;
-    Ok(rep)
+    Ok(pulled)
 }
 
 #[cfg(test)]
@@ -566,6 +611,42 @@ mod tests {
     }
     fn local(w: &World, allow_secrets: bool, tamper: bool) -> Local {
         Local { far: Journal::open(w.orthrus.dir()).unwrap(), cfg: ServeCfg { node: "orthrus".into(), allow_secrets }, tamper }
+    }
+
+    /// What a message carrier does on the node: hand the request's bytes to `serve`, send back what it wrote.
+    fn carried(w: &World, request: &[u8]) -> Vec<u8> {
+        let mut out = vec![];
+        serve(&Journal::open(w.orthrus.dir()).unwrap(), &ServeCfg { node: "orthrus".into(), allow_secrets: true }, &mut &request[..], &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn the_halves_of_a_pass_work_apart_and_a_repeated_answer_changes_nothing() {
+        let w = world();
+        let on = queue(&w.phobos, spec("for orthrus", "echo on-orthrus", Some("orthrus"))).unwrap();
+        queue(&w.phobos, spec("stays", "echo stays", None)).unwrap();
+        let push = push_request(&w.phobos, "orthrus").unwrap();
+        assert_eq!(push.events, 2, "the job and its initial Waiting state");
+        let answer = carried(&w, &push.body);
+        assert_eq!(take_push_answer("orthrus", &answer).unwrap(), (2, vec![]));
+        assert_eq!(Snapshot::from_events(&w.orthrus.load().unwrap()).jobs.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), vec![on.id.as_str()]);
+        // the same request carried twice: the node takes nothing new
+        assert_eq!(take_push_answer("orthrus", &carried(&w, &push.body)).unwrap().0, 0);
+
+        let pull = pull_request(&w.phobos, "orthrus").unwrap();
+        let answer = carried(&w, &pull);
+        let before = w.phobos.load().unwrap().len();
+        let first = take_pull_answer(&w.phobos, "orthrus", &answer).unwrap();
+        let after = w.phobos.load().unwrap().len();
+        assert_eq!(after - before, first.added.len());
+        let again = take_pull_answer(&w.phobos, "orthrus", &answer).unwrap();
+        assert_eq!((again.added.len(), w.phobos.load().unwrap().len()), (0, after), "a repeated answer adds nothing");
+
+        // an answer that is not the node's, or a refusal, takes nothing and says so
+        assert!(take_push_answer("orthrus", b"").unwrap_err().to_string().contains("nothing"));
+        assert!(take_push_answer("orthrus", br#"{"ok":false,"error":"no"}"#).unwrap_err().to_string().contains("refused the push"));
+        assert!(take_pull_answer(&w.phobos, "orthrus", b"").unwrap_err().to_string().contains("no cursor"));
+        assert!(push_request(&w.phobos, "a b").is_err() && pull_request(&w.phobos, "a b").is_err());
     }
 
     #[test]
