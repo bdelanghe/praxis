@@ -4,9 +4,10 @@
 //! heavy work it does (`requires.work`, signed with the rest of the manifest; kind `build` counts as `build` work).
 //! - phobos, Bobby's always-on Mac, refuses build, compile, test, nix and large-clone work, runs everything at nice 10
 //!   with `-j2`-style limits in the environment, and runs one heavy job at a time.
+//! - orthrus (a Mac at home that builds natively) takes any work, one heavy job at a time.
 //! - Planar (containers) and exe.dev (remote VMs) take any work and have no limits here.
 //!
-//! The chooser places a job signed `runs_on: anywhere`: the first known node, phobos then Planar then exe.dev then
+//! The chooser places a job signed `runs_on: anywhere`: the first known node, phobos then orthrus then Planar then exe.dev then
 //! nodes of no kind, by id within a kind, that meets the job's requires and whose limits take its work. The choice is
 //! scheduling only and is not signed: Bobby signed `anywhere`, and the limits only ever tighten what runs. A job signed
 //! for one node, or for none (it stays where it was queued), is not moved; the node still enforces its own limits.
@@ -29,6 +30,7 @@ pub const WORK_KINDS: &[&str] = &["build", "compile", "test", "nix", "large-clon
 #[serde(rename_all = "lowercase")]
 pub enum NodeKind {
     Phobos,
+    Orthrus,
     Planar,
     Exe,
 }
@@ -37,6 +39,7 @@ impl NodeKind {
     pub fn parse(s: &str) -> Option<NodeKind> {
         Some(match s {
             "phobos" => NodeKind::Phobos,
+            "orthrus" => NodeKind::Orthrus,
             "planar" => NodeKind::Planar,
             "exe" | "exe.dev" => NodeKind::Exe,
             _ => return None,
@@ -45,6 +48,7 @@ impl NodeKind {
     pub fn as_str(self) -> &'static str {
         match self {
             NodeKind::Phobos => "phobos",
+            NodeKind::Orthrus => "orthrus",
             NodeKind::Planar => "planar",
             NodeKind::Exe => "exe",
         }
@@ -52,6 +56,8 @@ impl NodeKind {
     pub fn limits(self) -> Limits {
         match self {
             NodeKind::Phobos => Limits { refuses: &["build", "compile", "test", "nix", "large-clone"], nice: Some(10), jobs: Some(2), heavy_at_once: Some(1) },
+            // A Mac at home that builds natively: it takes every work kind, one heavy job at a time.
+            NodeKind::Orthrus => Limits { refuses: &[], nice: None, jobs: None, heavy_at_once: Some(1) },
             NodeKind::Planar | NodeKind::Exe => Limits::NONE,
         }
     }
@@ -270,6 +276,11 @@ mod tests {
         let env: Vec<String> = l.env().into_iter().map(|(k, v)| format!("{k}={v}")).collect();
         assert_eq!(env, ["MAKEFLAGS=-j2", "CARGO_BUILD_JOBS=2", "NIX_BUILD_CORES=2", "CMAKE_BUILD_PARALLEL_LEVEL=2"]);
         assert!(Limits::NONE.env().is_empty());
+        assert_eq!(NodeKind::parse("orthrus"), Some(NodeKind::Orthrus));
+        assert_eq!(NodeKind::Orthrus.as_str(), "orthrus");
+        assert!(NodeKind::Orthrus.limits().refuses.is_empty() && NodeKind::Orthrus.limits().heavy_at_once == Some(1), "orthrus builds, one heavy job at a time");
+        assert!(fits(&n("orthrus", Some(NodeKind::Orthrus)), &doing("a00000000001", &["nix", "build"])).is_ok());
+        assert!(NodeKind::Phobos < NodeKind::Orthrus && NodeKind::Orthrus < NodeKind::Planar, "the chooser prefers home machines: phobos, then orthrus, then Planar");
         assert_eq!(NodeKind::parse("exe.dev"), Some(NodeKind::Exe));
         assert_eq!(NodeKind::parse("laptop"), None);
     }

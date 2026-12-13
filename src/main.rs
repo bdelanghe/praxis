@@ -59,7 +59,7 @@ const USAGE: &str = "usage:
   praxis node-serve                            the forced command on a node (PRAXIS_NODE, PRAXIS_NO_SECRETS)
   praxis serve-starts [--no-report]            one look: start each job signed to start on signing on this node
         (PRAXIS_NODE); run it from a launchd WatchPaths or systemd path unit on PRAXIS_CHITIN_JOBS, not a timer
-  praxis node announce --id NAME [--kind phobos|planar|exe] [--tag T]... [--capability C]... [--gui]   record what this machine is
+  praxis node announce --id NAME [--kind phobos|orthrus|planar|exe] [--tag T]... [--capability C]... [--gui]   record what this machine is
   praxis place <id|name>                       the node the chooser picks for a job, and why (changes nothing)
   praxis node list [--json]
   praxis query <waiting|awaiting-you|sitting-steps|job-runs|recent-done|nodes|job-reports|misfits> [PARAM] [--skip N]
@@ -736,8 +736,8 @@ fn real_main() -> Result<()> {
             match a.first().map(String::as_str) {
                 Some("announce") => {
                     a.remove(0);
-                    let id = opt(&mut a, "--id")?.ok_or_else(|| anyhow!("node announce --id NAME [--kind phobos|planar|exe] [--tag T]... [--capability C]... [--gui]"))?;
-                    let kind = opt(&mut a, "--kind")?.map(|k| praxis::place::NodeKind::parse(&k).ok_or_else(|| anyhow!("unknown node kind {k}; phobos, planar or exe"))).transpose()?;
+                    let id = opt(&mut a, "--id")?.ok_or_else(|| anyhow!("node announce --id NAME [--kind phobos|orthrus|planar|exe] [--tag T]... [--capability C]... [--gui]"))?;
+                    let kind = opt(&mut a, "--kind")?.map(|k| praxis::place::NodeKind::parse(&k).ok_or_else(|| anyhow!("unknown node kind {k}; phobos, orthrus, planar or exe"))).transpose()?;
                     let tags = opts(&mut a, "--tag")?;
                     let caps = opts(&mut a, "--capability")?;
                     let gui = flag(&mut a, "--gui");
