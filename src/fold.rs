@@ -18,7 +18,9 @@ impl Page {
     pub fn first() -> Page {
         Page { skip: 0, limit: MAX_PAGE }
     }
-    fn apply<T>(self, v: Vec<T>) -> Vec<T> {
+    /// `pub(crate)` so `ops::runs` can page the combined Praxis-and-legacy run list the same way `q_runs` pages
+    /// Praxis's own.
+    pub(crate) fn apply<T>(self, v: Vec<T>) -> Vec<T> {
         v.into_iter().skip(self.skip).take(self.limit.min(MAX_PAGE)).collect()
     }
 }
@@ -69,6 +71,10 @@ pub struct RunRow {
     pub log: String,
     /// Filled by `ops::runs`: the newest line of output, or what its end says.
     pub last_line: String,
+    /// `"start-run"` for a legacy start-run.sh/job-name.sh record (`live::legacy_rows`); empty (left out of
+    /// the JSON) for a run of Praxis's own, so an old record and every existing consumer digest as before.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
 }
 
 #[derive(Default)]
@@ -308,6 +314,12 @@ impl Snapshot {
         self.run_rows().into_iter().find(|r| r.id == id)
     }
 
+    /// Every row of Praxis's own runs, newest first, with no `Page` cap: `ops::runs` merges these with the
+    /// legacy start-run.sh rows (`live::legacy_rows`) before it pages the combined list.
+    pub(crate) fn all_run_rows(&self) -> Vec<RunRow> {
+        self.run_rows()
+    }
+
     fn run_rows(&self) -> Vec<RunRow> {
         let label = |job: &str, name: &str| if name.is_empty() { job.to_string() } else { name.to_string() };
         let mut rows: Vec<RunRow> = self
@@ -329,6 +341,7 @@ impl Snapshot {
                 exit: r.exit,
                 log: String::new(),
                 last_line: String::new(),
+                source: String::new(),
             })
             .collect();
         for s in &self.starts {
@@ -348,6 +361,7 @@ impl Snapshot {
                 exit: end.and_then(|r| r.exit),
                 log: s.log.clone(),
                 last_line: String::new(),
+                source: String::new(),
             });
         }
         // Newest first; runs started in the same second keep the journal's order, newest first.

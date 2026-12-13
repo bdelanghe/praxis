@@ -300,6 +300,7 @@ mod tests {
             exit: Some(0),
             log: String::new(),
             last_line: format!("line {n} <b>"),
+            source: String::new(),
         }
     }
 

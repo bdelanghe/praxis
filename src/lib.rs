@@ -21,6 +21,8 @@
 //! - `report`: node facts and execution reports.
 //! - `place`: node kinds and their limits (phobos, Planar, exe.dev), and the chooser.
 //! - `live`: the one live-run check per name, Praxis's journal and start-run.sh's records, that both of them ask.
+//! - `policy`: read-only jobs that need no signature, and classes that say which seat may sign a routine job
+//!   for Bobby.
 //! - `ops`: the verbs (queue, run, retire, resume) over the journal.
 //! - `nodesync`: moving jobs to a node and results back over one forced ssh command.
 //! - `page`: the run list as a tailnet page (`praxis serve-runs`): the page, its JSON, WebMCP and change events.
@@ -42,6 +44,7 @@ pub mod nodesync;
 pub mod ops;
 pub mod page;
 pub mod place;
+pub mod policy;
 pub mod remote;
 pub mod report;
 pub mod run;

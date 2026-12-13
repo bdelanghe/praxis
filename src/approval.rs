@@ -205,6 +205,23 @@ pub const APPROVER: &str = "bobby";
 /// executable (Touch ID on the Mac) or a passkey. Any other value, or none, is not a person's signature.
 pub const VERIFIERS: &[&str] = &["external-signer", "webauthn"];
 
+/// What a named chitin seat's own key verifies as, when a policy class names that seat as its approver
+/// (`policy::Approver::Seats`). Never counts for a job with no class, or a class with `approver: "bobby"`.
+pub const SEAT_VERIFIER: &str = "chitin-seat-key";
+
+/// Is `intent` signed by someone who may approve this job? `seats`: the job's class's named seats, when its
+/// class says `approver: {"seats": [...]}`; None for a bobby-class job (no class, or `approver: "bobby"`) and
+/// for every caller that has not been taught about classes (`verify`, `pick`, `foreground_start_ticket`, unchanged).
+fn signer_ok(intent: &Intent, seats: Option<&[String]>) -> bool {
+    if intent.signer == APPROVER {
+        return VERIFIERS.contains(&intent.verifier.as_str());
+    }
+    match seats {
+        Some(seats) => seats.iter().any(|s| s == &intent.signer) && intent.verifier == SEAT_VERIFIER,
+        None => false,
+    }
+}
+
 /// The line key that lists one job of a batch: `praxis-batch-job: <id> sha256:<digest> <name>`.
 const BATCH_JOB: &str = "praxis-batch-job: ";
 
@@ -418,14 +435,23 @@ fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(": ")).map(str::trim)
 }
 
-/// Is `intent` a valid, unused approval for `job` right now?
+/// Is `intent` a valid, unused approval for `job` right now, as a bobby-class job (no seat ever counts)? The
+/// rule every caller had before classes existed. `verify_as` is the seat-aware form; this is `verify_as(...,
+/// None)`, kept at its own name and signature so none of its ~45 existing call sites need to change.
+pub fn verify(job: &Job, intent: &Intent, now: u64, consumed: bool) -> Result<(), Refusal> {
+    verify_as(job, intent, now, consumed, None)
+}
+
+/// As `verify`, but a signer named in `seats` (the job's class's approver seats) counts too, if signed with its
+/// own chitin seat key (`SEAT_VERIFIER`). `seats` is None for a job with no class, or a bobby-class one: then
+/// this is exactly `verify`.
 /// The text is either the job's own intent or a batch that lists it; either way its digest must match. A batch
 /// never covers a job that widens, whatever its text says: the rule is read from the job's own signed fields.
-pub fn verify(job: &Job, intent: &Intent, now: u64, consumed: bool) -> Result<(), Refusal> {
+pub fn verify_as(job: &Job, intent: &Intent, now: u64, consumed: bool, seats: Option<&[String]>) -> Result<(), Refusal> {
     if !names_job(&intent.text, &job.id) {
         return Err(Refusal::WrongJob);
     }
-    if intent.signer != APPROVER || !VERIFIERS.contains(&intent.verifier.as_str()) {
+    if !signer_ok(intent, seats) {
         return Err(Refusal::NotThePerson { signer: intent.signer.clone(), verifier: intent.verifier.clone() });
     }
     let signed = signed_digest(&intent.text, &job.id)?;
@@ -491,11 +517,17 @@ pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
     v
 }
 
-/// The approval a run would use, without using it up. Err is the newest intent's refusal.
+/// The approval a run would use, without using it up, as a bobby-class job. `pick_as(..., None)` at its own
+/// name and signature, so its existing call sites need no change.
 pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
+    pick_as(job, intents, journal, starter, now, mode, None)
+}
+
+/// As `pick`, but a signer in `seats` counts too (see `verify_as`). Err is the newest intent's refusal.
+pub fn pick_as(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode, seats: Option<&[String]>) -> Result<Intent, Refusal> {
     let mut first_err = None;
     for i in intents {
-        match verify(job, i, now, journal.is_consumed(&i.use_key(&job.id))).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
+        match verify_as(job, i, now, journal.is_consumed(&i.use_key(&job.id)), seats).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
             Ok(()) => return Ok(i.clone()),
             Err(e) => {
                 first_err.get_or_insert(e);
@@ -562,7 +594,12 @@ pub fn inputs_digest(inputs: &std::collections::BTreeMap<String, String>) -> Str
 /// records that a terminal start issued this ticket, once. Err is the refusal; the run must not detach.
 /// Only an apply runs detached (`praxis run --apply`), so the approval must cover an apply.
 pub fn foreground_start_ticket(job: &Job, inputs: &std::collections::BTreeMap<String, String>, run_id: &str, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64) -> Result<StartTicket, Refusal> {
-    let i = pick(job, intents, journal, starter, now, Mode::Apply)?;
+    foreground_start_ticket_as(job, inputs, run_id, intents, journal, starter, now, None)
+}
+
+/// As `foreground_start_ticket`, but a signer in `seats` counts too (see `verify_as`).
+pub fn foreground_start_ticket_as(job: &Job, inputs: &std::collections::BTreeMap<String, String>, run_id: &str, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, seats: Option<&[String]>) -> Result<StartTicket, Refusal> {
+    let i = pick_as(job, intents, journal, starter, now, Mode::Apply, seats)?;
     let t = StartTicket { run: run_id.into(), job: job.id.clone(), digest: job.digest(), boundary: job.manifest.boundary.as_str().into(), inputs: inputs_digest(inputs), intent: i.id, starter: starter.clone() };
     match journal.consume(&t.issued_key()) {
         Ok(true) => Ok(t),
@@ -626,6 +663,51 @@ mod tests {
             i.verifier = verifier.into();
             assert_eq!(verify(&j, &i, 1100, false), Err(Refusal::NotThePerson { signer: signer.into(), verifier: verifier.into() }), "{signer} {verifier}");
         }
+    }
+
+    #[test]
+    fn an_agent_signed_intent_on_a_bobby_class_job_is_refused_not_the_person() {
+        let j = job("0123456789ab", "t", None, false);
+        let mut agent_signed = signed(&j, "i1", 1000);
+        agent_signed.signer = "work-desktop".into();
+        agent_signed.verifier = SEAT_VERIFIER.into();
+        // A bobby-class job: no seats named (no class covers it, or its class says approver: "bobby"). The
+        // hub may have let the seat's own key sign, but the runner's own check still refuses it.
+        assert_eq!(
+            verify_as(&j, &agent_signed, 1100, false, None),
+            Err(Refusal::NotThePerson { signer: "work-desktop".into(), verifier: SEAT_VERIFIER.into() }),
+        );
+        // Naming other seats does not widen it to this one either.
+        assert_eq!(
+            verify_as(&j, &agent_signed, 1100, false, Some(&["consultant".into()])),
+            Err(Refusal::NotThePerson { signer: "work-desktop".into(), verifier: SEAT_VERIFIER.into() }),
+        );
+        // `verify` (every caller that has not been taught about classes) is exactly this, at its own name.
+        assert_eq!(verify(&j, &agent_signed, 1100, false), Err(Refusal::NotThePerson { signer: "work-desktop".into(), verifier: SEAT_VERIFIER.into() }));
+    }
+
+    #[test]
+    fn a_seat_named_by_the_jobs_class_may_sign_with_its_own_seat_key() {
+        let j = job("0123456789ab", "t", None, false);
+        let mut seat_signed = signed(&j, "i1", 1000);
+        seat_signed.signer = "work-desktop".into();
+        seat_signed.verifier = SEAT_VERIFIER.into();
+        let seats = ["work-desktop".to_string(), "consultant".to_string()];
+        assert_eq!(verify_as(&j, &seat_signed, 1100, false, Some(&seats)), Ok(()));
+        // The seat's own key only: webauthn or external-signer from a seat does not count, the way bobby's does.
+        let mut wrong_verifier = seat_signed.clone();
+        wrong_verifier.verifier = "webauthn".into();
+        assert_eq!(
+            verify_as(&j, &wrong_verifier, 1100, false, Some(&seats)),
+            Err(Refusal::NotThePerson { signer: "work-desktop".into(), verifier: "webauthn".into() }),
+        );
+        // pick_as/foreground_start_ticket_as thread the seats through too.
+        let journal = Journal::open(tempfile::tempdir().unwrap().path()).unwrap();
+        let starter = at_terminal();
+        let mut with_start = seat_signed.clone();
+        with_start.text = format!("{}\npraxis-start: {}", seat_signed.text, StartRule::for_job(&j).line());
+        assert_eq!(pick_as(&j, &[with_start.clone()], &journal, &starter, 1100, Mode::Dry, Some(&seats)).map(|i| i.id), Ok("i1".into()));
+        assert_eq!(pick_as(&j, &[with_start], &journal, &starter, 1100, Mode::Dry, None), Err(Refusal::NotThePerson { signer: "work-desktop".into(), verifier: SEAT_VERIFIER.into() }));
     }
 
     #[test]

@@ -131,6 +131,9 @@ fn ctx(inputs: BTreeMap<String, String>, report: bool, apply: bool) -> Result<Ru
     } else {
         Box::new(praxis::secrets::OpCli { home: home.clone(), vault: std::env::var("PRAXIS_OP_VAULT").unwrap_or_else(|_| "Praxis".into()), caller_env: caller_env() })
     };
+    // Classes (home renders this into the nix store); a malformed file refuses every command rather than
+    // silently running with none of it, or all of it, in force.
+    let policy = praxis::policy::Policy::load(std::env::var("PRAXIS_POLICY").ok().map(PathBuf::from).as_deref())?;
     Ok(RunCtx {
         secret_source,
         starter: praxis::approval::this_start(),
@@ -144,6 +147,7 @@ fn ctx(inputs: BTreeMap<String, String>, report: bool, apply: bool) -> Result<Ru
         report,
         apply,
         run_id: None,
+        policy,
     })
 }
 
@@ -271,6 +275,7 @@ fn show(j: &Journal, arg: &str, json: bool) -> Result<()> {
     }
     println!("{}", ops::visible(&ops::describe(&snap, &id)));
     println!("{}\n", ops::visible(&match sign_link(job) { Ok(u) => format!("sign: {u}"), Err(e) => e }));
+    println!("{}", ops::visible(&class_line(job, &snap)?));
     println!("{}", ops::review(job));
     let listing = |sha: &str| -> Result<()> {
         for (n, l) in String::from_utf8_lossy(&j.get_blob(sha)?).lines().enumerate() {
@@ -288,6 +293,28 @@ fn show(j: &Journal, arg: &str, json: bool) -> Result<()> {
         listing(sha)?;
     }
     Ok(())
+}
+
+/// The `praxis show` row saying which class would cover `job`, or why none does. No `PRAXIS_POLICY` named:
+/// says so plainly rather than silently matching nothing.
+fn class_line(job: &praxis::model::Job, snap: &Snapshot) -> Result<String> {
+    let Some(policy) = praxis::policy::Policy::load(std::env::var("PRAXIS_POLICY").ok().map(PathBuf::from).as_deref())? else {
+        return Ok("class: no PRAXIS_POLICY named; every job needs Bobby's own signature".into());
+    };
+    let now = praxis::clock::now_secs();
+    let from = snap.imports.iter().find(|si| si.job == job.id).map(|si| si.from.as_str());
+    Ok(match policy.class_for(job, from, now) {
+        Some(c) => format!("class: {} ({})", c.name, match &c.approver {
+            praxis::policy::Approver::Bobby => "bobby signs".to_string(),
+            praxis::policy::Approver::Seats(seats) => format!("{} may sign", seats.join(", ")),
+        }),
+        // class_for found no admitting class, so the first class whose job_names matches (if any) cannot
+        // admit it either — its class_admits is the same check class_for already ran and found Err for.
+        None => match policy.explain(job, from, now) {
+            Some(Err(why)) => format!("class: none ({why})"),
+            Some(Ok(_)) | None => "class: none (no class's job_names match this job's name)".into(),
+        },
+    })
 }
 
 /// Asks chitin for Bobby's apply signature on `job`, unless `skip`; one plain line on how it went.
@@ -514,7 +541,8 @@ fn real_main() -> Result<()> {
             let j = journal()?;
             let skip = opt(&mut a, "--skip")?.map(|s| s.parse::<usize>()).transpose()?.unwrap_or(0);
             let node = std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into());
-            let rows = ops::runs(&j, &node, Page { skip, limit: 100 })?;
+            let runs_dir = praxis::live::runs_dir(&home()?);
+            let rows = ops::runs(&j, &node, Page { skip, limit: 100 }, &runs_dir)?;
             if json {
                 // The same serializer as the page's GET /runs.json.
                 println!("{}", praxis::page::runs_json(&rows));
@@ -537,10 +565,11 @@ fn real_main() -> Result<()> {
             let wake = move || praxis::journal::wait_change(&changes);
             let cfg = praxis::page::Config::default();
             println!("serving the run list on http://{}/ (runs.json, events); it looks again only when the record changes", listener.local_addr()?);
+            let runs_dir = praxis::live::runs_dir(&home()?);
             // The same rows as `praxis runs` (stale runs on this node are marked first), and the whole list's size.
             let source = move |page: Page| -> Result<(Vec<praxis::fold::RunRow>, usize)> {
-                let rows = ops::runs(&j, &node, page)?;
-                Ok((rows, Snapshot::from_events(&j.load()?).run_count()))
+                let rows = ops::runs(&j, &node, page, &runs_dir)?;
+                Ok((rows, ops::run_count(&j, &runs_dir)?))
             };
             praxis::page::serve(listener, Box::new(source), Box::new(wake), cfg,Box::new(|line: &str| eprintln!("praxis serve-runs: {line}")))?;
         }
@@ -548,8 +577,9 @@ fn real_main() -> Result<()> {
             let j = journal()?;
             let key = a.first().ok_or_else(|| anyhow!("follow <run id|name>"))?.clone();
             let node = std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into());
+            let runs_dir = praxis::live::runs_dir(&home()?);
             use std::io::Write;
-            let line = ops::follow(&j, &key, &node, &mut |l| {
+            let line = ops::follow(&j, &key, &node, &runs_dir, &mut |l| {
                 let _ = writeln!(std::io::stdout().lock(), "{l}");
             })?;
             println!("{line}");
@@ -558,7 +588,8 @@ fn real_main() -> Result<()> {
             let j = journal()?;
             let key = a.first().ok_or_else(|| anyhow!("stop <run id|name>"))?.clone();
             let node = std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into());
-            println!("{}", ops::stop(&j, &key, &node, &caller_env())?);
+            let runs_dir = praxis::live::runs_dir(&home()?);
+            println!("{}", ops::stop(&j, &key, &node, &caller_env(), &runs_dir)?);
         }
         "live" => {
             // For start-run.sh, which asks before it starts: 0 and one line when live, 1 when not, 2 when praxis cannot tell.
