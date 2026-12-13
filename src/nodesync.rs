@@ -768,7 +768,7 @@ mod tests {
             std::fs::write(self.chitin(node).join(format!("{approval}.json")), v.to_string()).unwrap();
         }
         fn run_on(&self, node: &str, j: &Journal, id: &str) -> Result<crate::ops::RunResult> {
-            let ctx = crate::ops::RunCtx { home: self.t.path().to_str().unwrap().into(), caller_env: [("HOME".to_string(), self.t.path().to_str().unwrap().to_string()), ("USER".to_string(), "u".to_string())].into(), inputs: BTreeMap::new(), chitin_jobs_dir: self.chitin(node), interpreter: "/bin/sh".into(), report: false, node_id: node.into(), runs_dir: self.t.path().join("runs"), starter: crate::model::Starter { uid: crate::approval::own_uid(), terminal: Some("/dev/ttys009".into()), serve: None }, secret_source: Box::new(crate::secrets::tests::Fake(BTreeMap::new())), apply: true, run_id: None };
+            let ctx = crate::ops::RunCtx { home: self.t.path().to_str().unwrap().into(), caller_env: [("HOME".to_string(), self.t.path().to_str().unwrap().to_string()), ("USER".to_string(), "u".to_string())].into(), inputs: BTreeMap::new(), chitin_jobs_dir: self.chitin(node), interpreter: "/bin/sh".into(), report: false, node_id: node.into(), runs_dir: self.t.path().join("runs"), starter: crate::model::Starter { uid: crate::approval::own_uid(), terminal: Some("/dev/ttys009".into()), serve: None }, secret_source: Box::new(crate::secrets::tests::Fake(BTreeMap::new())), apply: true, run_id: None, policy: None };
             crate::ops::run_job(j, id, &ctx, &mut |_, _| {})
         }
     }

@@ -7,8 +7,8 @@
 //!
 //! Both sides ask this one check: the run gate (`ops::gate`) refuses on it, and start-run.sh asks
 //! `praxis live <name>` before it starts (exit 0 and one line: live; 1: not live; 2: praxis cannot tell).
-use crate::fold::Snapshot;
-use crate::model::State;
+use crate::fold::{RunRow, Snapshot};
+use crate::model::{Boundary, RunState, State};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -66,6 +66,51 @@ pub fn check(snap: &Snapshot, runs: &Path, name: &str, except: &str) -> Option<S
         return Some(format!("a run of {name} is live (praxis run {}, {}); one live run per name", s.id, if s.dry { "dry" } else { "apply" }));
     }
     runner_live(runs, name).map(|(id, pid)| format!("a run of {name} is live (start-run run {id}, pid {pid}); one live run per name"))
+}
+
+/// Legacy start-run.sh/job-name.sh records (`$RUNS_DIR/*.json`) as run rows, for `praxis runs` to list beside
+/// Praxis's own (`fold::Snapshot::all_run_rows`), marked `source: "start-run"`. A record that does not parse,
+/// or names no pid, is skipped; its state is read as `runner_live` reads it, not guessed at from other fields.
+pub fn legacy_rows(runs: &Path) -> Vec<RunRow> {
+    let Ok(rd) = std::fs::read_dir(runs) else { return vec![] };
+    let mut v: Vec<RunRow> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| {
+            let id = e.path().file_stem()?.to_string_lossy().into_owned();
+            let rec: Value = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
+            let pid = rec["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+            let running = rec["state"] == "running" && pid.is_some_and(|p| crate::run::alive(p));
+            let state = match rec["state"].as_str().unwrap_or("") {
+                _ if running => RunState::Running,
+                "running" => RunState::Stale, // recorded running, but its pid no longer runs
+                "stopped" => RunState::Stopped,
+                "killed" => RunState::Killed,
+                _ => RunState::Done, // "done", or an unrecognized value: it is not still running
+            };
+            let started_at = rec["started"].as_str().unwrap_or_default().to_string();
+            Some(RunRow {
+                name: record_name(runs, &rec),
+                id,
+                job: String::new(),
+                state,
+                dry: rec["mode"].as_str() == Some("dry"),
+                node: String::new(),
+                // start-run.sh ran directly in Bobby's own session, uncontained: the nearest boundary that names.
+                boundary: Boundary::Session,
+                owner: rec["owner"].as_str().unwrap_or_default().to_string(),
+                pid,
+                started_at,
+                ended_at: (!running).then(|| rec["last_update"].as_str().unwrap_or_default().to_string()),
+                exit: rec["exit_code"].as_i64().and_then(|x| i32::try_from(x).ok()),
+                log: rec["log"].as_str().unwrap_or_default().to_string(),
+                last_line: rec["reason"].as_str().unwrap_or_default().to_string(),
+                source: "start-run".into(),
+            })
+        })
+        .collect();
+    v.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    v
 }
 
 #[cfg(test)]
@@ -130,6 +175,30 @@ pub mod tests {
         assert_eq!(record_name(&runs, &serde_json::json!({"name": "land/home", "kind": "K"})), "land/home");
         assert_eq!(record_name(&runs, &serde_json::json!({"name": "", "kind": "K"})), "k");
         assert_eq!(record_name(&runs, &serde_json::json!({})), "?");
+        end(c);
+    }
+
+    #[test]
+    fn legacy_rows_reads_start_run_records_newest_first_and_skips_junk() {
+        let t = tempfile::tempdir().unwrap();
+        let runs = t.path().join("runs");
+        let c = waiting_child();
+        let pid = c.id();
+        record(&runs, "20261210T120000Z-land-home", serde_json::json!({"name": "land/home", "kind": "LAND-home", "pid": pid, "state": "running", "started": "2026-12-10T12:00:00Z", "owner": "seat-a", "mode": "apply", "log": "/x/log"}));
+        record(&runs, "20261209T090000Z-post-reviews", serde_json::json!({"name": "post/reviews", "kind": "POST-reviews", "pid": 999_999, "state": "done", "started": "2026-12-09T09:00:00Z", "last_update": "2026-12-09T09:05:00Z", "exit_code": 1, "reason": "script exited 1"}));
+        fs::write(runs.join("notes.txt"), "not a record").unwrap();
+        fs::write(runs.join("broken.json"), "{").unwrap();
+        let rows = legacy_rows(&runs);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.source == "start-run"));
+        assert_eq!(rows[0].id, "20261210T120000Z-land-home");
+        assert_eq!(rows[0].name, "land/home");
+        assert_eq!(rows[0].state, RunState::Running);
+        assert_eq!(rows[0].ended_at, None);
+        assert_eq!(rows[1].id, "20261209T090000Z-post-reviews");
+        assert_eq!(rows[1].state, RunState::Done);
+        assert_eq!(rows[1].exit, Some(1));
+        assert_eq!(rows[1].last_line, "script exited 1");
         end(c);
     }
 

@@ -291,6 +291,9 @@ pub struct RunCtx {
     pub run_id: Option<String>,
     /// start-run.sh's run records (crate::live::runs_dir): the gate refuses a name one of them is running.
     pub runs_dir: PathBuf,
+    /// Read-only jobs and classes (`PRAXIS_POLICY`); None where no policy file is named, so every job stays a
+    /// bobby job, exactly as before classes existed.
+    pub policy: Option<crate::policy::Policy>,
 }
 
 impl RunCtx {
@@ -472,7 +475,12 @@ pub fn run_line_of(j: &Journal, id: &str) -> Result<String> {
 /// Stops run `key` (a run id, or the newest open run of that name). Only its owner may, the seat or user that
 /// started it (`owner_of`), and only on the node it runs on. Its praxis process gets SIGTERM, kills the job's whole
 /// process group and records the run as stopped. Waits up to 10 s for that and returns the run's line.
-pub fn stop(j: &Journal, key: &str, node: &str, caller_env: &BTreeMap<String, String>) -> Result<String> {
+///
+/// `key` may also be a legacy start-run.sh run (its record id, or the name of its newest open one, from
+/// `runs_dir`): the same SIGTERM, but its state is never written here — `$RUNS_DIR` stays start-run.sh's own
+/// record, read-only, exactly as `praxis runs` already treats it; job-name.sh records its own end once the
+/// signal lands.
+pub fn stop(j: &Journal, key: &str, node: &str, caller_env: &BTreeMap<String, String>, runs_dir: &std::path::Path) -> Result<String> {
     await_registration(j, key)?;
     let snap = Snapshot::from_events(&j.load()?);
     let s = match find_start(&snap, key, true) {
@@ -480,7 +488,7 @@ pub fn stop(j: &Journal, key: &str, node: &str, caller_env: &BTreeMap<String, St
         Some(s) => bail!("run {} has already ended: {}", s.id, run_line_of(j, &s.id)?),
         None => match find_start(&snap, key, false) {
             Some(s) => bail!("run {} has already ended: {}", s.id, run_line_of(j, &s.id)?),
-            None => bail!("no run has the id or name {key:?}; see praxis runs"),
+            None => return stop_legacy(key, caller_env, runs_dir),
         },
     };
     let me = owner_of(caller_env);
@@ -514,14 +522,95 @@ pub fn stop(j: &Journal, key: &str, node: &str, caller_env: &BTreeMap<String, St
     run_line_of(j, &s.id)
 }
 
+/// `follow`'s fallback for a key no Praxis-native run has: the newest legacy record matching it by id or
+/// name, found again each pass (a name may still be running under a newer record than when this started).
+fn follow_legacy(key: &str, runs_dir: &std::path::Path, out: &mut dyn FnMut(&str)) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let find = || -> Option<crate::fold::RunRow> {
+        let rows = crate::live::legacy_rows(runs_dir);
+        rows.iter().find(|r| r.id == key).or_else(|| rows.iter().find(|r| r.name == key)).cloned()
+    };
+    let row = find().ok_or_else(|| anyhow!("no run has the id or name {key:?}; see praxis runs"))?;
+    if row.log.is_empty() {
+        out("this run has no log file (start-run.sh did not record one); praxis log shows nothing for it");
+    }
+    let (mut at, mut partial) = (0u64, String::new());
+    loop {
+        let row = find().ok_or_else(|| anyhow!("run {key:?}'s record is gone"))?;
+        let ended = row.state != crate::model::RunState::Running;
+        if !row.log.is_empty() {
+            if let Ok(mut f) = std::fs::File::open(&row.log) {
+                let mut b = vec![];
+                if f.seek(SeekFrom::Start(at)).is_ok() && f.read_to_end(&mut b).is_ok() {
+                    at += b.len() as u64;
+                    partial.push_str(&String::from_utf8_lossy(&b));
+                    while let Some(i) = partial.find('\n') {
+                        let line: String = partial.drain(..=i).collect();
+                        out(line.trim_end_matches(['\n', '\r']));
+                    }
+                }
+            }
+        }
+        if ended {
+            if !partial.is_empty() {
+                out(&partial);
+            }
+            return Ok(run_list_line(&row));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// `stop`'s fallback for a key no Praxis-native run has: the newest open legacy record matching it by id or
+/// name. Sends SIGTERM and waits for job-name.sh's own record to show it ended; never writes `$RUNS_DIR` itself.
+fn stop_legacy(key: &str, caller_env: &BTreeMap<String, String>, runs_dir: &std::path::Path) -> Result<String> {
+    let rows = crate::live::legacy_rows(runs_dir);
+    let row = rows
+        .iter()
+        .find(|r| r.id == key)
+        .or_else(|| rows.iter().find(|r| r.name == key && r.state == crate::model::RunState::Running))
+        .ok_or_else(|| anyhow!("no run has the id or name {key:?}; see praxis runs"))?;
+    if row.state != crate::model::RunState::Running {
+        bail!("run {} has already ended: {}", row.id, run_list_line(row));
+    }
+    let me = owner_of(caller_env);
+    if !row.owner.is_empty() && me != row.owner {
+        bail!("only its owner may stop run {}: {} started it, and you are {me}", row.id, row.owner);
+    }
+    let pid = row.pid.ok_or_else(|| anyhow!("run {} has no recorded pid to stop", row.id))?;
+    let id = row.id.clone();
+    if pid_alive(pid) {
+        // SAFETY: kill(2) takes plain integers and touches no memory of ours.
+        unsafe { kill(pid as i32, 15) };
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let row = crate::live::legacy_rows(runs_dir).into_iter().find(|r| r.id == id);
+        match &row {
+            Some(r) if r.state != crate::model::RunState::Running => return Ok(run_list_line(r)),
+            _ if !pid_alive(pid) => return Ok(format!("sent SIGTERM to run {id} (pid {pid}); its process ended, waiting for job-name.sh to record it")),
+            _ => {}
+        }
+        if std::time::Instant::now() > until {
+            bail!("sent SIGTERM to run {id} (pid {pid}), but it has not ended after 10 s; check: praxis runs");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// Follows run `key` (a run id, else the newest run of that name): passes each line of its log to `out` as it
 /// is written, until the run ends, then returns the run's line. A run on this node whose process is gone without
 /// an end is marked stale, so following never waits for good on a dead run.
-pub fn follow(j: &Journal, key: &str, node: &str, out: &mut dyn FnMut(&str)) -> Result<String> {
+///
+/// `key` may also be a legacy start-run.sh run (`runs_dir`): the same tail of its log, ended when its own
+/// record says so (or its pid is gone); `$RUNS_DIR` is only ever read here, never written.
+pub fn follow(j: &Journal, key: &str, node: &str, runs_dir: &std::path::Path, out: &mut dyn FnMut(&str)) -> Result<String> {
     use std::io::{Read, Seek, SeekFrom};
     await_registration(j, key)?;
     let snap = Snapshot::from_events(&j.load()?);
-    let s = find_start(&snap, key, false).cloned().ok_or_else(|| anyhow!("no run has the id or name {key:?}; see praxis runs"))?;
+    let Some(s) = find_start(&snap, key, false).cloned() else {
+        return follow_legacy(key, runs_dir, out);
+    };
     if s.log.is_empty() {
         out("this run has no log file (it ran in a terminal); praxis log shows its output");
     }
@@ -556,15 +645,30 @@ pub fn follow(j: &Journal, key: &str, node: &str, out: &mut dyn FnMut(&str)) -> 
 }
 
 /// The run list, newest first: the source of truth for a run's state. Stale runs on this node are marked first,
-/// so a run whose process is gone never shows as running.
-pub fn runs(j: &Journal, node: &str, page: crate::fold::Page) -> Result<Vec<crate::fold::RunRow>> {
+/// so a run whose process is gone never shows as running. Merges in start-run.sh's legacy records
+/// (`runs_dir`, `live::legacy_rows`, marked `source: "start-run"`) until the runner is retired.
+pub fn runs(j: &Journal, node: &str, page: crate::fold::Page, runs_dir: &std::path::Path) -> Result<Vec<crate::fold::RunRow>> {
     mark_stale(j, node)?;
     let snap = Snapshot::from_events(&j.load()?);
-    let mut rows = snap.q_runs(page);
+    let mut all = snap.all_run_rows();
+    all.extend(crate::live::legacy_rows(runs_dir));
+    all.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    let mut rows = page.apply(all);
     for r in &mut rows {
-        r.last_line = last_line(j, &snap, r);
+        if r.source.is_empty() {
+            r.last_line = last_line(j, &snap, r);
+        } else if r.state == crate::model::RunState::Running {
+            let newest = |text: &str| text.lines().rev().map(str::trim_end).find(|l| !l.is_empty()).map(String::from);
+            r.last_line = tail_of(&r.log).and_then(|t| newest(&t)).unwrap_or_else(|| "no output yet".into());
+        }
     }
     Ok(rows)
+}
+
+/// How many rows `runs` would page over: Praxis's own plus the legacy ones at `runs_dir`.
+pub fn run_count(j: &Journal, runs_dir: &std::path::Path) -> Result<usize> {
+    let snap = Snapshot::from_events(&j.load()?);
+    Ok(snap.run_count() + crate::live::legacy_rows(runs_dir).len())
 }
 
 /// `"\n  now: <its praxis runs line>"` for job `job`'s live run (its newest start without an end), else "". A refusal
@@ -710,8 +814,37 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
     }
     let intents = approval::find_intents(&ctx.chitin_jobs_dir, id);
     let now = clock::now_secs();
-    let intent = approval::pick(&job, &intents, j, &ctx.starter, now, mode).map_err(|e: Refusal| anyhow!("{e}"))?;
+    let seats = class_seats(ctx, snap, &job, now);
+    let intent = approval::pick_as(&job, &intents, j, &ctx.starter, now, mode, seats.as_deref()).map_err(|e: Refusal| anyhow!("{e}"))?;
     Ok((job, intent))
+}
+
+/// The class covering `job` now, by its policy (`ctx.policy`) and its imported script's recorded path
+/// (`ScriptImport.from`). None for a job with no class: no policy file, no class named it, or it has no
+/// recorded import path to check a class's `source_dir` against.
+fn job_class<'a>(ctx: &'a RunCtx, snap: &Snapshot, job: &Job, now: u64) -> Option<&'a crate::policy::Class> {
+    let policy = ctx.policy.as_ref()?;
+    let from = snap.imports.iter().find(|si| si.job == job.id).map(|si| si.from.as_str());
+    policy.class_for(job, from, now)
+}
+
+/// The seats that may sign for `job` in Bobby's place, from its class (`policy::Approver::Seats`). None for a
+/// bobby-class job: no class covers it, or its class's approver is `"bobby"` (today's rule, unchanged).
+fn class_seats(ctx: &RunCtx, snap: &Snapshot, job: &Job, now: u64) -> Option<Vec<String>> {
+    match &job_class(ctx, snap, job, now)?.approver {
+        crate::policy::Approver::Seats(seats) => Some(seats.clone()),
+        crate::policy::Approver::Bobby => None,
+    }
+}
+
+/// How this approval is recorded on the run: `class:<name>/<signer>` when a class covers the job (its approver
+/// named the seat that signed, or named Bobby himself under that class), else the approval's own id, as before
+/// classes existed.
+fn recorded_approval(ctx: &RunCtx, snap: &Snapshot, job: &Job, intent: &approval::Intent, now: u64) -> String {
+    match job_class(ctx, snap, job, now) {
+        Some(class) => format!("class:{}/{}", class.name, intent.signer),
+        None => intent.id.clone(),
+    }
 }
 
 /// A job placed on a node runs only there (`anywhere` runs wherever it is; None never leaves its node).
@@ -801,11 +934,12 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
         Ok(x) => x,
         Err(e) => return refuse(e),
     };
+    let recorded = recorded_approval(ctx, &snap, &job, &intent, clock::now_secs());
     if !dry {
         if !j.consume(&intent.use_key(id))? {
             return refuse(anyhow!("{}", Refusal::Replay));
         }
-        j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: intent.id.clone(), job: id.into() })?;
+        j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: recorded.clone(), job: id.into() })?;
     }
     // Registered as it starts, before the job is set Running: what, who, where, and the process and log to look at.
     // A crash after this leaves an open start that `mark_stale` ends (and frees the job); a crash before the job is
@@ -820,7 +954,7 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     }
     drop(hold);
     let limits = crate::place::limits_here(&snap, &ctx.node_id);
-    let req = RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(intent.id.clone()), dry, run_id: Some(rid), secrets: &resolved };
+    let req = RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: Some(recorded.clone()), dry, run_id: Some(rid), secrets: &resolved };
     // A seat stands until stopped, starting again after each exit; its dry run is one start, like any job's.
     let outcome = if job.kind == crate::model::SEAT_KIND && !dry { run::execute_seat(&req, &limits, run::SEAT_BACKOFF, on_line) } else { run::execute_with(&req, &limits, on_line) };
     let outcome = match outcome {
@@ -925,7 +1059,8 @@ pub fn resume(j: &Journal, id: &str, ctx: &RunCtx) -> Result<()> {
     if !j.consume(&intent.use_key(id))? {
         bail!("{}", Refusal::Replay);
     }
-    j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: intent.id.clone(), job: id.into() })?;
+    let recorded = recorded_approval(ctx, &snap, &job, &intent, clock::now_secs());
+    j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: recorded, job: id.into() })?;
     set(j, id, State::Done, "bobby", "hands done")?;
     advance_sitting(j, &job)
 }
@@ -953,7 +1088,7 @@ mod tests {
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
         let chitin = t.path().join("chitin-jobs");
         fs::create_dir_all(&chitin).unwrap();
-        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), starter: Starter { uid: approval::own_uid(), terminal: Some("/dev/ttys009".into()), serve: None }, secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())), apply: true, run_id: None, runs_dir: t.path().join("runs") };
+        let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), starter: Starter { uid: approval::own_uid(), terminal: Some("/dev/ttys009".into()), serve: None }, secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())), apply: true, run_id: None, runs_dir: t.path().join("runs"), policy: None };
         let j = Journal::open(t.path().join("praxis")).unwrap();
         World { bin: bin.to_string_lossy().into(), _t: t, j, ctx, chitin }
     }
@@ -970,6 +1105,12 @@ mod tests {
     /// What chitin keeps after Bobby signs the queued intent.
     fn sign(w: &World, job: &Job, id: &str) {
         let v = serde_json::json!({"id": id, "as":"bobby", "to": job.asker, "text": approval::intent_text(job), "signed": {"at": clock::iso(clock::now_secs()), "verifier": "external-signer"}, "delivery": {"outcome":"written"}, "closed": null});
+        fs::write(w.chitin.join(format!("{id}.json")), v.to_string()).unwrap();
+    }
+
+    /// As `sign`, but as a named seat with its own seat key, the way a class's seats approver counts.
+    fn sign_as(w: &World, job: &Job, id: &str, seat: &str) {
+        let v = serde_json::json!({"id": id, "as": seat, "to": job.asker, "text": approval::intent_text(job), "signed": {"at": clock::iso(clock::now_secs()), "verifier": approval::SEAT_VERIFIER}, "delivery": {"outcome":"written"}, "closed": null});
         fs::write(w.chitin.join(format!("{id}.json")), v.to_string()).unwrap();
     }
 
@@ -1614,7 +1755,7 @@ mod tests {
         let live = RunStart { id: "bbbbbbbbbbbb".into(), job: b.id.clone(), name: b.name.clone(), command: "praxis run x --apply".into(), owner: "seat-a".into(), dry: false, node: "test-node".into(), boundary: Boundary::Session, pid: std::process::id(), log: log.to_string_lossy().into(), started_at: clock::now_iso() };
         w.j.append(&Event::RunStarted { at: clock::now_iso(), start: live }).unwrap();
 
-        let rows = runs(&w.j, "test-node", crate::fold::Page::first()).unwrap();
+        let rows = runs(&w.j, "test-node", crate::fold::Page::first(), &w._t.path().join("runs")).unwrap();
         let lines: Vec<String> = rows.iter().map(run_list_line).collect();
         assert_eq!(lines.len(), 4, "{lines:#?}");
         assert_eq!(lines[0], format!("{}: running, apply, on test-node (session), run bbbbbbbbbbbb; last line: step 2", b.name));
@@ -1858,5 +1999,50 @@ mod tests {
         s.asker = "seat a (x)".into();
         assert!(queue(&w.j, s).is_err(), "an asker is a seat name, not free text");
         assert!(Snapshot::from_events(&w.j.load().unwrap()).jobs.is_empty());
+    }
+
+    /// End to end through `gate`/`run_job`, not just the approval unit tests: a class's named seat may sign
+    /// its own job (recorded as `class:<name>/<signer>`), and the very same seat's key is refused
+    /// `NOT-THE-PERSON` on a job no class covers (a bobby-class job by default).
+    #[test]
+    fn a_seats_class_lets_its_seat_approve_its_own_job_and_refuses_the_same_seat_on_a_bobby_class_job() {
+        let mut w = world();
+        let dir = w._t.path().join("fleet-decisions");
+        fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("land-x.sh");
+        fs::write(&script_path, "#!/bin/sh\necho landed\n").unwrap();
+
+        let mut s = spec(&w, "land it", "echo landed");
+        s.name = "land/x".into();
+        let covered = queue(&w.j, s).unwrap();
+        w.j.append(&Event::ScriptImported {
+            at: clock::now_iso(),
+            import: crate::model::ScriptImport { job: covered.id.clone(), from: script_path.to_str().unwrap().into(), script_sha256: covered.script_sha256.clone().unwrap() },
+        })
+        .unwrap();
+
+        let outside = queue(&w.j, spec(&w, "unrelated", "echo hi")).unwrap();
+
+        let now = clock::now_secs();
+        let policy = format!(
+            r#"{{"classes":[{{"name":"land","job_names":["land/*"],"source_dir":{:?},"approver":{{"seats":["work-desktop"]}},"allow":["uncontained"],"max_timeout_secs":1800,"expires":{:?}}}]}}"#,
+            dir.to_str().unwrap(),
+            clock::iso(now + 7 * 86_400),
+        );
+        w.ctx.policy = Some(crate::policy::Policy::parse(policy.as_bytes(), now).unwrap());
+
+        // The seat its class names may sign for the covered job, and the run is recorded under the class.
+        sign_as(&w, &covered, "aabbccddeeff", "work-desktop");
+        let r = run_job(&w.j, &covered.id, &w.ctx, &mut |_, _| {}).unwrap();
+        assert!(r.run.succeeded(), "{}", r.run.summary);
+        assert_eq!(r.run.approval.as_deref(), Some("class:land/work-desktop"));
+
+        // The same seat's key, on a job no class covers, is refused: naming a seat in one class never
+        // widens who may sign for an unrelated, bobby-class job.
+        sign_as(&w, &outside, "bbccddeeffaa", "work-desktop");
+        let err = run_job(&w.j, &outside.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(err.starts_with("NOT-THE-PERSON"), "{err}");
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert!(snap.q_job_runs(&outside.id, crate::fold::Page::first())[0].summary.starts_with("refused: NOT-THE-PERSON"));
     }
 }
