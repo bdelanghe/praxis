@@ -175,11 +175,23 @@ fn lower_priority(n: i32) -> std::io::Result<()> {
 /// SIGKILL to the job's whole process group (the child leads it; see `process_group(0)` in `execute`).
 fn kill_group(pid: u32) {
     const SIGKILL: i32 = 9;
+    signal_group(pid, SIGKILL);
+}
+
+/// A signal to the job's whole process group.
+fn signal_group(pid: u32, sig: i32) {
     // SAFETY: kill(2) takes plain integers and touches no memory of ours.
     unsafe {
-        kill(-(pid as i32), SIGKILL);
+        kill(-(pid as i32), sig);
     }
 }
+
+/// How long a seat waits after it exits before praxis starts it again.
+pub const SEAT_BACKOFF: Duration = Duration::from_secs(30);
+/// How long a seat has to end after SIGTERM before its group is killed. Under the 10 s `praxis stop` waits.
+const SEAT_STOP_GRACE: Duration = Duration::from_secs(5);
+/// How many earlier starts a seat's last log names.
+const SEAT_HISTORY: usize = 20;
 
 /// Whether a process with this pid exists and we may signal it: kill(pid, 0), what `kill -0` asks in job-name.sh.
 pub fn alive(pid: u32) -> bool {
@@ -449,7 +461,10 @@ pub fn execute_with(req: &RunRequest, limits: &crate::place::Limits, on_line: &m
     }
     drop(tx);
 
-    let deadline = Duration::from_secs(m.timeout_secs);
+    // A seat (timeout_secs 0) has no deadline, and a stop asks it to end (SIGTERM) before its group is killed.
+    let deadline = (m.timeout_secs > 0).then(|| Duration::from_secs(m.timeout_secs));
+    let seat = job.kind == crate::model::SEAT_KIND;
+    let mut termed_at: Option<Instant> = None;
     let mut timed_out = false;
     let mut interrupted: Option<i32> = None;
     let mut status = None;
@@ -506,7 +521,12 @@ pub fn execute_with(req: &RunRequest, limits: &crate::place::Limits, on_line: &m
             if interrupted.is_none() {
                 if let Some(s) = watch.stop_signal() {
                     interrupted = Some(s);
-                    kill_group(child.id());
+                    if seat {
+                        signal_group(child.id(), 15);
+                        termed_at = Some(Instant::now());
+                    } else {
+                        kill_group(child.id());
+                    }
                 }
             }
             status = child.try_wait()?;
@@ -514,7 +534,11 @@ pub fn execute_with(req: &RunRequest, limits: &crate::place::Limits, on_line: &m
                 exited_at = Some(Instant::now());
                 watch.reaped();
             } else {
-                if started.elapsed() > deadline && !timed_out {
+                if termed_at.map_or(false, |t| t.elapsed() > SEAT_STOP_GRACE) {
+                    termed_at = None;
+                    kill_group(child.id());
+                }
+                if deadline.map_or(false, |d| started.elapsed() > d) && !timed_out {
                     timed_out = true;
                     kill_group(child.id());
                 }
@@ -566,7 +590,10 @@ pub fn execute_with(req: &RunRequest, limits: &crate::place::Limits, on_line: &m
     let (exit, signal) = (status.code(), status.signal());
     let nothing = if lines == 0 { " (no output at all)".to_string() } else if log_full { format!(" ({left_out} lines left out of the middle of the log)") } else { String::new() };
     let nothing = format!("{nothing}{}", quiet.note());
-    let summary = if let Some(s) = interrupted {
+    let summary = if let (Some(s), true) = (interrupted, seat) {
+        let how = if signal == Some(9) { "it did not end within 5 s and was killed" } else { "it ended" };
+        format!("interrupted: praxis got {} and sent the seat SIGTERM; {how}; {lines} lines of output{nothing}", signal_name(s))
+    } else if let Some(s) = interrupted {
         format!("interrupted: praxis got {} and killed the job; {lines} lines of output{nothing}", signal_name(s))
     } else if timed_out {
         format!("timed out after {}s and was killed; {lines} lines of output{nothing}", m.timeout_secs)
@@ -578,6 +605,56 @@ pub fn execute_with(req: &RunRequest, limits: &crate::place::Limits, on_line: &m
         format!("exit {}; {lines} lines of output{nothing}", exit.unwrap_or(-1))
     };
     Ok(Outcome { run: Run { id: rid, job: job.id.clone(), name: job.name.clone(), started_at, ended_at: clock::now_iso(), exit, signal, spawn_error: None, boundary_used: m.boundary, env_digest: digest, output_digest: sha256_hex(&log), output_bytes: log.len() as u64, approval: req.approval.clone(), summary, dry: req.dry, started_by: None }, log, report: run_report })
+}
+
+/// A seat: runs the job, and each time it exits starts it again after `backoff`, until praxis gets a stop signal
+/// (`praxis stop`, or SIGTERM from whatever supervises praxis). One signature covers the whole stand: the restarts
+/// are inside this one run. The returned outcome is the last start's, its log headed by a note of the earlier starts,
+/// and its summary says how many starts there were. Each exit and restart is also said through `on_line`.
+pub fn execute_seat(req: &RunRequest, limits: &crate::place::Limits, backoff: Duration, on_line: &mut dyn FnMut(&str, &str)) -> Result<Outcome> {
+    // Held across the starts, so a stop signal between two starts is kept and seen.
+    let outer = Watch::start();
+    let started_at = clock::now_iso();
+    let mut earlier: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut starts = 0u64;
+    loop {
+        starts += 1;
+        let out = execute_with(req, limits, on_line)?;
+        if let Some(s) = outer.stop_signal() {
+            return Ok(seat_outcome(out, started_at, starts, earlier, s, "while it ran"));
+        }
+        let note = format!("[praxis: seat exited ({}); starts again in {} s]", out.run.summary, backoff.as_secs());
+        on_line("err", &note);
+        earlier.push_back(format!("{}: {}", out.run.ended_at, out.run.summary));
+        if earlier.len() > SEAT_HISTORY {
+            earlier.pop_front();
+        }
+        let until = Instant::now() + backoff;
+        while Instant::now() < until && outer.stop_signal().is_none() {
+            std::thread::sleep(Duration::from_millis(50).min(until.saturating_duration_since(Instant::now())));
+        }
+        if let Some(s) = outer.stop_signal() {
+            earlier.pop_back();
+            return Ok(seat_outcome(out, started_at, starts, earlier, s, "between starts"));
+        }
+    }
+}
+
+/// The seat's outcome: the last start's run and log, the log headed by the earlier starts, the summary by the count.
+/// It starts `interrupted:`, so the run reads as stopped (`Run::end_state`).
+fn seat_outcome(mut out: Outcome, started_at: String, starts: u64, earlier: std::collections::VecDeque<String>, sig: i32, when: &str) -> Outcome {
+    let mut log = vec![];
+    if !earlier.is_empty() {
+        log.extend(log_line("err", &format!("[praxis: seat start {starts}; the last {} starts before it: {}]", earlier.len(), Vec::from(earlier).join(" | "))));
+    }
+    log.extend(std::mem::take(&mut out.log));
+    let last = out.run.summary.strip_prefix("interrupted: ").unwrap_or(&out.run.summary).to_string();
+    out.run.summary = format!("interrupted: the seat stood for {starts} start{} until praxis got {} {when}; last start: {last}", if starts == 1 { "" } else { "s" }, signal_name(sig));
+    out.run.started_at = started_at;
+    out.run.output_digest = sha256_hex(&log);
+    out.run.output_bytes = log.len() as u64;
+    out.log = log;
+    out
 }
 
 #[cfg(test)]
@@ -1049,6 +1126,101 @@ mod tests {
         std::thread::sleep(Duration::from_secs(4));
         for (_, name, d, _) in &runs {
             assert!(!d.path().join("late").exists(), "after {name} the job's subshell kept running and did its work");
+        }
+    }
+
+    const SEAT_DIR: &str = "PRAXIS_TEST_SEAT_DIR";
+
+    /// Not a test by itself: `a_seat_starts_again_after_each_exit_and_a_stop_ends_it` runs it in a child process
+    /// and signals that process. The seat exits twice, then stands; with `ignore` in the dir it ignores SIGTERM.
+    #[test]
+    #[ignore = "run by a_seat_starts_again_after_each_exit_and_a_stop_ends_it in a child process"]
+    fn seat_helper() {
+        let Ok(dir) = std::env::var(SEAT_DIR) else { return };
+        let on_term = if Path::new(&dir).join("ignore").exists() { "trap '' TERM" } else { "trap 'echo termed > \"$HOME/termed\"; exit 0' TERM" };
+        let script = format!("echo start >> \"$HOME/starts\"; n=0; while read l; do n=$((n+1)); done < \"$HOME/starts\"; [ $n -ge 3 ] || exit 1; {on_term}; echo up > \"$HOME/up\"; while :; do sleep 0.1; done");
+        let (t, mut job, bytes, mut caller) = setup(&script, &[("sleep", real_sleep().as_str())]);
+        job.kind = crate::model::SEAT_KIND.into();
+        job.manifest.timeout_secs = 0;
+        caller.insert("HOME".into(), dir.clone());
+        let work = t.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let mut said = vec![];
+        let req = RunRequest { job: &job, script: &bytes, caller_env: &caller, inputs: &BTreeMap::new(), work_dir: &work, interpreter: "/bin/sh", approval: None, dry: false, run_id: None, secrets: &BTreeMap::new() };
+        let o = execute_seat(&req, &crate::place::Limits::NONE, Duration::from_millis(100), &mut |_, l| said.push(l.to_string())).unwrap();
+        fs::write(Path::new(&dir).join("summary"), &o.run.summary).unwrap();
+        fs::write(Path::new(&dir).join("said"), said.join("\n")).unwrap();
+        fs::write(Path::new(&dir).join("log"), &o.log).unwrap();
+    }
+
+    #[test]
+    fn a_seat_starts_again_after_each_exit_and_a_stop_ends_it() {
+        // In a child copy of this binary, as for the stop-signal test: the handlers are process-wide.
+        let me = std::env::current_exe().unwrap();
+        let mut runs = vec![];
+        for ignore in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            if ignore {
+                fs::write(d.path().join("ignore"), "").unwrap();
+            }
+            let out = fs::File::create(d.path().join("out")).unwrap();
+            let mut cmd = Command::new(&me);
+            cmd.args(["run::tests::seat_helper", "--exact", "--ignored", "--nocapture", "--test-threads=1"]).env(SEAT_DIR, d.path()).stdout(out.try_clone().unwrap()).stderr(out);
+            // SAFETY: signal(2) is async-signal-safe and allocates nothing.
+            unsafe {
+                cmd.pre_exec(|| {
+                    for (s, _) in STOP_SIGNALS {
+                        signal(s, 0);
+                    }
+                    Ok(())
+                });
+            }
+            runs.push((ignore, d, cmd.spawn().unwrap()));
+        }
+        for (_, d, c) in &mut runs {
+            let until = Instant::now() + Duration::from_secs(30);
+            while !d.path().join("up").exists() {
+                if Instant::now() > until {
+                    c.kill().ok();
+                    panic!("the seat never stood: {}", fs::read_to_string(d.path().join("out")).unwrap_or_default());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Up and past any deadline a zero timeout could mean: it has no deadline.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(c.try_wait().unwrap().is_none(), "the seat ended on its own");
+            // SAFETY: kill(2) on the pid of our own unreaped child.
+            assert_eq!(unsafe { kill(c.id() as i32, 15) }, 0);
+        }
+        for (ignore, d, c) in &mut runs {
+            let until = Instant::now() + Duration::from_secs(20);
+            let status = loop {
+                if let Some(s) = c.try_wait().unwrap() {
+                    break s;
+                }
+                if Instant::now() > until {
+                    c.kill().ok();
+                    panic!("praxis did not end the seat");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let out = fs::read_to_string(d.path().join("out")).unwrap_or_default();
+            assert!(status.success(), "praxis died instead of ending the seat ({status:?}): {out}");
+            assert_eq!(fs::read_to_string(d.path().join("starts")).unwrap().lines().count(), 3, "two exits, two starts again");
+            let summary = fs::read_to_string(d.path().join("summary")).unwrap();
+            assert!(summary.starts_with("interrupted: the seat stood for 3 starts until praxis got SIGTERM while it ran; last start: praxis got SIGTERM and sent the seat SIGTERM;"), "{summary}");
+            let said = fs::read_to_string(d.path().join("said")).unwrap();
+            assert_eq!(said.matches("[praxis: seat exited (exit 1;").count(), 2, "{said}");
+            assert!(said.contains("starts again in 0 s]"), "{said}");
+            let log = fs::read_to_string(d.path().join("log")).unwrap();
+            assert!(log.contains("seat start 3; the last 2 starts before it:"), "{log}");
+            if *ignore {
+                assert!(summary.contains("it did not end within 5 s and was killed"), "{summary}");
+                assert!(!d.path().join("termed").exists());
+            } else {
+                assert!(summary.contains("; it ended;"), "{summary}");
+                assert!(d.path().join("termed").exists(), "the seat was asked to end, not killed");
+            }
         }
     }
 

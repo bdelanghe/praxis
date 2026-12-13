@@ -26,6 +26,8 @@ pub enum Widening {
     LooserThanKind { kind: String, boundary: Boundary, default: Boundary },
     /// A writable mount that reaches hooks or settings (Claude's, git's, sudoers): the enforcement itself.
     Hooks(String),
+    /// Kind `seat`: no deadline; it stands until stopped and praxis starts it again after each exit.
+    Seat,
 }
 
 impl fmt::Display for Widening {
@@ -40,6 +42,7 @@ impl fmt::Display for Widening {
             Widening::Unenforced(b) => write!(f, "its boundary is {}: it runs elsewhere, where its network and mounts are not enforced", b.as_str()),
             Widening::LooserThanKind { kind, boundary, default } => write!(f, "the sandbox is looser than its kind's: {kind} runs at {} and this job at {}", default.as_str(), boundary.as_str()),
             Widening::Hooks(p) => write!(f, "may change enforcement hooks or settings: writes {p}"),
+            Widening::Seat => write!(f, "it is a seat: no deadline, it runs until stopped and starts again after each exit"),
         }
     }
 }
@@ -75,6 +78,9 @@ fn reaches_hooks(path: &str) -> bool {
 pub fn widenings(job: &Job) -> Vec<Widening> {
     let m = &job.manifest;
     let mut v = vec![];
+    if job.kind == crate::model::SEAT_KIND {
+        v.push(Widening::Seat);
+    }
     if m.agent {
         v.push(Widening::Agent);
     }
@@ -121,6 +127,15 @@ mod tests {
         let mut j = job("0123456789ab", "t", None, false);
         j.manifest.boundary = Boundary::Sandbox;
         j
+    }
+
+    #[test]
+    fn a_seat_is_a_widening_even_in_the_sandbox() {
+        let mut j = sandboxed();
+        j.kind = crate::model::SEAT_KIND.into();
+        j.manifest.timeout_secs = 0;
+        assert_eq!(widenings(&j), vec![Widening::Seat], "no deadline is signed alone, never batched");
+        assert!(reasons(&widenings(&j)).contains("runs until stopped"));
     }
 
     #[test]
