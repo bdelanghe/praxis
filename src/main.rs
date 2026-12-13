@@ -58,6 +58,8 @@ const USAGE: &str = "usage:
   praxis sync-node <node> [--target HOST] [--no-report]   push jobs placed on <node> (anywhere jobs the chooser picks it for, too), pull its results (ssh out only)
   praxis sync-node <node> --request push|pull  one half of a pass, for a carrier that is not ssh (a chitin message): prints the bytes <node>'s node-serve reads
   praxis sync-node <node> --answer push|pull   the other half: what that node-serve wrote, on stdin; a late or repeated answer only dedupes
+  praxis sync-node <node> --say push|pull --to <seat> [--as <seat>]   the request half as one chitin say to the node's runner seat
+  praxis sync-node <node> --answer push|pull --msg <id>   the answer from the blob that say's done ack names, instead of stdin
   praxis node-serve                            the forced command on a node (PRAXIS_NODE, PRAXIS_NO_SECRETS)
   praxis serve-starts [--no-report]            one look: start each job signed to start on signing on this node
         (PRAXIS_NODE); run it from a launchd WatchPaths or systemd path unit on PRAXIS_CHITIN_JOBS, not a timer
@@ -821,10 +823,28 @@ fn real_main() -> Result<()> {
             let no_report = flag(&mut a, "--no-report");
             let request = opt(&mut a, "--request")?;
             let answer = opt(&mut a, "--answer")?;
-            let usage = "sync-node <node> [--target HOST] [--no-report] | sync-node <node> --request push|pull | sync-node <node> --answer push|pull";
+            let say = opt(&mut a, "--say")?;
+            let to = opt(&mut a, "--to")?;
+            let seat = opt(&mut a, "--as")?;
+            let msg = opt(&mut a, "--msg")?;
+            let usage = "sync-node <node> [--target HOST] [--no-report] | sync-node <node> --request push|pull | sync-node <node> --answer push|pull [--msg ID] | sync-node <node> --say push|pull --to SEAT [--as SEAT]";
             let node = a.first().ok_or_else(|| anyhow!(usage))?.clone();
-            if (request.is_some() && answer.is_some()) || ((request.is_some() || answer.is_some()) && target.is_some()) {
+            let halves = [&request, &answer, &say].iter().filter(|h| h.is_some()).count();
+            if halves > 1 || (halves == 1 && target.is_some()) || (say.is_some() != to.is_some()) || (msg.is_some() && answer.is_none()) || (seat.is_some() && say.is_none()) {
                 bail!("{usage}");
+            }
+            if let (Some(half), Some(to)) = (say.as_deref(), to.as_deref()) {
+                // The request half carried by chitin: one say to the node's runner seat. Prints chitin's own line, which names
+                // the message; `--answer <half> --msg <that id>` takes the runner's answer once it has acked done.
+                let j = journal()?;
+                let body = match half {
+                    "push" => praxis::nodesync::push_request(&j, &node)?.body,
+                    "pull" => praxis::nodesync::pull_request(&j, &node)?,
+                    _ => bail!("{usage}"),
+                };
+                let seat = seat.as_deref().or(chitin::REPORT_SEAT).ok_or_else(|| anyhow!("no seat to say as; pass --as"))?;
+                println!("{}", chitin::say_node(&home()?, seat, to, &node, half, &body)?);
+                return Ok(());
             }
             if let Some(half) = request.as_deref() {
                 // One half of a pass, for a carrier that is not a pipe: the bytes `node-serve` on <node> reads.
@@ -856,7 +876,13 @@ fn real_main() -> Result<()> {
                 Some(half) => {
                     use std::io::Read;
                     let mut bytes = vec![];
-                    std::io::stdin().lock().read_to_end(&mut bytes)?;
+                    match msg.as_deref() {
+                        // The runner's whole answer is the blob its done ack names; a reply say may have been cut.
+                        Some(id) => bytes = chitin::node_answer(&home, id)?,
+                        None => {
+                            std::io::stdin().lock().read_to_end(&mut bytes)?;
+                        }
+                    }
                     let mut rep = praxis::nodesync::SyncReport::default();
                     match half {
                         "push" => (rep.push_accepted, rep.push_rejected) = praxis::nodesync::take_push_answer(&node, &bytes)?,

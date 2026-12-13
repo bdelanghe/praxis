@@ -112,6 +112,51 @@ fn run_chitin(home: &str, argv: &[String], env: &[(String, String)]) -> Result<S
     Ok(so)
 }
 
+/// One half of a node sync pass as a say to the node's runner seat: the text is exactly what `praxis node-serve` reads, and the
+/// meta names the half, the node and the sha256 of the text, so the runner can refuse a text that changed on the way.
+/// `chitin say --as <seat> --meta op=<half> --meta node=<node> --meta digest=sha256:<hex> <runner> <text>`
+pub fn node_say_argv(seat: &str, runner: &str, node: &str, half: &str, body: &[u8]) -> Result<Vec<String>> {
+    let text = std::str::from_utf8(body).map_err(|_| anyhow!("the {half} request for {node} is not text; chitin carries text only"))?;
+    let meta = [format!("op={half}"), format!("node={node}"), format!("digest=sha256:{}", crate::digest::sha256_hex(body))];
+    let mut v: Vec<String> = vec!["say".into(), "--as".into(), seat.into()];
+    for m in meta {
+        v.push("--meta".into());
+        v.push(m);
+    }
+    v.push(runner.into());
+    v.push(text.into());
+    Ok(v)
+}
+
+/// The blob a runner named when it acked a say done, from the state lines of `chitin msg <id> --json`. A declined say is an
+/// error carrying the runner's reason; a say not yet done is an error too, so nothing is ever taken from half an answer.
+pub fn done_ref(states: &str) -> Result<String> {
+    let mut found = None;
+    for line in states.lines().filter(|l| !l.trim().is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| anyhow!("unreadable state line from chitin: {e}"))?;
+        match v["state"].as_str() {
+            Some("declined") => bail!("the runner declined: {}", v["why"].as_str().unwrap_or("no reason given")),
+            Some("done") => found = Some(v["ref"].as_str().or(v["artifact"].as_str()).map(str::to_string)),
+            _ => {}
+        }
+    }
+    match found {
+        Some(Some(r)) => Ok(r),
+        Some(None) => bail!("the runner acked done without naming a blob"),
+        None => bail!("the runner has not acked done yet"),
+    }
+}
+
+pub fn say_node(home: &str, seat: &str, runner: &str, node: &str, half: &str, body: &[u8]) -> Result<String> {
+    run_chitin(home, &node_say_argv(seat, runner, node, half, body)?, &[])
+}
+
+/// What `node-serve` wrote for the say `msg_id`: the blob its runner's done ack names.
+pub fn node_answer(home: &str, msg_id: &str) -> Result<Vec<u8>> {
+    let r = done_ref(&run_chitin(home, &["msg".into(), msg_id.into(), "--json".into()], &[])?)?;
+    Ok(run_chitin(home, &["blob".into(), "show".into(), r], &[])?.into_bytes())
+}
+
 pub fn queue_intent(home: &str, job: &Job, mode: Mode) -> Result<String> {
     run_chitin(home, &queue_argv(job, mode), &queue_env(job))
 }
@@ -246,5 +291,33 @@ mod tests {
         let home = d.path().to_str().unwrap();
         assert!(resolve_tool("chitin", home).unwrap().ends_with(".local/bin/chitin"));
         assert!(resolve_tool("definitely-not-a-tool", home).is_none());
+    }
+
+    #[test]
+    fn a_node_say_carries_the_request_as_its_text_and_names_its_digest() {
+        let body = b"{\"op\":\"pull\",\"from\":3}\n";
+        let v = node_say_argv("praxis", "work-orthrus-runner", "orthrus", "pull", body).unwrap();
+        assert_eq!(&v[..3], ["say", "--as", "praxis"]);
+        let digest = format!("digest=sha256:{}", crate::digest::sha256_hex(body));
+        assert_eq!(v[3..9], ["--meta", "op=pull", "--meta", "node=orthrus", "--meta", digest.as_str()]);
+        assert_eq!(v[9], "work-orthrus-runner");
+        assert_eq!(v[10].as_bytes(), body, "the text is the request, byte for byte");
+        assert_eq!(v.len(), 11);
+        assert!(node_say_argv("praxis", "r", "orthrus", "push", &[0xff, 0xfe]).is_err(), "chitin carries text only");
+    }
+
+    #[test]
+    fn an_answer_is_taken_only_from_a_done_ack_that_names_a_blob() {
+        let read = r#"{"ts":"t","state":"read","signer":"work-orthrus-runner"}"#;
+        let acting = r#"{"ts":"t","state":"acting","signer":"work-orthrus-runner"}"#;
+        let done = r#"{"ts":"t","state":"done","signer":"work-orthrus-runner","ref":"sha256:ab"}"#;
+        assert_eq!(done_ref(&format!("{read}\n{acting}\n{done}\n")).unwrap(), "sha256:ab");
+        assert_eq!(done_ref(r#"{"state":"done","artifact":"sha256:cd"}"#).unwrap(), "sha256:cd");
+        assert!(done_ref(&format!("{read}\n{acting}\n")).unwrap_err().to_string().contains("not acked done"));
+        assert!(done_ref("").unwrap_err().to_string().contains("not acked done"));
+        assert!(done_ref(r#"{"state":"done"}"#).unwrap_err().to_string().contains("without naming a blob"));
+        let declined = r#"{"state":"declined","why":"kind nix-build is not declared here"}"#;
+        assert!(done_ref(&format!("{read}\n{declined}\n")).unwrap_err().to_string().contains("kind nix-build is not declared here"));
+        assert!(done_ref("not json").is_err());
     }
 }
