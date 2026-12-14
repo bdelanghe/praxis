@@ -1,7 +1,9 @@
 //! The one-time read of fleet-run's pending jobs (`~/.local/state/fleet-run/pending/*.sh`).
 //! The `# title:`, `# from:` and `# runs-on:` headers and an `Undo:` comment are read tolerantly, once, into
 //! the job's title, asker, placement and undo, which the signature then covers; nothing about a job is
-//! derived from parsing them later.
+//! derived from parsing them later. Two manifest headers may narrow or describe an import, never widen it:
+//! `# praxis-network: no` turns network off (any other value, or none, leaves it on), and `# praxis-dry-mode: yes`
+//! says the script honours PRAXIS_MODE=dry. Both land in the manifest, so in the digest the signer sees.
 //!
 //! The same import over fleet-decisions (`--declared`, item 18): a script becomes a job only under the name its
 //! `# job:` line declares, and after that job's first real successful run the script is moved into `retired/`
@@ -44,7 +46,11 @@ pub fn spec_of(names: &crate::name::Spec, name: &str, script: &str) -> QueueSpec
         undo: Some(undo.unwrap_or_else(|| "not declared by the script; read it before running".into())),
         script: Some(script.as_bytes().to_vec()),
         timeout_secs: Some(1800),
-        network: true,
+        // `# praxis-network: no` can only turn network off; any other value, or none, keeps it on, as every import was.
+        network: header(script, "praxis-network").map(str::trim) != Some("no"),
+        // `# praxis-dry-mode: yes`: the script honours PRAXIS_MODE=dry, so `praxis run` may run it dry. A dry run is
+        // still signed (dry or apply), and this field, like network, is in the job's digest.
+        dry_mode: header(script, "praxis-dry-mode").map(str::trim) == Some("yes"),
         // fleet-run's `# runs-on: anywhere` line; any other job stays on the node it was imported on.
         runs_on: (header(script, "runs-on").map(str::trim) == Some("anywhere")).then(|| "anywhere".to_string()),
         ..Default::default()
@@ -364,6 +370,48 @@ mod tests {
         assert_eq!(spec_of(&crate::name::tests::spec(), "a", "# title: t\n# runs-on: anywhere\necho\n").runs_on.as_deref(), Some("anywhere"));
         assert_eq!(spec_of(&crate::name::tests::spec(), "a", "# title: t\n# runs-on: phobos\necho\n").runs_on, None, "only `anywhere` is honoured");
         assert_eq!(spec_of(&crate::name::tests::spec(), "a", "echo\n").runs_on, None);
+    }
+
+    #[test]
+    fn a_missing_network_header_keeps_network_on_and_the_header_can_only_turn_it_off() {
+        let names = crate::name::tests::spec();
+        let net = |s: &str| spec_of(&names, "a", s).network;
+        assert!(net("echo\n"), "no header: network stays on, as every import was");
+        assert!(!net("# job: land/x\n# praxis-network: no\necho\n"));
+        assert!(!net("# praxis-network:  no \necho\n"), "surrounding spaces are trimmed");
+        for v in ["yes", "No", "off", "false", "", "no no"] {
+            assert!(net(&format!("# praxis-network: {v}\necho\n")), "{v:?} is not `no`: network stays on");
+        }
+        let late = format!("{}# praxis-network: no\necho\n", "#\n".repeat(12));
+        assert!(net(&late), "a header past the first 12 lines is not read");
+    }
+
+    #[test]
+    fn the_dry_mode_header_is_read_only_as_yes() {
+        let names = crate::name::tests::spec();
+        let dry = |s: &str| spec_of(&names, "a", s).dry_mode;
+        assert!(!dry("echo\n"), "no header: no dry mode, as before");
+        assert!(dry("# praxis-dry-mode: yes\necho\n"));
+        for v in ["no", "Yes", "true", ""] {
+            assert!(!dry(&format!("# praxis-dry-mode: {v}\necho\n")), "{v:?} is not `yes`");
+        }
+    }
+
+    #[test]
+    fn manifest_headers_change_the_digest_the_signer_sees() {
+        let d = tempfile::tempdir().unwrap();
+        let j = Journal::open(d.path().join("praxis")).unwrap();
+        let names = crate::name::tests::spec();
+        let plain = ops::queue(&j, spec_of(&names, "a", "# job: land/a\necho\n"), &names).unwrap();
+        let declared = ops::queue(&j, spec_of(&names, "b", "# job: land/b\n# praxis-network: no\n# praxis-dry-mode: yes\necho\n"), &names).unwrap();
+        assert!(plain.manifest.network && !plain.manifest.dry_mode);
+        assert!(!declared.manifest.network && declared.manifest.dry_mode);
+        let mut flipped = declared.clone();
+        flipped.manifest.network = true;
+        assert_ne!(flipped.digest(), declared.digest(), "network is signed");
+        let mut flipped = declared.clone();
+        flipped.manifest.dry_mode = false;
+        assert_ne!(flipped.digest(), declared.digest(), "dry mode is signed");
     }
 
     #[test]
