@@ -196,8 +196,10 @@ pub fn mode_ok(intent: &Intent, want: Mode) -> Result<(), Refusal> {
     }
 }
 
+/// A title as Bobby reads it in the signed text: every hidden char (Cc, Cf, U+2028/2029) shows as `\u{XXXX}`, the same
+/// escape the reports use (`chitin::shown`), so none can add a line or reorder the line; then cut to 120 chars.
 fn one_line(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(120).collect()
+    crate::chitin::shown(s).chars().take(120).collect()
 }
 
 /// The only title whose approval runs a job: praxis queues every intent as this title (src/chitin.rs).
@@ -290,7 +292,7 @@ pub fn batch_text(b: &Batch) -> String {
 }
 
 pub fn batch_text_with(b: &Batch, sign_url: Option<&str>) -> String {
-    let flat = |s: &str| s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>();
+    let flat = crate::chitin::shown;
     // praxis-batch-id and praxis-batch-digest are what the sign page matches a `?batch=<id>&digest=sha256:<hex>` link
     // against (chitin#211), as it matches praxis-job and praxis-digest for one job's link.
     // A batch is asked for to start its jobs, so it is signed for apply, which covers a dry run of each too

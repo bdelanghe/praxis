@@ -241,6 +241,29 @@ mod tests {
         assert!(!t.chars().any(|c| c == '\u{202E}' || c == '\u{2067}' || c == '\u{00AD}' || c == '\u{2028}'), "{t:?}");
     }
 
+    /// Every other line of signed text that carries outside words is escaped the same way: a job's title, and a batch's
+    /// titles and sign link (each was filtered by `is_control` only, so a Cf char such as U+202E passed through).
+    #[test]
+    fn titles_and_the_batch_sign_link_in_signed_text_are_escaped_by_category() {
+        let raw = |t: &str| t.chars().any(|c| c == '\u{202E}' || c == '\u{2067}' || c == '\u{00AD}' || c == '\u{2028}' || c == '\n');
+        let mut j = job("0123456789ab", "t", None, false);
+        j.title = "a\u{202E}b\u{2067}c\u{00AD}d\u{2028}e\nf".into();
+        let t = crate::approval::intent_text_with(&j, crate::model::Mode::Apply, None);
+        assert!(t.ends_with("\npraxis: a\\u{202E}b\\u{2067}c\\u{00AD}d\\u{2028}e\\u{000A}f"), "{t}");
+        assert!(!raw(&t), "{t:?}");
+        let sandboxed = |id: &str| {
+            let mut j = job(id, "t", None, false);
+            j.manifest.boundary = crate::model::Boundary::Sandbox;
+            j.title = "x\u{202E}y".into();
+            j
+        };
+        let b = crate::approval::Batch::of(&[sandboxed("0123456789ab"), sandboxed("ba9876543210")]).unwrap();
+        let t = crate::approval::batch_text_with(&b, Some("https://h/a\u{202E}b\u{2067}c\u{00AD}d\u{2028}e"));
+        assert!(t.lines().any(|l| l == "praxis-sign: https://h/a\\u{202E}b\\u{2067}c\\u{00AD}d\\u{2028}e"), "{t}");
+        assert!(t.contains("x\\u{202E}y; x\\u{202E}y"), "{t}");
+        assert!(!t.chars().any(|c| c == '\u{202E}' || c == '\u{2067}' || c == '\u{00AD}' || c == '\u{2028}'), "{t:?}");
+    }
+
     /// A start ticket that cannot be recorded says so; it is never reported as "already has a start ticket"
     /// (Codex re-check of 95607c8, approval.rs:859-862). A run id the record refuses as a key makes the write fail.
     #[test]
