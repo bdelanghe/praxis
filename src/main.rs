@@ -156,18 +156,18 @@ fn ctx(inputs: BTreeMap<String, String>, report: bool, apply: bool) -> Result<Ru
 }
 
 fn kv(s: &str) -> Result<(String, String)> {
-    s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).ok_or_else(|| anyhow!("expected NAME=value, got {s:?}"))
+    s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).ok_or_else(|| anyhow!("expected NAME=value, got {}", chitin::Shown::new(s)))
 }
 
 /// The two sign lines `praxis show` prints: where the sign stands and what starts the job, then the sign page. A signed
 /// job's page line says it was signed, so neither line reads as a job still waiting for its sign.
 fn sign_lines(sign: &praxis::approval::SignState, id: &str, link: Result<String, String>) -> [String; 2] {
     let page = match link {
-        Ok(u) if sign.is_signed() => format!("sign page: {u} (it was signed; see the line above)"),
-        Ok(u) => format!("sign: {u}"),
-        Err(e) => e,
+        Ok(u) if sign.is_signed() => format!("sign page: {} (it was signed; see the line above)", chitin::Shown::new(&u)),
+        Ok(u) => format!("sign: {}", chitin::Shown::new(&u)),
+        Err(e) => chitin::Shown::new(&e).into_string(),
     };
-    [sign.line(id), page]
+    [chitin::Shown::new(&sign.line(id)).into_string(), page]
 }
 
 /// The https sign link for a job, or why there is none (shown, never a failure: the job is queued either way).
@@ -200,7 +200,7 @@ fn start_detached(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, repo
     let dir = log.parent().ok_or_else(|| anyhow!("no runs dir"))?;
     std::fs::create_dir_all(dir)?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    let out = std::fs::OpenOptions::new().create_new(true).append(true).mode(0o600).open(&log).with_context(|| format!("create {}", log.display()))?;
+    let out = std::fs::OpenOptions::new().create_new(true).append(true).mode(0o600).open(&log).with_context(|| format!("create {}", chitin::Shown::new(&log.display().to_string())))?;
     let mut c = std::process::Command::new(std::env::current_exe()?);
     c.args(["__run", id, "--run-id", rid.as_str(), "--apply"]);
     if !report {
@@ -216,7 +216,7 @@ fn start_detached(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, repo
         c.pre_exec(|| if setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
     }
     let snap = Snapshot::from_events(&j.load()?);
-    let job = snap.job(id).ok_or_else(|| anyhow!("no job {id}"))?;
+    let job = snap.job(id).ok_or_else(|| anyhow!("no job {}", chitin::Shown::new(id)))?;
     let label = if job.name.is_empty() { job.id.clone() } else { job.name.clone() };
     // Issued here, at the terminal, only if the signature passes for this start now; the run cannot detach without it.
     let ticket = ops::detached_start_ticket(j, job, inputs, &rid, rc)?;
@@ -228,7 +228,7 @@ fn start_detached(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, repo
         let _ = stdin.write_all(ticket.as_bytes());
     }
     await_started(j, &rid, &mut child, &log)?;
-    Ok(format!("started {label}, run {rid}, apply; log {}; check: praxis runs", log.display()))
+    Ok(format!("started {}, run {rid}, apply; log {}; check: praxis runs", chitin::Shown::new(&label), chitin::Shown::new(&log.display().to_string())))
 }
 
 /// Says "started" only once the run has really started: it waits until the run registers its start, and fails
@@ -242,7 +242,7 @@ fn await_started(j: &Journal, rid: &str, child: &mut std::process::Child, log: &
             return Ok(());
         }
         if let Some(r) = snap.run_end(rid) {
-            bail!("run {rid} did not start: {}", r.summary);
+            bail!("run {rid} did not start: {}", chitin::Shown::new(&r.summary));
         }
         if let Some(status) = child.try_wait()? {
             // It may have registered or refused just before it exited.
@@ -251,10 +251,10 @@ fn await_started(j: &Journal, rid: &str, child: &mut std::process::Child, log: &
                 return Ok(());
             }
             if let Some(r) = snap.run_end(rid) {
-                bail!("run {rid} did not start: {}", r.summary);
+                bail!("run {rid} did not start: {}", chitin::Shown::new(&r.summary));
             }
-            let last = std::fs::read_to_string(log).ok().and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()).map(|l| ops::visible(l)));
-            bail!("run {rid} did not start: it exited ({status}) before it registered; {}; log {}", last.unwrap_or_else(|| "it wrote nothing".into()), log.display());
+            let last = std::fs::read_to_string(log).ok().and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()).map(|l| chitin::Shown::new(l).into_string()));
+            bail!("run {rid} did not start: it exited ({status}) before it registered; {}; log {}", last.unwrap_or_else(|| "it wrote nothing".into()), chitin::Shown::new(&log.display().to_string()));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -281,10 +281,10 @@ fn show(j: &Journal, arg: &str, json: bool) -> Result<()> {
     let id = job_id(j, arg)?;
     let snap = Snapshot::from_events(&j.load()?);
     let Some(job) = snap.job(&id) else {
-        println!("{}", ops::describe(&snap, &id));
+        println!("{}", chitin::Shown::new(&ops::describe(&snap, &id)));
         if let Some(s) = snap.sitting(&id) {
             for st in snap.q_sitting_steps(&s.id, Page::first()) {
-                println!("  {}. {} [{}] {}", st.ord, st.title, st.state.as_str(), if st.hands { "(hands)" } else { "" });
+                println!("  {}. {} [{}] {}", st.ord, chitin::Shown::new(&st.title), st.state.as_str(), if st.hands { "(hands)" } else { "" });
             }
             return Ok(());
         }
@@ -295,20 +295,20 @@ fn show(j: &Journal, arg: &str, json: bool) -> Result<()> {
     if json {
         return print_json(&serde_json::json!({ "job": job, "state": snap.state_of(&id), "note": snap.state_note(&id), "sign_state": sign.as_str(), "sign_line": sign.line(&id), "digest": job.digest(), "link": praxis::fold::job_link(&id), "sign_url": sign_link(job).ok(), "runs": snap.q_job_runs(&id, Page::first()) }));
     }
-    println!("{}", ops::visible(&ops::describe(&snap, &id)));
+    println!("{}", chitin::Shown::new(&ops::describe(&snap, &id)));
     let [state, page] = sign_lines(&sign, &id, sign_link(job));
-    println!("{}", ops::visible(&state));
-    println!("{}\n", ops::visible(&page));
-    println!("{}", ops::visible(&class_line(job, &snap)?));
-    println!("{}", ops::review(job));
+    println!("{}", chitin::Shown::new(&state));
+    println!("{}\n", chitin::Shown::new(&page));
+    println!("{}", chitin::Shown::new(&class_line(job, &snap)?));
+    println!("{}", chitin::Shown::lines(&ops::review(job)));
     let listing = |sha: &str| -> Result<()> {
         for (n, l) in String::from_utf8_lossy(&j.get_blob(sha)?).lines().enumerate() {
-            println!("{:>4}  {}", n + 1, ops::visible(l));
+            println!("{:>4}  {}", n + 1, chitin::Shown::new(&l.replace('\t', "    ")));
         }
         Ok(())
     };
     if let Some(h) = &job.hands {
-        println!("hands step: {}", ops::visible(h));
+        println!("hands step: {}", chitin::Shown::new(h));
     } else if let Some(sha) = &job.script_sha256 {
         listing(sha)?;
     }
@@ -348,7 +348,7 @@ fn ask_signature(job: &praxis::model::Job, why: &str, skip: bool) -> String {
     }
     match chitin::queue_intent(&home().unwrap_or_default(), job, Mode::Apply) {
         Ok(_) => format!("{why}; asked for over chitin: sign it (Touch ID on the sign page), then start it again with --apply"),
-        Err(e) => format!("{why}; chitin did not take the request: {e}"),
+        Err(e) => format!("{why}; chitin did not take the request: {}", chitin::Shown::new(&e.to_string())),
     }
 }
 
@@ -386,20 +386,20 @@ fn start_script(a: Vec<String>) -> Result<Vec<String>> {
     let c = ctx(BTreeMap::new(), false, false)?;
     // A run that died without recording its end would hold its name for good.
     ops::mark_stale(&j, &c.node_id)?;
-    let names = praxis::name::load(&praxis::name::spec_path(&home()?)).map_err(|e| anyhow!(e))?;
+    let names = praxis::name::load(&praxis::name::spec_path(&home()?)).map_err(|e| anyhow!("{}", chitin::Shown::new(&e)))?;
     let asker = asker.or_else(|| std::env::var("CHITIN_TITLE").ok()).unwrap_or_else(|| "bobby".into());
     let s = import::job_for_script(&j, &names, std::path::Path::new(&script), &args, &asker)?;
     let job = &s.job;
     if s.queued {
-        eprintln!("queued job {} for {}{}; review: praxis show {}", job.id, job.name, s.replaced.as_ref().map(|r| format!(", replacing job {r}")).unwrap_or_default(), job.id);
+        eprintln!("queued job {} for {}{}; review: praxis show {}", job.id, chitin::Shown::new(&job.name), s.replaced.as_ref().map(|r| format!(", replacing job {}", chitin::Shown::new(r))).unwrap_or_default(), job.id);
     } else {
-        eprintln!("job {} for {}, already queued for this script{}; review: praxis show {}", job.id, job.name, if args.is_empty() { "" } else { " and these arguments" }, job.id);
+        eprintln!("job {} for {}, already queued for this script{}; review: praxis show {}", job.id, chitin::Shown::new(&job.name), if args.is_empty() { "" } else { " and these arguments" }, job.id);
     }
     let signing = match ops::signature(&j, job, &c)? {
         Ok(_) => "signed: an apply starts it".to_string(),
         Err(Refusal::NoApproval) if !s.queued => "awaiting Bobby's signature (asked for when it was queued); once signed, start it again with --apply".into(),
         Err(Refusal::NoApproval) => ask_signature(job, "it needs Bobby's signature", no_chitin),
-        Err(e) => ask_signature(job, &format!("its signature does not hold ({e})"), no_chitin),
+        Err(e) => ask_signature(job, &format!("its signature does not hold ({})", chitin::Shown::new(&e.to_string())), no_chitin),
     };
     eprintln!("{signing}");
     let mut run = vec![job.id.clone()];
@@ -415,14 +415,14 @@ fn fleet_run(a: Vec<String>) -> Result<(String, Vec<String>)> {
     let dir = std::env::var("FLEET_RUN_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(home().unwrap_or_default()).join(".local/state/fleet-run")).join("pending");
     let j = journal()?;
     if dir.is_dir() {
-        let names = praxis::name::load(&praxis::name::spec_path(&home()?)).map_err(|e| anyhow!(e))?;
+        let names = praxis::name::load(&praxis::name::spec_path(&home()?)).map_err(|e| anyhow!("{}", chitin::Shown::new(&e)))?;
         match import::import_dir(&j, &dir, &names) {
             Ok((jobs, _)) => {
                 for x in &jobs {
-                    eprintln!("imported {} as job {} ({})", import::legacy_name(x).unwrap_or(x.name.as_str()), x.id, x.name);
+                    eprintln!("imported {} as job {} ({})", chitin::Shown::new(import::legacy_name(x).unwrap_or(x.name.as_str())), x.id, chitin::Shown::new(&x.name));
                 }
             }
-            Err(e) => eprintln!("not every pending script could be imported: {e:#}"),
+            Err(e) => eprintln!("not every pending script could be imported: {}", chitin::Shown::lines(&format!("{e:#}"))),
         }
     }
     match a.as_slice() {
@@ -436,9 +436,9 @@ fn fleet_run(a: Vec<String>) -> Result<(String, Vec<String>)> {
                 eprintln!(
                     "{}",
                     match ops::signature(&j, &job, &c)? {
-                        Ok(_) => format!("signed: fleet-run {id} --yes starts it"),
+                        Ok(_) => format!("signed: fleet-run {} --yes starts it", chitin::Shown::new(id)),
                         Err(Refusal::NoApproval) => ask_signature(&job, "it needs Bobby's signature", false),
-                        Err(e) => ask_signature(&job, &format!("its signature does not hold ({e})"), false),
+                        Err(e) => ask_signature(&job, &format!("its signature does not hold ({})", chitin::Shown::new(&e.to_string())), false),
                     }
                 );
             }
@@ -451,7 +451,7 @@ fn fleet_run(a: Vec<String>) -> Result<(String, Vec<String>)> {
 
 fn main() {
     if let Err(e) = real_main() {
-        eprintln!("praxis: {e:#}");
+        eprintln!("praxis: {}", chitin::Shown::lines(&format!("{e:#}")));
         std::process::exit(1);
     }
 }
@@ -488,10 +488,10 @@ fn real_main() -> Result<()> {
                 println!("Nothing waiting.");
             }
             for r in &rows {
-                println!("{}  {}  [{}, {}]  from {}\n    {}", r.id, r.title, r.state.as_str(), r.boundary.as_str(), r.asker, r.link);
+                println!("{}  {}  [{}, {}]  from {}\n    {}", r.id, chitin::Shown::new(&r.title), r.state.as_str(), r.boundary.as_str(), chitin::Shown::new(&r.asker), chitin::Shown::new(&r.link));
             }
             for s in snap.q_awaiting_you(Page::first()) {
-                println!("NEEDS YOU  {}  {}", s.job, s.title);
+                println!("NEEDS YOU  {}  {}", s.job, chitin::Shown::new(&s.title));
             }
         }
         "show" => show(&journal()?, a.first().ok_or_else(|| anyhow!("show <id>"))?, json)?,
@@ -525,7 +525,7 @@ fn real_main() -> Result<()> {
             if cmd == "__run" {
                 let rid = run_id.ok_or_else(|| anyhow!("__run needs --run-id"))?;
                 if rid.len() != 12 || !rid.chars().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()) {
-                    bail!("run id {rid:?} is not 12 lowercase hex characters");
+                    bail!("run id {} is not 12 lowercase hex characters", chitin::Shown::new(&rid));
                 }
                 // The foreground start's ticket, on stdin: no ticket that matches, no run.
                 let mut ticket = String::new();
@@ -538,6 +538,7 @@ fn real_main() -> Result<()> {
             // failed write, and the run would never be recorded, leaving the job Running. A lost line is the lesser harm.
             use std::io::Write;
             let say = |err: bool, line: &str| {
+                let line = chitin::Shown::new(line);
                 let _ = if err { writeln!(std::io::stderr().lock(), "{line}") } else { writeln!(std::io::stdout().lock(), "{line}") };
             };
             let r = ops::run_job(&j, &id, &c, &mut |stream, line| say(stream == "err", line))?;
@@ -576,14 +577,14 @@ fn real_main() -> Result<()> {
                 println!("No runs.");
             }
             for r in &rows {
-                println!("{}", ops::run_list_line(r));
+                println!("{}", chitin::Shown::new(&ops::run_list_line(r)));
             }
         }
         "serve-runs" => {
             let j = journal()?;
             let node = std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into());
             let addr = std::env::var("PRAXIS_RUNS_ADDR").unwrap_or_else(|_| praxis::page::DEFAULT_ADDR.into());
-            let listener = std::net::TcpListener::bind(&addr).with_context(|| format!("listen on {addr}"))?;
+            let listener = std::net::TcpListener::bind(&addr).with_context(|| format!("listen on {}", chitin::Shown::new(&addr)))?;
             // Subscribed before the first look, so no write after it is missed.
             let changes = j.subscribe()?;
             let wake = move || praxis::journal::wait_change(&changes);
@@ -595,7 +596,7 @@ fn real_main() -> Result<()> {
                 let rows = ops::runs(&j, &node, page, &runs_dir)?;
                 Ok((rows, ops::run_count(&j, &runs_dir)?))
             };
-            praxis::page::serve(listener, Box::new(source), Box::new(wake), cfg,Box::new(|line: &str| eprintln!("praxis serve-runs: {line}")))?;
+            praxis::page::serve(listener, Box::new(source), Box::new(wake), cfg,Box::new(|line: &str| eprintln!("praxis serve-runs: {}", chitin::Shown::new(line))))?;
         }
         "follow" => {
             let j = journal()?;
@@ -604,16 +605,16 @@ fn real_main() -> Result<()> {
             let runs_dir = praxis::live::runs_dir(&home()?);
             use std::io::Write;
             let line = ops::follow(&j, &key, &node, &runs_dir, &mut |l| {
-                let _ = writeln!(std::io::stdout().lock(), "{l}");
+                let _ = writeln!(std::io::stdout().lock(), "{}", chitin::Shown::new(l));
             })?;
-            println!("{line}");
+            println!("{}", chitin::Shown::new(&line));
         }
         "stop" => {
             let j = journal()?;
             let key = a.first().ok_or_else(|| anyhow!("stop <run id|name>"))?.clone();
             let node = std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into());
             let runs_dir = praxis::live::runs_dir(&home()?);
-            println!("{}", ops::stop(&j, &key, &node, &caller_env(), &runs_dir)?);
+            println!("{}", chitin::Shown::new(&ops::stop(&j, &key, &node, &caller_env(), &runs_dir)?));
         }
         "live" => {
             // For start-run.sh, which asks before it starts: 0 and one line when live, 1 when not, 2 when praxis cannot tell.
@@ -623,10 +624,10 @@ fn real_main() -> Result<()> {
                 Ok(praxis::live::check(&snap, &praxis::live::runs_dir(&home()?), name, ""))
             })();
             match answer {
-                Ok(Some(line)) => println!("{line}"),
+                Ok(Some(line)) => println!("{}", chitin::Shown::new(&line)),
                 Ok(None) => std::process::exit(1),
                 Err(e) => {
-                    eprintln!("praxis: {e:#}");
+                    eprintln!("praxis: {}", chitin::Shown::lines(&format!("{e:#}")));
                     std::process::exit(2);
                 }
             }
@@ -640,13 +641,13 @@ fn real_main() -> Result<()> {
             let by_name = if snap.job(&arg).is_none() && import::resolve(&snap, &arg).is_none() { snap.latest_run_named(&arg).cloned() } else { None };
             let r = match by_name {
                 Some(r) => r,
-                None => snap.q_job_runs(&id, Page::first()).pop().ok_or_else(|| anyhow!("{}", ops::describe(&snap, &id)))?,
+                None => snap.q_job_runs(&id, Page::first()).pop().ok_or_else(|| anyhow!("{}", chitin::Shown::new(&ops::describe(&snap, &id))))?,
             };
-            println!("== run {}{}  {} -> {}  {}", r.id, if r.name.is_empty() { String::new() } else { format!(" ({})", r.name) }, r.started_at, r.ended_at, r.summary);
+            println!("== run {}{}  {} -> {}  {}", chitin::Shown::new(&r.id), if r.name.is_empty() { String::new() } else { format!(" ({})", chitin::Shown::new(&r.name)) }, chitin::Shown::new(&r.started_at.to_string()), chitin::Shown::new(&r.ended_at.to_string()), chitin::Shown::new(&r.summary));
             if r.output_bytes > 0 {
                 for l in String::from_utf8_lossy(&j.get_blob(&r.output_digest)?).lines() {
                     let v: serde_json::Value = serde_json::from_str(l)?;
-                    println!("{}  {}", if v["stream"] == "err" { "E" } else { "O" }, v["line"].as_str().unwrap_or(""));
+                    println!("{}  {}", if v["stream"] == "err" { "E" } else { "O" }, chitin::Shown::new(v["line"].as_str().unwrap_or("")));
                 }
             }
         }
@@ -661,9 +662,9 @@ fn real_main() -> Result<()> {
             s.effect = need(opt(&mut a, "--effect")?, "effect")?;
             s.undo = opt(&mut a, "--undo")?;
             if let Some(f) = opt(&mut a, "--undo-script")? {
-                s.undo_script = Some(std::fs::read(&f).with_context(|| format!("read {f}"))?);
+                s.undo_script = Some(std::fs::read(&f).with_context(|| format!("read {}", chitin::Shown::new(&f)))?);
             }
-            s.boundary = opt(&mut a, "--boundary")?.map(|b| Boundary::parse(&b).ok_or_else(|| anyhow!("unknown boundary {b}"))).transpose()?;
+            s.boundary = opt(&mut a, "--boundary")?.map(|b| Boundary::parse(&b).ok_or_else(|| anyhow!("unknown boundary {}", chitin::Shown::new(&b)))).transpose()?;
             s.reason = opt(&mut a, "--reason")?;
             s.target = opt(&mut a, "--target")?;
             s.runs_on = opt(&mut a, "--runs-on")?;
@@ -716,7 +717,7 @@ fn real_main() -> Result<()> {
             let sign = match opt(&mut a, "--sign")?.as_deref() {
                 None | Some("apply") => praxis::model::Mode::Apply,
                 Some("dry") => praxis::model::Mode::Dry,
-                Some(o) => bail!("--sign dry|apply, not {o}"),
+                Some(o) => bail!("--sign dry|apply, not {}", chitin::Shown::new(o)),
             };
             match (s.hands.is_some(), a.as_slice()) {
                 (true, []) => {}
@@ -725,34 +726,35 @@ fn real_main() -> Result<()> {
                     std::io::stdin().read_to_end(&mut b)?;
                     s.script = Some(b);
                 }
-                (false, [f]) => s.script = Some(std::fs::read(f).with_context(|| format!("read {f}"))?),
+                (false, [f]) => s.script = Some(std::fs::read(f).with_context(|| format!("read {}", chitin::Shown::new(f)))?),
                 _ => bail!("give the script file (or - for stdin), or --hands TEXT with no script"),
             }
             let j = journal()?;
-            let names = praxis::name::load(&praxis::name::spec_path(&home()?)).map_err(|e| anyhow!(e))?;
+            let names = praxis::name::load(&praxis::name::spec_path(&home()?)).map_err(|e| anyhow!("{}", chitin::Shown::new(&e)))?;
             let job = ops::queue(&j, s, &names)?;
             // The job is journaled first; asking chitin for Bobby's signature may fail without losing it.
             let signing = if no_chitin { "not asked for a signature (--no-chitin)".to_string() } else {
-                match chitin::queue_intent(&home()?, &job, sign) { Ok(o) => format!("signature requested over chitin ({o})"), Err(e) => format!("queued, but chitin did not take the signature request: {e}") }
+                match chitin::queue_intent(&home()?, &job, sign) { Ok(o) => format!("signature requested over chitin ({})", chitin::Shown::new(&o.to_string())), Err(e) => format!("queued, but chitin did not take the signature request: {}", chitin::Shown::new(&e.to_string())) }
             };
             if json {
                 return print_json(&serde_json::json!({ "id": job.id, "link": praxis::fold::job_link(&job.id), "sign_url": sign_link(&job).ok(), "digest": job.digest(), "signing": signing }));
             }
-            println!("queued {}  {}\n{signing}\n{}", job.id, praxis::fold::job_link(&job.id), match sign_link(&job) { Ok(u) => format!("sign: {u}"), Err(e) => e });
+            println!("queued {}  {}\n{signing}\n{}", job.id, praxis::fold::job_link(&job.id), chitin::Shown::new(&match sign_link(&job) { Ok(u) => format!("sign: {u}"), Err(e) => e }));
         }
         "place" => {
             let j = journal()?;
             let id = job_id(&j, a.first().ok_or_else(|| anyhow!("place <id|name>"))?)?;
             let snap = Snapshot::from_events(&j.load()?);
-            let job = snap.job(&id).ok_or_else(|| anyhow!("no job {id}"))?;
+            let job = snap.job(&id).ok_or_else(|| anyhow!("no job {}", chitin::Shown::new(&id)))?;
+            let id = chitin::Shown::new(&id);
             match job.manifest.runs_on.as_deref() {
                 None => println!("{id}: not placed; it runs on the node it was queued on"),
-                Some("anywhere") => match (snap.placement(&id), praxis::place::choose(&snap.nodes, job)) {
-                    (Some((node, why)), _) => println!("{id}: {node}  (dispatched by sync-node; {why})"),
-                    (None, Ok((node, why))) => println!("{id}: {node}  ({why}; sync-node {node} sends it there)"),
-                    (None, Err(e)) => bail!("{id}: {e}"),
+                Some("anywhere") => match (snap.placement(id.as_str()), praxis::place::choose(&snap.nodes, job)) {
+                    (Some((node, why)), _) => println!("{id}: {}  (dispatched by sync-node; {})", chitin::Shown::new(&node.to_string()), chitin::Shown::new(&why.to_string())),
+                    (None, Ok((node, why))) => println!("{id}: {}  ({}; sync-node {} sends it there)", chitin::Shown::new(&node.to_string()), chitin::Shown::new(&why.to_string()), chitin::Shown::new(&node.to_string())),
+                    (None, Err(e)) => bail!("{id}: {}", chitin::Shown::new(&e.to_string())),
                 },
-                Some(n) => println!("{id}: {n}  (signed: runs_on {n})"),
+                Some(n) => println!("{id}: {}  (signed: runs_on {})", chitin::Shown::new(n), chitin::Shown::new(n)),
             }
         }
         "queue-batch" => {
@@ -765,7 +767,7 @@ fn real_main() -> Result<()> {
             let b = ops::queue_batch(&j, &ids)?;
             // The same request queue makes, for the batch: one intent over chitin, and the https sign link.
             let signing = if no_chitin { "not asked for a signature (--no-chitin)".to_string() } else {
-                match chitin::queue_batch_intent(&home()?, &b) { Ok(o) => format!("one signature requested over chitin ({o})"), Err(e) => format!("chitin did not take the signature request: {e}") }
+                match chitin::queue_batch_intent(&home()?, &b) { Ok(o) => format!("one signature requested over chitin ({})", chitin::Shown::new(&o.to_string())), Err(e) => format!("chitin did not take the signature request: {}", chitin::Shown::new(&e.to_string())) }
             };
             let link = praxis::approval::batch_sign_url_here(&b).unwrap_or_else(|| Err(format!("no sign link: {} is not set", praxis::approval::SIGN_URL_BASE_ENV)));
             let left: Vec<(String, String, String)> = b.left_out.iter().map(|(x, w)| (x.id.clone(), x.name.clone(), praxis::widening::reasons(w))).collect();
@@ -776,14 +778,14 @@ fn real_main() -> Result<()> {
                     "sign_url": link.as_ref().ok(), "signing": signing
                 }));
             }
-            println!("batch {}: one signature for {} jobs, each runs once\n{signing}\n{}", b.id, b.jobs.len(), ops::visible(&match &link { Ok(u) => format!("sign: {u}"), Err(e) => e.clone() }));
+            println!("batch {}: one signature for {} jobs, each runs once\n{signing}\n{}", b.id, b.jobs.len(), chitin::Shown::new(&match &link { Ok(u) => format!("sign: {u}"), Err(e) => e.clone() }));
             for x in &b.jobs {
-                println!("  {}  {}  {}", x.id, x.name, ops::visible(&x.title));
+                println!("  {}  {}  {}", chitin::Shown::new(&x.id), chitin::Shown::new(&x.name), chitin::Shown::new(&x.title));
             }
             if !left.is_empty() {
                 println!("left out, signed alone:");
                 for (id, name, why) in &left {
-                    println!("  {id} {name}: {}; queue it alone for its own signature", ops::visible(why));
+                    println!("  {} {}: {}; queue it alone for its own signature", chitin::Shown::new(id), chitin::Shown::new(name), chitin::Shown::new(why));
                 }
             }
         }
@@ -792,7 +794,7 @@ fn real_main() -> Result<()> {
                 Some("announce") => {
                     a.remove(0);
                     let id = opt(&mut a, "--id")?.ok_or_else(|| anyhow!("node announce --id NAME [--kind phobos|orthrus|planar|exe] [--tag T]... [--capability C]... [--gui]"))?;
-                    let kind = opt(&mut a, "--kind")?.map(|k| praxis::place::NodeKind::parse(&k).ok_or_else(|| anyhow!("unknown node kind {k}; phobos, orthrus, planar or exe"))).transpose()?;
+                    let kind = opt(&mut a, "--kind")?.map(|k| praxis::place::NodeKind::parse(&k).ok_or_else(|| anyhow!("unknown node kind {}; phobos, orthrus, planar or exe", chitin::Shown::new(&k)))).transpose()?;
                     let tags = opts(&mut a, "--tag")?;
                     let caps = opts(&mut a, "--capability")?;
                     let gui = flag(&mut a, "--gui");
@@ -800,7 +802,7 @@ fn real_main() -> Result<()> {
                     if json {
                         return print_json(&n);
                     }
-                    println!("node {}: {} {} {}, {} GB, gui={}, tags {:?}, capabilities {:?}", n.id, n.os, n.os_version, n.arch, n.mem_gb, n.has_gui_session, n.tags, n.capabilities);
+                    println!("node {}: {}, {} GB, gui={}, tags {}, capabilities {}", chitin::Shown::new(&n.id), chitin::Shown::new(&format!("{} {} {}", n.os, n.os_version, n.arch)), n.mem_gb, n.has_gui_session, chitin::Shown::new(&format!("{:?}", n.tags)), chitin::Shown::new(&format!("{:?}", n.capabilities)));
                 }
                 Some("list") => {
                     let snap = Snapshot::from_events(&journal()?.load()?);
@@ -809,7 +811,7 @@ fn real_main() -> Result<()> {
                         return print_json(&nodes);
                     }
                     for n in nodes {
-                        println!("{}  {} {} {}  {} GB  seen {}{}", n.id, n.os, n.os_version, n.arch, n.mem_gb, n.last_seen, if n.online { "" } else { "  OFFLINE" });
+                        println!("{}  {}  {} GB  seen {}{}", chitin::Shown::new(&n.id), chitin::Shown::new(&format!("{} {} {}", n.os, n.os_version, n.arch)), n.mem_gb, chitin::Shown::new(&n.last_seen.to_string()), if n.online { "" } else { "  OFFLINE" });
                     }
                 }
                 _ => bail!("node announce|list"),
@@ -832,10 +834,11 @@ fn real_main() -> Result<()> {
             let next = format!("when {} changes", c.chitin_jobs_dir.display());
             use std::io::Write;
             let look = ops::serve_starts(&journal()?, &c, &mut |stream, line| {
+                let line = chitin::Shown::new(line);
                 let _ = if stream == "err" { writeln!(std::io::stderr().lock(), "{line}") } else { writeln!(std::io::stdout().lock(), "{line}") };
             })?;
             for l in look.lines(&node, &next) {
-                let _ = writeln!(std::io::stderr().lock(), "{}", ops::visible(&l));
+                let _ = writeln!(std::io::stderr().lock(), "{}", chitin::Shown::new(&l.replace('\t', "    ")));
             }
         }
         "sync-node" => {
@@ -863,7 +866,7 @@ fn real_main() -> Result<()> {
                     _ => bail!("{usage}"),
                 };
                 let seat = seat.as_deref().or(chitin::REPORT_SEAT).ok_or_else(|| anyhow!("no seat to say as; pass --as"))?;
-                println!("{}", chitin::say_node(&home()?, seat, to, &node, half, &body)?);
+                println!("{}", chitin::Shown::lines(&chitin::say_node(&home()?, seat, to, &node, half, &body)?));
                 return Ok(());
             }
             if let Some(half) = request.as_deref() {
@@ -916,15 +919,23 @@ fn real_main() -> Result<()> {
             for run in rep.pulled.finished_runs() {
                 let key = format!("report-{}", run.id);
                 // No seat yet: nothing to send, and no per-pass line for every run (each run is reported once a seat exists).
-                if no_report || chitin::REPORT_SEAT.is_none() || j.is_consumed(&key) {
+                if no_report || chitin::REPORT_SEAT.is_none() {
                     continue;
+                }
+                match j.is_consumed(&key) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("praxis: run {}: not reported, the report ledger could not be read: {}", chitin::Shown::new(&run.id), chitin::Shown::new(&format!("{e:#}")));
+                        continue;
+                    }
                 }
                 if let Some(job) = snap.job(&run.job) {
                     match chitin::report(&home, job, run) {
                         Ok(_) => {
                             j.consume(&key)?;
                         }
-                        Err(e) => eprintln!("could not report run {} to {} over chitin ({e}); it will be retried next pass", run.id, job.asker),
+                        Err(e) => eprintln!("could not report run {} to {} over chitin ({}); it will be retried next pass", chitin::Shown::new(&run.id), chitin::Shown::new(&job.asker), chitin::Shown::new(&e.to_string())),
                     }
                 }
             }
@@ -932,11 +943,11 @@ fn real_main() -> Result<()> {
                 return print_json(&serde_json::json!({ "dispatched": rep.dispatched, "pushed_events": rep.pushed_events, "push_accepted": rep.push_accepted, "push_rejected": rep.push_rejected, "pulled": rep.pulled.added.len(), "pull_duplicate": rep.pulled.duplicate, "pull_rejected": rep.pulled.rejected }));
             }
             for id in &rep.dispatched {
-                println!("{node}: dispatched {id} (signed anywhere; the chooser picked {node})");
+                println!("{node}: dispatched {} (signed anywhere; the chooser picked {node})", chitin::Shown::new(id));
             }
             println!("{node}: pushed {} events ({} accepted, {} rejected); pulled {} new ({} already had, {} rejected)", rep.pushed_events, rep.push_accepted, rep.push_rejected.len(), rep.pulled.added.len(), rep.pulled.duplicate, rep.pulled.rejected.len());
             for r in rep.push_rejected.iter().chain(rep.pulled.rejected.iter()) {
-                eprintln!("  rejected: {r}");
+                eprintln!("  rejected: {}", chitin::Shown::new(&r.to_string()));
             }
         }
         "sitting" => {
@@ -946,7 +957,7 @@ fn real_main() -> Result<()> {
             let title = opt(&mut a, "--title")?.ok_or_else(|| anyhow!("--title"))?;
             let asker = opt(&mut a, "--asker")?.ok_or_else(|| anyhow!("--asker"))?;
             let s = ops::new_sitting(&journal()?, &title, &asker)?;
-            println!("{}", s.id);
+            println!("{}", chitin::Shown::new(&s.id));
         }
         "retire" => {
             let apply = flag(&mut a, "--apply");
@@ -965,7 +976,7 @@ fn real_main() -> Result<()> {
                     println!("No imported script is waiting to be retired.");
                 }
                 for r in &done {
-                    println!("{}", r.line(apply));
+                    println!("{}", chitin::Shown::lines(&r.line(apply)));
                 }
                 if !apply && done.iter().any(|r| r.kept.is_none()) {
                     println!("dry run: nothing was moved. To move them:\npraxis retire --apply");
@@ -977,13 +988,13 @@ fn real_main() -> Result<()> {
             let j = journal()?;
             let id = &job_id(&j, a.first().ok_or_else(|| anyhow!("retire <id|name> --reason R"))?)?;
             ops::retire(&j, id, &by, &reason)?;
-            println!("retired {id}");
+            println!("retired {}", chitin::Shown::new(id));
         }
         "resume" => {
             let j = journal()?;
             let id = &job_id(&j, a.first().ok_or_else(|| anyhow!("resume <id|name>"))?)?;
             ops::resume(&j, id, &ctx(BTreeMap::new(), false, true)?)?;
-            println!("resumed {id}");
+            println!("resumed {}", chitin::Shown::new(id));
         }
         "query" => {
             let name = a.first().ok_or_else(|| anyhow!("query <name>"))?.clone();
@@ -991,7 +1002,7 @@ fn real_main() -> Result<()> {
             let param = a.get(1).cloned();
             let page = Page { skip, limit: 100 };
             let snap = Snapshot::from_events(&journal()?.load()?);
-            let need = || param.clone().ok_or_else(|| anyhow!("{name} needs a parameter"));
+            let need = || param.clone().ok_or_else(|| anyhow!("{} needs a parameter", chitin::Shown::new(&name)));
             match name.as_str() {
                 "waiting" => print_json(&snap.q_waiting(page))?,
                 "awaiting-you" => print_json(&snap.q_awaiting_you(page))?,
@@ -1001,7 +1012,7 @@ fn real_main() -> Result<()> {
                 "nodes" => print_json(&snap.q_nodes(page))?,
                 "job-reports" => print_json(&snap.q_job_reports(&need()?, page))?,
                 "misfits" => print_json(&snap.q_misfits(&need()?, page))?,
-                _ => bail!("unknown query {name}"),
+                _ => bail!("unknown query {}", chitin::Shown::new(&name)),
             }
         }
         "sync" => {
@@ -1009,7 +1020,7 @@ fn real_main() -> Result<()> {
             let j = journal()?;
             let ev = j.load()?;
             let (v, e) = facto::sync(&url, &ev)?;
-            println!("graph {}: {v} vertices, {e} edges at {url}", facto::GRAPH);
+            println!("graph {}: {v} vertices, {e} edges at {}", facto::GRAPH, chitin::Shown::new(&url));
         }
         "import-fleet-run" => {
             let declared = flag(&mut a, "--declared");
@@ -1019,18 +1030,18 @@ fn real_main() -> Result<()> {
                 None if declared => bail!("import-fleet-run DIR --declared names the folder"),
                 None => PathBuf::from(home().unwrap_or_default()).join(".local/state/fleet-run/pending"),
             };
-            let names = praxis::name::load(&praxis::name::spec_path(&home()?)).map_err(|e| anyhow!(e))?;
+            let names = praxis::name::load(&praxis::name::spec_path(&home()?)).map_err(|e| anyhow!("{}", chitin::Shown::new(&e)))?;
             let (jobs, skipped) = if declared { import::import_declared(&journal()?, &dir, &names)? } else { import::import_dir(&journal()?, &dir, &names)? };
             for j in &jobs {
-                let version = j.supersedes.as_ref().map(|old| format!(", a new version replacing job {old}")).unwrap_or_default();
-                println!("imported {}  {}  {}  (asker {}{version})", j.id, j.name, j.title, j.asker);
+                let version = j.supersedes.as_ref().map(|old| format!(", a new version replacing job {}", chitin::Shown::new(old))).unwrap_or_default();
+                println!("imported {}  {}  {}  (asker {}{version})", chitin::Shown::new(&j.id), chitin::Shown::new(&j.name), chitin::Shown::new(&j.title), chitin::Shown::new(&j.asker));
             }
             for s in skipped {
-                println!("skipped {s}");
+                println!("skipped {}", chitin::Shown::new(&s.to_string()));
             }
             println!("{} imported. They are unclassified (boundary session) and need a signature before they run.", jobs.len());
         }
-        other => bail!("unknown command {other}\n{USAGE}"),
+        other => bail!("unknown command {}\n{USAGE}", chitin::Shown::new(other)),
     }
     Ok(())
 }

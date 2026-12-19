@@ -47,15 +47,79 @@ fn hidden(c: char) -> bool {
 }
 
 /// Text as a reader can see it: every hidden character (`hidden`) becomes the visible `\u{XXXX}`, so none can move
-/// the quotes around a title, reorder it, or end its line. The reports and the signed text's sign link both use it.
-pub(crate) fn shown(s: &str) -> String {
-    s.chars().map(|c| if hidden(c) { format!("\\u{{{:04X}}}", c as u32) } else { c.to_string() }).collect()
+/// the quotes around a title, reorder it, or end its line. `Shown` is the only way outside text reaches a reader.
+fn shown(s: &str) -> String {
+    escape(s, |_| false)
 }
 
-fn flat(s: &str, max: usize) -> String {
-    let t: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
-    if t.chars().count() <= max { t } else { format!("{}…", t.chars().take(max - 1).collect::<String>()) }
+fn escape(s: &str, keep: impl Fn(char) -> bool) -> String {
+    s.chars().map(|c| if hidden(c) && !keep(c) { format!("\\u{{{:04X}}}", c as u32) } else { c.to_string() }).collect()
+}
+
+/// Outside text (a job's title, why, effect or undo, a run id or name, a reason, an error, a URL) as a person reads it:
+/// on a terminal, in an error, in a refusal, in chitin's `--ask`/`--why`/`--effect`/`--undo-how`, on the sign page.
+/// Every hidden character (`hidden`: Cc, Cf, U+2028/2029) is escaped as `\u{XXXX}`. There is no constructor that
+/// skips the escape, so a format site that takes a `Shown` cannot be handed raw outside text; escaping is idempotent,
+/// so a `Shown` made from text that already went through one reads the same.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Shown(String);
+
+impl Shown {
+    /// One line: every hidden character escaped, a newline too.
+    pub fn new(s: &str) -> Shown {
+        Shown(shown(s))
+    }
+
+    /// One line, escaped first, then runs of spaces made one and cut to `max` characters (an ellipsis marks a cut).
+    /// The cut comes after the escape, so it cannot uncover a hidden character.
+    pub fn line(s: &str, max: usize) -> Shown {
+        let t = shown(s).split_whitespace().collect::<Vec<_>>().join(" ");
+        Shown(if t.chars().count() <= max { t } else { format!("{}…", t.chars().take(max.saturating_sub(1)).collect::<String>()) })
+    }
+
+    /// Several lines meant as lines (a whole error chain, a page of output): every hidden character escaped except
+    /// '\n'. Outside text inside it is typed with `Shown::new` where it is formatted, so a newline in a title is
+    /// already escaped before it gets here; this is the last escape at the sink.
+    pub fn lines(s: &str) -> Shown {
+        Shown(escape(s, |c| c == '\n'))
+    }
+
+    /// A string literal of praxis's own. Not for outside text: it takes `&'static str` only.
+    pub fn constant(s: &'static str) -> Shown {
+        Shown::new(s)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Display for Shown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for Shown {
+    fn from(s: &str) -> Shown {
+        Shown::new(s)
+    }
+}
+
+impl From<String> for Shown {
+    fn from(s: String) -> Shown {
+        Shown::new(&s)
+    }
+}
+
+impl From<Shown> for String {
+    fn from(s: Shown) -> String {
+        s.0
+    }
 }
 
 /// `chitin say --queue --as bobby <asker> <text> --ask .. --why .. --effect .. --undo yes|partly --undo-how ..`
@@ -63,19 +127,26 @@ fn flat(s: &str, max: usize) -> String {
 /// `mode` is what the signature will cover: Bobby reads "Run:" or "Dry run:" and the signed text says the same.
 pub fn queue_argv(job: &Job, mode: Mode) -> Vec<String> {
     let (can, how) = undo(job);
-    say_queue(&format!("{}: {}", if mode == Mode::Dry { "Dry run" } else { "Run" }, job.title), &job.why, &effect(job), can, &how, &job.asker, intent_text_for(job, mode))
+    let ask = format!("{}: {}", if mode == Mode::Dry { "Dry run" } else { "Run" }, Shown::new(&job.title));
+    say_queue(Shown::line(&ask, 200), Shown::line(&job.why, 400), Shown::line(&effect(job), 400), can, Shown::line(&how, 400), &job.asker, intent_text_for(job, mode))
 }
 
 /// The same request for a batch: one intent, one signature, every safe job in it. The ask, why, effect and undo
 /// name each job; the text lists each with its digest, and what was left out (`approval::batch_text`).
 pub fn queue_batch_argv(b: &Batch) -> Vec<String> {
-    fn each(b: &Batch, f: impl Fn(&Job) -> String) -> String {
-        b.jobs.iter().map(f).collect::<Vec<_>>().join("; ")
+    // Each part is escaped where it is formatted, so a newline or a bidi control in one job's words cannot reach
+    // across "; " into the next job's.
+    fn each(b: &Batch, max: usize, f: impl Fn(&Job) -> String) -> Shown {
+        Shown::line(&b.jobs.iter().map(f).collect::<Vec<_>>().join("; "), max)
     }
-    let ask = format!("Run {} jobs: {}", b.jobs.len(), each(b, |j| j.title.clone()));
+    let t = |j: &Job| Shown::new(&j.title);
+    let ask = Shown::line(&format!("Run {} jobs: {}", b.jobs.len(), each(b, usize::MAX, |j| t(j).into_string())), 200);
     // "yes" only when every job in it has an undo script; one with manual undo text makes the whole batch "partly".
     let can = if b.jobs.iter().all(|j| undo(j).0 == "yes") { "yes" } else { "partly" };
-    say_queue(&ask, &each(b, |j| format!("{}: {}", j.title, j.why)), &each(b, |j| format!("{}: {}", j.title, effect(j))), can, &each(b, |j| format!("{}: {}", j.title, undo(j).1)), &b.asker, batch_text(b))
+    let why = each(b, 400, |j| format!("{}: {}", t(j), Shown::new(&j.why)));
+    let eff = each(b, 400, |j| format!("{}: {}", t(j), Shown::new(&effect(j))));
+    let how = each(b, 400, |j| format!("{}: {}", t(j), Shown::new(&undo(j).1)));
+    say_queue(ask, why, eff, can, how, &b.asker, batch_text(b))
 }
 
 fn effect(job: &Job) -> String {
@@ -95,13 +166,16 @@ fn undo(job: &Job) -> (&'static str, String) {
     }
 }
 
-fn say_queue(ask: &str, why: &str, effect: &str, undo_can: &str, undo_how: &str, to: &str, text: String) -> Vec<String> {
+/// The words Bobby reads on the signing request are `Shown`, so no caller can put a raw title, why, effect or undo
+/// there. `undo_can` is one of praxis's own words (yes|partly); `to` is the asker, a seat name `Job::validate` checked;
+/// `text` is the signed text, whose outside parts `approval::intent_text_with`/`batch_text_with` escape line by line.
+fn say_queue(ask: Shown, why: Shown, effect: Shown, undo_can: &'static str, undo_how: Shown, to: &str, text: String) -> Vec<String> {
     let mut a: Vec<String> = ["say", "--queue", "--as", "bobby"].iter().map(|s| s.to_string()).collect();
-    a.extend(["--ask".into(), flat(ask, 200)]);
-    a.extend(["--why".into(), flat(why, 400)]);
-    a.extend(["--effect".into(), flat(effect, 400)]);
+    a.extend(["--ask".into(), ask.into_string()]);
+    a.extend(["--why".into(), why.into_string()]);
+    a.extend(["--effect".into(), effect.into_string()]);
     a.extend(["--undo".into(), undo_can.to_string()]);
-    a.extend(["--undo-how".into(), flat(undo_how, 400)]);
+    a.extend(["--undo-how".into(), undo_how.into_string()]);
     a.push(to.to_string());
     a.push(text);
     a
@@ -130,8 +204,8 @@ pub fn report_text(job: &Job, run: &Run) -> String {
     // Quoted, with its own quotes made plain, so a title with a second sentence ("... Done.") reads as what the job meant
     // to do, never as a claim the report makes.
     // Hidden characters are escaped first, so a bidi override or isolate cannot carry the closing quote elsewhere.
-    let meant = shown(&job.title).replace('"', "'");
-    let mut s = flat(&format!("{ended}: run {} [job {}] {}; the job meant to (not checked): \"{meant}", run.id, job.id, shown(&run.summary)), REPORT_MAX.saturating_sub(1));
+    let meant = Shown::new(&job.title).into_string().replace('"', "'");
+    let mut s = Shown::line(&format!("{ended}: run {} [job {}] {}; the job meant to (not checked): \"{meant}", Shown::new(&run.id), job.id, Shown::new(&run.summary)), REPORT_MAX.saturating_sub(1)).into_string();
     s.push('"');
     s
 }
@@ -158,11 +232,13 @@ pub fn resolve_tool(name: &str, home: &str) -> Option<PathBuf> {
 }
 
 fn run_chitin(home: &str, argv: &[String], env: &[(String, String)]) -> Result<String> {
-    let bin = resolve_tool("chitin", home).ok_or_else(|| anyhow!("chitin not found in {:?}; set PRAXIS_CHITIN", tool_dirs(home)))?;
-    let out = Command::new(&bin).args(argv).envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).output().map_err(|e| anyhow!("could not start {}: {e}", bin.display()))?;
+    let bin = resolve_tool("chitin", home).ok_or_else(|| anyhow!("chitin not found in {}; set PRAXIS_CHITIN", Shown::new(&format!("{:?}", tool_dirs(home)))))?;
+    let out = Command::new(&bin).args(argv).envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).output().map_err(|e| anyhow!("could not start {}: {}", Shown::new(&bin.display().to_string()), Shown::new(&e.to_string())))?;
     let (so, se) = (String::from_utf8_lossy(&out.stdout).trim().to_string(), String::from_utf8_lossy(&out.stderr).trim().to_string());
     if !out.status.success() {
-        bail!("chitin {} failed ({}): {}", argv.first().map_or("", String::as_str), out.status, if se.is_empty() { if so.is_empty() { "no output".to_string() } else { so } } else { se });
+        // chitin's own output is outside text: escaped before it reaches the error.
+        let said = Shown::new(if se.is_empty() { if so.is_empty() { "no output" } else { &so } } else { &se });
+        bail!("chitin {} failed ({}): {said}", argv.first().map_or("", String::as_str), out.status);
     }
     Ok(so)
 }
@@ -171,7 +247,7 @@ fn run_chitin(home: &str, argv: &[String], env: &[(String, String)]) -> Result<S
 /// meta names the half, the node and the sha256 of the text, so the runner can refuse a text that changed on the way.
 /// `chitin say --as <seat> --meta op=<half> --meta node=<node> --meta digest=sha256:<hex> <runner> <text>`
 pub fn node_say_argv(seat: &str, runner: &str, node: &str, half: &str, body: &[u8]) -> Result<Vec<String>> {
-    let text = std::str::from_utf8(body).map_err(|_| anyhow!("the {half} request for {node} is not text; chitin carries text only"))?;
+    let text = std::str::from_utf8(body).map_err(|_| anyhow!("the {} request for {} is not text; chitin carries text only", Shown::new(half), Shown::new(node)))?;
     let meta = [format!("op={half}"), format!("node={node}"), format!("digest=sha256:{}", crate::digest::sha256_hex(body))];
     let mut v: Vec<String> = vec!["say".into(), "--as".into(), seat.into()];
     for m in meta {
@@ -188,9 +264,9 @@ pub fn node_say_argv(seat: &str, runner: &str, node: &str, half: &str, body: &[u
 pub fn done_ref(states: &str) -> Result<String> {
     let mut found = None;
     for line in states.lines().filter(|l| !l.trim().is_empty()) {
-        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| anyhow!("unreadable state line from chitin: {e}"))?;
+        let v: serde_json::Value = serde_json::from_str(line).map_err(|e| anyhow!("unreadable state line from chitin: {}", Shown::new(&e.to_string())))?;
         match v["state"].as_str() {
-            Some("declined") => bail!("the runner declined: {}", v["why"].as_str().unwrap_or("no reason given")),
+            Some("declined") => bail!("the runner declined: {}", Shown::new(v["why"].as_str().unwrap_or("no reason given"))),
             Some("done") => found = Some(v["ref"].as_str().or(v["artifact"].as_str()).map(str::to_string)),
             _ => {}
         }
@@ -425,6 +501,47 @@ mod tests {
         assert_eq!(at("--undo-how"), "job 0123456789ab: u; job ba9876543210: u");
         assert_eq!((q[q.len() - 2].as_str(), q[q.len() - 1].clone()), ("seat-a", batch_text(&batch)));
         assert_eq!(asker_env(&batch.asker), vec![("CHITIN_TITLE".to_string(), "seat-a".to_string())]);
+    }
+
+    /// Codex on ec70c17 (chitin.rs:98-104): the signing request's --ask/--why/--effect/--undo-how went through `flat`,
+    /// which replaced Cc only, so a Cf char (U+202E, U+2067, U+00AD) or U+2028/2029 reached Bobby's prompt. They are
+    /// `Shown` now; checked through the real argv builders, one job and a batch, on every argv element.
+    #[test]
+    fn hostile_words_never_reach_the_signing_request_argv_raw() {
+        const BAD: [char; 6] = ['\u{202E}', '\u{2067}', '\u{00AD}', '\u{2028}', '\u{2029}', '\n'];
+        let hostile = |w: &str| format!("{w}\u{202E}a\u{2067}b\u{00AD}c\u{2028}d\u{2029}e\nf");
+        let mk = |id: &str| {
+            let mut j = job(id, "t", None, false);
+            j.manifest.boundary = Boundary::Sandbox;
+            j.title = hostile("title");
+            j.why = hostile("why");
+            j.manifest.effect = hostile("effect");
+            j.manifest.undo = Some(hostile("undo"));
+            j
+        };
+        let one = queue_argv(&mk("0123456789ab"), Mode::Apply);
+        let b = Batch::of(&[mk("0123456789ab"), mk("ba9876543210")]).unwrap();
+        let many = queue_batch_argv(&b);
+        for q in [&one, &many] {
+            for a in q.iter() {
+                assert!(!a.chars().any(|c| BAD.contains(&c)), "a raw hidden char reached argv: {a:?}");
+            }
+            let at = |flag: &str| q[q.iter().position(|a| a == flag).unwrap() + 1].clone();
+            for (flag, word) in [("--ask", "title"), ("--why", "why"), ("--effect", "effect"), ("--undo-how", "undo")] {
+                let v = at(flag);
+                assert!(v.contains(&format!("{word}\\u{{202E}}a\\u{{2067}}b\\u{{00AD}}c\\u{{2028}}d\\u{{2029}}e\\u{{000A}}f")), "{flag}: {v}");
+            }
+        }
+        assert!(one[one.iter().position(|a| a == "--ask").unwrap() + 1].starts_with("Run: title\\u{202E}"));
+    }
+
+    #[test]
+    fn shown_escapes_by_category_and_keeps_only_newlines_when_asked() {
+        assert_eq!(Shown::new("a\u{202E}b\tc\nd").as_str(), "a\\u{202E}b\\u{0009}c\\u{000A}d");
+        assert_eq!(Shown::lines("a\u{202E}b\nc\r").as_str(), "a\\u{202E}b\nc\\u{000D}");
+        assert_eq!(Shown::new(Shown::new("x\u{2029}").as_str()), Shown::new("x\u{2029}"), "escaping twice reads the same");
+        assert_eq!(Shown::line("a  b\u{2028}c", 4).as_str(), "a b…");
+        assert_eq!(Shown::from("plain").to_string(), "plain");
     }
 
     #[test]

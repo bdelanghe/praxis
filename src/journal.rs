@@ -1,6 +1,7 @@
 //! The local write-ahead record: one append-only events file, content-addressed blobs, a consumed-approvals
 //! ledger. Everything in it is a fact; current state is folded from it (`fold`). Facto is the projection
 //! (`facto`), so a job queued while facto is down is not lost.
+use crate::chitin::Shown;
 use crate::digest::sha256_hex;
 use crate::model::{Job, Run, RunStart, ScriptImport, ScriptRetirement, Sitting, State};
 use crate::report::{ExecutionReport, Node};
@@ -127,14 +128,14 @@ impl Journal {
             if line.trim().is_empty() {
                 continue;
             }
-            out.push(serde_json::from_str(&line).map_err(|e| anyhow!("{}:{}: {e}", p.display(), n + 1))?);
+            out.push(serde_json::from_str(&line).map_err(|e| anyhow!("{}:{}: {}", Shown::new(&p.display().to_string()), n + 1, Shown::new(&e.to_string())))?);
         }
         Ok(out)
     }
 
     fn blob_path(&self, sha: &str) -> Result<PathBuf> {
         if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-            bail!("not a sha256: {sha:?}");
+            bail!("not a sha256: {}", Shown::new(&format!("{sha:?}")));
         }
         Ok(self.dir.join("blobs").join(sha))
     }
@@ -163,18 +164,36 @@ impl Journal {
 
     /// Single-use ledger: true the first time, false ever after (O_EXCL).
     pub fn consume(&self, approval: &str) -> Result<bool> {
-        if approval.is_empty() || !approval.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-            bail!("bad approval id {approval:?}");
-        }
-        match OpenOptions::new().create_new(true).write(true).mode(0o600).open(self.dir.join("consumed").join(approval)) {
+        match OpenOptions::new().create_new(true).write(true).mode(0o600).open(self.consumed_path(approval)?) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
 
-    pub fn is_consumed(&self, approval: &str) -> bool {
-        self.dir.join("consumed").join(approval).exists()
+    fn consumed_path(&self, approval: &str) -> Result<PathBuf> {
+        if approval.is_empty() || !approval.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            bail!("bad approval id {}", Shown::new(&format!("{approval:?}")));
+        }
+        Ok(self.dir.join("consumed").join(approval))
+    }
+
+    /// Was `approval` used up? Ok(true) when its entry is there, Ok(false) only when the OS says it is not (NotFound).
+    /// Any other answer (unreadable dir, a path part that is not a dir, an id that is not one) is an Err, never
+    /// "unused": a caller refuses on it (`path.exists()` said false on every error, which read as unused).
+    pub fn is_consumed(&self, approval: &str) -> Result<bool> {
+        let p = self.consumed_path(approval)?;
+        match fs::symlink_metadata(&p) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow!("cannot tell whether approval {approval} was used: {}", Shown::new(&e.to_string()))),
+        }
+    }
+
+    /// Tests read the ledger often; an error there fails the test, never reads as unused.
+    #[cfg(test)]
+    pub fn used(&self, approval: &str) -> bool {
+        self.is_consumed(approval).expect("the consumed ledger is readable")
     }
 }
 
@@ -263,8 +282,25 @@ mod tests {
         let j = Journal::open(t.path()).unwrap();
         assert!(j.consume("abc123").unwrap());
         assert!(!j.consume("abc123").unwrap());
-        assert!(j.is_consumed("abc123"));
+        assert!(j.used("abc123"));
+        assert!(!j.is_consumed("never").unwrap());
         assert!(j.consume("../x").is_err());
+        assert!(j.is_consumed("../x").is_err(), "an id that is not one is an error, never unused");
+    }
+
+    /// The ledger read fails closed (Codex on ec70c17, journal.rs:177): `exists()` said false on every I/O error, so an
+    /// unreadable entry read as unused. A `consumed` that is a file makes every lookup under it fail with ENOTDIR (as
+    /// root too), and that is an Err, not Ok(false).
+    #[test]
+    fn an_unreadable_consumed_entry_is_an_error_not_unused() {
+        let t = tempfile::tempdir().unwrap();
+        let j = Journal::open(t.path()).unwrap();
+        assert!(j.consume("abc123").unwrap());
+        fs::remove_dir_all(t.path().join("consumed")).unwrap();
+        fs::write(t.path().join("consumed"), b"not a dir").unwrap();
+        let e = j.is_consumed("abc123").unwrap_err().to_string();
+        assert!(e.contains("cannot tell whether approval abc123 was used"), "{e}");
+        assert!(j.is_consumed("other").is_err());
     }
 
     /// A use fact written before facts named their sign still parses, with no sign, and writes back byte for byte, so

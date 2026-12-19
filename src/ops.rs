@@ -1,6 +1,6 @@
 //! The verbs: queue, run, retire, resume. Each appends facts to the journal; none edits one.
 use crate::approval::{self, Refusal};
-use crate::chitin;
+use crate::chitin::{self, Shown};
 use crate::clock;
 use crate::digest::sha256_hex;
 use crate::fold::Snapshot;
@@ -70,7 +70,7 @@ pub fn new_sitting(j: &Journal, title: &str, asker: &str) -> Result<Sitting> {
 pub fn queue(j: &Journal, spec: QueueSpec, names: &crate::name::Spec) -> Result<Job> {
     let boundary = match spec.boundary {
         Some(b) => b,
-        None => default_boundary(&spec.kind).ok_or_else(|| anyhow!("unknown kind {:?}", spec.kind))?,
+        None => default_boundary(&spec.kind).ok_or_else(|| anyhow!("unknown kind \"{}\"", Shown::line(&spec.kind, 80)))?,
     };
     let script_sha256 = match &spec.script {
         Some(s) if !s.is_empty() => Some(j.put_blob(s)?),
@@ -89,7 +89,7 @@ pub fn queue(j: &Journal, spec: QueueSpec, names: &crate::name::Spec) -> Result<
     }
     if let Some(r) = &spec.sitting {
         if snap.sitting(&r.id).is_none() {
-            bail!("no sitting {}", r.id);
+            bail!("no sitting {}", Shown::line(&r.id, 80));
         }
     }
     // A seat has no deadline unless one is given (and then validation refuses it); every other kind gets 10 minutes.
@@ -166,10 +166,14 @@ pub fn queue_batch(j: &Journal, ids: &[String]) -> Result<approval::Batch> {
     let snap = Snapshot::from_events(&j.load()?);
     let mut jobs = vec![];
     for id in ids {
-        let job = snap.job(id).ok_or_else(|| anyhow!("no job {id}"))?;
+        let job = snap.job(id).ok_or_else(|| anyhow!("no job {}", Shown::line(id, 80)))?;
         match snap.state_of(id) {
             State::Waiting | State::Failed | State::AwaitingHands => {}
-            other => bail!("job {id} is {}; only a job still to be started is signed", other.as_str()),
+            other => bail!(
+                "job {} is {}; only a job still to be started is signed",
+                Shown::line(id, 80),
+                other.as_str()
+            ),
         }
         jobs.push(job.clone());
     }
@@ -182,10 +186,10 @@ pub fn retire(j: &Journal, id: &str, by: &str, reason: &str) -> Result<()> {
     }
     let snap = Snapshot::from_events(&j.load()?);
     if snap.job(id).is_none() && snap.sitting(id).is_none() {
-        bail!("no job or sitting {id}");
+        bail!("no job or sitting {}", Shown::line(id, 80));
     }
     if snap.job(id).map_or(false, |_| snap.state_of(id) == State::Retired) {
-        bail!("{id} is already retired");
+        bail!("{} is already retired", Shown::line(id, 80));
     }
     j.append(&Event::StateSet { at: clock::now_iso(), target: id.into(), state: State::Retired, by: by.into(), reason: reason.into() })?;
     // A retired step no longer holds up the hands step after it.
@@ -199,29 +203,13 @@ pub fn retire(j: &Journal, id: &str, by: &str, reason: &str) -> Result<()> {
 pub fn describe(snap: &Snapshot, id: &str) -> String {
     if let Some(j) = snap.job(id) {
         let st = snap.state_of(id);
-        let note = snap.state_note(id).map(|(at, by, why)| format!(" ({at} by {by}: {why})")).unwrap_or_default();
-        return format!("job {id} \"{}\": {}{note}", j.title, st.as_str());
+        let note = snap.state_note(id).map(|(at, by, why)| format!(" ({} by {}: {})", Shown::new(&at), Shown::new(&by), Shown::new(&why))).unwrap_or_default();
+        return format!("job {id} \"{}\": {}{note}", Shown::new(&j.title), st.as_str());
     }
     if let Some(s) = snap.sitting(id) {
-        return format!("sitting {id} \"{}\": {}", s.title, snap.sitting_state(id).as_str());
+        return format!("sitting {} \"{}\": {}", Shown::line(id, 80), Shown::new(&s.title), snap.sitting_state(id).as_str());
     }
-    format!("no job or sitting {id}")
-}
-
-/// Text as a reviewer must see it. Control characters (an escape sequence, a carriage return, a backspace) and
-/// the bidirectional overrides are written out, so a terminal cannot be made to hide, overwrite or reorder part of
-/// what is about to be signed. Tabs stay.
-pub fn visible(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\t' => out.push(c),
-            c if c.is_control() => out.extend(c.escape_default()),
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => out.extend(c.escape_unicode()),
-            c => out.push(c),
-        }
-    }
-    out
+    format!("no job or sitting {}", Shown::line(id, 80))
 }
 
 /// The review of a job's fields: every part of the manifest that `Job::digest` binds, so nothing is signed unseen.
@@ -271,7 +259,7 @@ pub fn review(job: &Job) -> String {
         (None, _) => "(the undo script below)".into(),
     }));
     rows.push(("digest", format!("sha256:{}", job.digest())));
-    rows.iter().map(|(k, v)| format!("{:<10} {}\n", format!("{k}:"), visible(v))).collect()
+    rows.iter().map(|(k, v)| format!("{:<10} {}\n", format!("{k}:"), Shown::new(v))).collect()
 }
 
 pub struct RunCtx {
@@ -328,7 +316,7 @@ fn run_line<'a>(snap: &Snapshot, job: &Job, apply: bool, inputs: impl Iterator<I
     let named = !job.name.is_empty() && snap.job_named(&job.name).map_or(false, |x| x.id == job.id);
     let mut line = format!("praxis run {}{}", if named { &job.name } else { &job.id }, if apply { " --apply" } else { "" });
     for (k, v) in inputs {
-        line.push_str(&format!(" --input {}", shell_word(&format!("{k}={v}"))));
+        line.push_str(&format!(" --input {}", shell_word(&Shown::new(&format!("{k}={v}")).to_string())));
     }
     line
 }
@@ -346,8 +334,8 @@ pub fn owner_of(env: &BTreeMap<String, String>) -> String {
 pub fn start_lock(j: &Journal) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let p = j.dir().join("start.lock");
-    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&p).map_err(|e| anyhow!("open {}: {e}", p.display()))?;
-    f.lock().map_err(|e| anyhow!("lock {}: {e}", p.display()))?;
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&p).map_err(|e| anyhow!("open {}: {}", Shown::new(&p.display().to_string()), Shown::new(&e.to_string())))?;
+    f.lock().map_err(|e| anyhow!("lock {}: {}", Shown::new(&p.display().to_string()), Shown::new(&e.to_string())))?;
     Ok(f)
 }
 
@@ -381,14 +369,14 @@ fn start_ticket_fields(job: &Job, inputs: &BTreeMap<String, String>, run_id: &st
 /// its start is the one the detached run checks the signature with, in place of its own, which has no terminal.
 pub fn check_detached_start_ticket(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, run_id: &str, ticket: &str) -> Result<Starter> {
     let snap = Snapshot::from_events(&j.load()?);
-    let job = snap.job(id).ok_or_else(|| anyhow!("no job {id}"))?;
+    let job = snap.job(id).ok_or_else(|| anyhow!("no job {}", Shown::line(id, 80)))?;
     let want = start_ticket_fields(job, inputs, run_id)?;
     let got = match serde_json::from_str::<serde_json::Value>(ticket.trim()) {
         Ok(got) if want.as_object().is_some_and(|w| w.iter().all(|(k, v)| got.get(k) == Some(v))) => got,
-        Ok(_) => bail!("START: run {run_id} was handed a start ticket for another run, job, digest, boundary or inputs; nothing was run"),
-        Err(_) => bail!("START: run {run_id} was not handed a start ticket; a detached run starts only from praxis run --apply in the foreground; nothing was run"),
+        Ok(_) => bail!("START: run {} was handed a start ticket for another run, job, digest, boundary or inputs; nothing was run", Shown::line(run_id, 80)),
+        Err(_) => bail!("START: run {} was not handed a start ticket; a detached run starts only from praxis run --apply in the foreground; nothing was run", Shown::line(run_id, 80)),
     };
-    let t: approval::StartTicket = serde_json::from_value(got).map_err(|_| anyhow!("{}", Refusal::Ticket(format!("run {run_id}: the start ticket names no approval or start"))))?;
+    let t: approval::StartTicket = serde_json::from_value(got).map_err(|_| anyhow!("{}", Refusal::Ticket(format!("run {}: the start ticket names no approval or start", Shown::line(run_id, 80)).into())))?;
     approval::starter_for_detached_run(&t, job, inputs, run_id, j).map_err(|e| anyhow!("{e}"))
 }
 
@@ -463,7 +451,7 @@ fn await_registration(j: &Journal, key: &str) -> Result<()> {
             return Ok(());
         }
         if let Some(r) = snap.run_end(key) {
-            bail!("run {key} never started: {}", r.summary);
+            bail!("run {} never started: {}", Shown::line(key, 80), Shown::new(&r.summary));
         }
         if std::time::Instant::now() > until {
             return Ok(());
@@ -475,7 +463,7 @@ fn await_registration(j: &Journal, key: &str) -> Result<()> {
 /// Run `id`'s line from the run list.
 pub fn run_line_of(j: &Journal, id: &str) -> Result<String> {
     let snap = Snapshot::from_events(&j.load()?);
-    let mut row = snap.run_row(id).ok_or_else(|| anyhow!("run {id} is not on the record"))?;
+    let mut row = snap.run_row(id).ok_or_else(|| anyhow!("run {} is not on the record", Shown::line(id, 80)))?;
     row.last_line = last_line(j, &snap, &row);
     Ok(run_list_line(&row))
 }
@@ -493,18 +481,18 @@ pub fn stop(j: &Journal, key: &str, node: &str, caller_env: &BTreeMap<String, St
     let snap = Snapshot::from_events(&j.load()?);
     let s = match find_start(&snap, key, true) {
         Some(s) if snap.run_end(&s.id).is_none() => s.clone(),
-        Some(s) => bail!("run {} has already ended: {}", s.id, run_line_of(j, &s.id)?),
+        Some(s) => bail!("run {} has already ended: {}", Shown::line(&s.id, 80), run_line_of(j, &s.id)?),
         None => match find_start(&snap, key, false) {
-            Some(s) => bail!("run {} has already ended: {}", s.id, run_line_of(j, &s.id)?),
+            Some(s) => bail!("run {} has already ended: {}", Shown::line(&s.id, 80), run_line_of(j, &s.id)?),
             None => return stop_legacy(key, caller_env, runs_dir),
         },
     };
     let me = owner_of(caller_env);
     if me != s.owner {
-        bail!("only its owner may stop run {}: {} started it, and you are {me}", s.id, s.owner);
+        bail!("only its owner may stop run {}: {} started it, and you are {}", Shown::line(&s.id, 80), Shown::line(&s.owner, 80), Shown::line(&me, 80));
     }
     if s.node != node {
-        bail!("run {} runs on {}, not on this node ({node}); stop it there", s.id, s.node);
+        bail!("run {} runs on {}, not on this node ({}); stop it there", Shown::line(&s.id, 80), Shown::line(&s.node, 80), Shown::line(&node, 80));
     }
     if pid_alive(s.pid) {
         // SAFETY: kill(2) takes plain integers and touches no memory of ours.
@@ -518,12 +506,12 @@ pub fn stop(j: &Journal, key: &str, node: &str, caller_env: &BTreeMap<String, St
         if !pid_alive(s.pid) {
             // Gone before it could record its end (it was stopped before the job began): record it here.
             if Snapshot::from_events(&j.load()?).run_end(&s.id).is_none() {
-                end_open_run(j, &s, format!("interrupted: stopped by {me}; its process (pid {}) ended before it recorded an end", s.pid), "was stopped")?;
+                end_open_run(j, &s, format!("interrupted: stopped by {}; its process (pid {}) ended before it recorded an end", Shown::line(&me, 80), s.pid), "was stopped")?;
             }
             break;
         }
         if std::time::Instant::now() > until {
-            bail!("sent SIGTERM to run {} (pid {}), but it has not ended after 10 s; check: praxis runs", s.id, s.pid);
+            bail!("sent SIGTERM to run {} (pid {}), but it has not ended after 10 s; check: praxis runs", Shown::line(&s.id, 80), s.pid);
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
@@ -538,13 +526,13 @@ fn follow_legacy(key: &str, runs_dir: &std::path::Path, out: &mut dyn FnMut(&str
         let rows = crate::live::legacy_rows(runs_dir);
         rows.iter().find(|r| r.id == key).or_else(|| rows.iter().find(|r| r.name == key)).cloned()
     };
-    let row = find().ok_or_else(|| anyhow!("no run has the id or name {key:?}; see praxis runs"))?;
+    let row = find().ok_or_else(|| anyhow!("no run has the id or name \"{}\"; see praxis runs", Shown::line(key, 80)))?;
     if row.log.is_empty() {
         out("this run has no log file (start-run.sh did not record one); praxis log shows nothing for it");
     }
     let (mut at, mut partial) = (0u64, String::new());
     loop {
-        let row = find().ok_or_else(|| anyhow!("run {key:?}'s record is gone"))?;
+        let row = find().ok_or_else(|| anyhow!("run \"{}\"'s record is gone", Shown::line(key, 80)))?;
         let ended = row.state != crate::model::RunState::Running;
         if !row.log.is_empty() {
             if let Ok(mut f) = std::fs::File::open(&row.log) {
@@ -577,15 +565,15 @@ fn stop_legacy(key: &str, caller_env: &BTreeMap<String, String>, runs_dir: &std:
         .iter()
         .find(|r| r.id == key)
         .or_else(|| rows.iter().find(|r| r.name == key && r.state == crate::model::RunState::Running))
-        .ok_or_else(|| anyhow!("no run has the id or name {key:?}; see praxis runs"))?;
+        .ok_or_else(|| anyhow!("no run has the id or name \"{}\"; see praxis runs", Shown::line(key, 80)))?;
     if row.state != crate::model::RunState::Running {
-        bail!("run {} has already ended: {}", row.id, run_list_line(row));
+        bail!("run {} has already ended: {}", Shown::line(&row.id, 80), run_list_line(row));
     }
     let me = owner_of(caller_env);
     if !row.owner.is_empty() && me != row.owner {
-        bail!("only its owner may stop run {}: {} started it, and you are {me}", row.id, row.owner);
+        bail!("only its owner may stop run {}: {} started it, and you are {}", Shown::line(&row.id, 80), Shown::line(&row.owner, 80), Shown::line(&me, 80));
     }
-    let pid = row.pid.ok_or_else(|| anyhow!("run {} has no recorded pid to stop", row.id))?;
+    let pid = row.pid.ok_or_else(|| anyhow!("run {} has no recorded pid to stop", Shown::line(&row.id, 80)))?;
     let id = row.id.clone();
     if pid_alive(pid) {
         // SAFETY: kill(2) takes plain integers and touches no memory of ours.
@@ -596,11 +584,11 @@ fn stop_legacy(key: &str, caller_env: &BTreeMap<String, String>, runs_dir: &std:
         let row = crate::live::legacy_rows(runs_dir).into_iter().find(|r| r.id == id);
         match &row {
             Some(r) if r.state != crate::model::RunState::Running => return Ok(run_list_line(r)),
-            _ if !pid_alive(pid) => return Ok(format!("sent SIGTERM to run {id} (pid {pid}); its process ended, waiting for job-name.sh to record it")),
+            _ if !pid_alive(pid) => return Ok(format!("sent SIGTERM to run {} (pid {pid}); its process ended, waiting for job-name.sh to record it", Shown::line(&id, 80))),
             _ => {}
         }
         if std::time::Instant::now() > until {
-            bail!("sent SIGTERM to run {id} (pid {pid}), but it has not ended after 10 s; check: praxis runs");
+            bail!("sent SIGTERM to run {} (pid {pid}), but it has not ended after 10 s; check: praxis runs", Shown::line(&id, 80));
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
@@ -700,7 +688,7 @@ fn last_line(j: &Journal, snap: &Snapshot, row: &crate::fold::RunRow) -> String 
                 .unwrap_or_else(|| run.summary.clone())
         }
     };
-    let line = visible(&line).replace('\t', " ");
+    let line = Shown::new(&line).to_string().replace('\t', " ");
     if line.chars().count() > 160 {
         format!("{}...", line.chars().take(160).collect::<String>())
     } else {
@@ -730,7 +718,7 @@ pub fn run_list_line(r: &crate::fold::RunRow) -> String {
         (s, _) => s.as_str().to_string(),
     };
     let node = if r.node.is_empty() { "an unknown node" } else { r.node.as_str() };
-    format!("{}: {state}, {}, on {node} ({}), run {}; last line: {}", visible(&r.name), if r.dry { "dry" } else { "apply" }, r.boundary.as_str(), r.id, r.last_line)
+    format!("{}: {state}, {}, on {} ({}), run {}; last line: {}", Shown::new(&r.name), if r.dry { "dry" } else { "apply" }, Shown::new(node), r.boundary.as_str(), Shown::new(&r.id), Shown::new(&r.last_line))
 }
 
 fn os_version() -> String {
@@ -747,10 +735,10 @@ fn os_version() -> String {
 pub fn announce_node(j: &Journal, id: &str, kind: Option<crate::place::NodeKind>, tags: Vec<String>, capabilities: Vec<String>, has_gui_session: bool) -> Result<crate::report::Node> {
     let plain = |s: &str| !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'));
     if !plain(id) {
-        bail!("node id {id:?} is not a plain name");
+        bail!("node id \"{}\" is not a plain name", Shown::line(id, 80));
     }
     if let Some(bad) = tags.iter().chain(capabilities.iter()).find(|s| !plain(s)) {
-        bail!("{bad:?} is not a plain tag or capability name");
+        bail!("\"{}\" is not a plain tag or capability name", Shown::line(bad, 80));
     }
     // 0 means "could not read it" (a sandboxed build, say); a requirement of min_mem_gb then fails closed.
     let mb = crate::report::mem_total_mb().unwrap_or(0);
@@ -772,7 +760,7 @@ pub struct RunResult {
 /// `run_id`: the id a detached start already printed, so its refusal is found under it.
 fn refused_run(job: &Job, why: &str, run_id: Option<&str>, starter: &Starter) -> Run {
     let now = clock::now_iso();
-    Run { id: run_id.map(String::from).unwrap_or_else(|| new_id(&format!("refused|{}", job.id))), job: job.id.clone(), name: job.name.clone(), started_at: now.clone(), ended_at: now, exit: None, signal: None, spawn_error: None, boundary_used: job.manifest.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary: format!("refused: {why}"), dry: false, started_by: Some(starter.clone()) }
+    Run { id: run_id.map(String::from).unwrap_or_else(|| new_id(&format!("refused|{}", job.id))), job: job.id.clone(), name: job.name.clone(), started_at: now.clone(), ended_at: now, exit: None, signal: None, spawn_error: None, boundary_used: job.manifest.boundary, env_digest: String::new(), output_digest: sha256_hex(b""), output_bytes: 0, approval: None, summary: format!("refused: {}", Shown::new(why)), dry: false, started_by: Some(starter.clone()) }
 }
 
 fn set(j: &Journal, id: &str, st: State, by: &str, reason: &str) -> Result<()> {
@@ -782,11 +770,11 @@ fn set(j: &Journal, id: &str, st: State, by: &str, reason: &str) -> Result<()> {
 /// Common gate for `run` and `resume`: the job exists, is not retired or finished, its sitting is not retired, it is
 /// next in its sitting, and is signed. It picks the approval; the caller uses it up.
 fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, mode: Mode) -> Result<(Job, approval::Intent)> {
-    let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {id}"))?;
+    let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {}", Shown::line(id, 80)))?;
     match snap.state_of(id) {
         State::Retired => bail!("{}", describe(snap, id)),
-        State::Done => bail!("job {id} is already done"),
-        State::Running => bail!("job {id} is already running{}", now_line(j, snap, id)),
+        State::Done => bail!("job {} is already done", Shown::line(id, 80)),
+        State::Running => bail!("job {} is already running{}", Shown::line(id, 80), now_line(j, snap, id)),
         State::Waiting | State::Failed | State::AwaitingHands => {}
     }
     // fleet:job-name/1: one live run per name, Praxis's or start-run.sh's (crate::live, the check both ask), and no
@@ -795,7 +783,7 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
         if let Some(why) = crate::live::check(snap, &ctx.runs_dir, &job.name, &job.id) {
             // A live Praxis run of the name also says where it is (its praxis runs line).
             let live = snap.open_named(&job.name).into_iter().find(|o| o.id != job.id && snap.state_of(&o.id) == State::Running);
-            bail!("{why}{}", live.map(|o| now_line(j, snap, &o.id)).unwrap_or_default());
+            bail!("{}{}", Shown::new(&why), live.map(|o| now_line(j, snap, &o.id)).unwrap_or_default());
         }
         let others: Vec<&Job> = snap.open_named(&job.name).into_iter().filter(|o| o.id != job.id).collect();
         if !others.is_empty() {
@@ -804,7 +792,7 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
     }
     // A node that runs one heavy job at a time (phobos): this one waits, its signature unused, until that one ends.
     if let Some(live) = crate::place::heavy_running(snap, &job, &ctx.node_id) {
-        bail!("waits: heavy job {} is running on {}, which runs one heavy job at a time", live.id, ctx.node_id);
+        bail!("waits: heavy job {} is running on {}, which runs one heavy job at a time", live.id, Shown::line(&ctx.node_id, 80));
     }
     // The verb this start is, and whether it ever starts this job (a hands step is only resumed, a script only run).
     let verb = approval::Verb::of_start(want_hands, &ctx.starter, mode);
@@ -812,11 +800,11 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
     if let Some(r) = &job.sitting {
         // Retiring a sitting withdraws all of it: the fact is on the sitting's id, not on each step.
         if snap.state_of(&r.id) == State::Retired {
-            let note = snap.state_note(&r.id).map(|(at, by, why)| format!(" ({at} by {by}: {why})")).unwrap_or_default();
-            bail!("job {id} is a step of sitting {}, which was retired{note}", r.id);
+            let note = snap.state_note(&r.id).map(|(at, by, why)| format!(" ({} by {}: {})", Shown::new(&at), Shown::new(&by), Shown::new(&why))).unwrap_or_default();
+            bail!("job {} is a step of sitting {}, which was retired{note}", Shown::line(id, 80), Shown::line(&r.id, 80));
         }
         if let Some(prior) = snap.steps(&r.id).into_iter().find(|s| s.sitting.as_ref().map_or(false, |x| x.ord < r.ord) && !matches!(snap.state_of(&s.id), State::Done | State::Retired)) {
-            bail!("step {} of the sitting waits for earlier step {} ({})", r.ord, prior.sitting.as_ref().map_or(0, |x| x.ord), prior.title);
+            bail!("step {} of the sitting waits for earlier step {} ({})", r.ord, prior.sitting.as_ref().map_or(0, |x| x.ord), Shown::new(&prior.title));
         }
     }
     let intents = approval::find_intents(&ctx.chitin_jobs_dir, id);
@@ -858,6 +846,7 @@ fn class_seats(ctx: &RunCtx, snap: &Snapshot, job: &Job, now: u64) -> Option<Vec
 /// classes existed.
 fn recorded_approval(ctx: &RunCtx, snap: &Snapshot, job: &Job, intent: &approval::Intent, now: u64) -> String {
     match job_class(ctx, snap, job, now) {
+        // A record key, matched byte for byte by `sign_use`: never escaped (escaping it would let a use go unmatched).
         Some(class) => format!("class:{}/{}", class.name, intent.signer),
         None => intent.id.clone(),
     }
@@ -868,7 +857,7 @@ pub fn check_placement(job: &Job, node_id: &str) -> Result<()> {
     match job.manifest.runs_on.as_deref() {
         None | Some("anywhere") => Ok(()),
         Some(n) if n == node_id => Ok(()),
-        Some(n) => bail!("job {} is placed on {n} and this node is {node_id}; it runs there (praxis sync-node pushes it)", job.id),
+        Some(n) => bail!("job {} is placed on {} and this node is {}; it runs there (praxis sync-node pushes it)", job.id, Shown::line(n, 80), Shown::line(node_id, 80)),
     }
 }
 
@@ -901,11 +890,15 @@ pub fn sign_state(j: &Journal, snap: &Snapshot, job: &Job, ctx: &RunCtx) -> appr
 /// - A fact with no `intent` (written before facts named their sign), recorded under a class as this signer's, made
 ///   inside this sign's window: `Unknown`. It may have used this sign or another of the same signer's, and the record
 ///   cannot say which, so the gate refuses the sign rather than guess.
+/// - The ledger cannot be read for this sign (`Journal::is_consumed` errs): `Unknown`, which the gate refuses
+///   (USE-UNKNOWN); an unreadable ledger is never taken as unused.
 /// - Else `Unused`.
 pub fn sign_use(j: &Journal, snap: &Snapshot, job: &Job, intent: &approval::Intent) -> approval::Use {
     let key = intent.use_key(&job.id);
-    if j.is_consumed(&key) {
-        return approval::Use::Used;
+    match j.is_consumed(&key) {
+        Ok(true) => return approval::Use::Used,
+        Ok(false) => {}
+        Err(_) => return approval::Use::Unknown,
     }
     let by_signer = |a: &str| a.starts_with("class:") && a.rsplit_once('/').map_or(false, |(_, signer)| signer == intent.signer);
     let in_window = |at: &str| clock::parse_iso(at).map_or(true, |t| t + approval::SKEW_SECS >= intent.signed_at && t <= intent.signed_at + approval::TTL_SECS);
@@ -942,11 +935,11 @@ pub fn check_start(j: &Journal, id: &str, ctx: &RunCtx) -> Result<()> {
 
 fn check(j: &Journal, id: &str, ctx: &RunCtx) -> Result<(Job, Vec<u8>, PathBuf)> {
     let snap = Snapshot::from_events(&j.load()?);
-    let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {id}"))?;
+    let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {}", Shown::line(id, 80)))?;
     check_placement(&job, &ctx.node_id)?;
     // This node's kind may refuse the job's work (phobos: no builds, compiles, tests, nix or large clones).
     crate::place::check_here(&snap, &job, &ctx.node_id)?;
-    let script = j.get_blob(job.script_sha256.as_deref().ok_or_else(|| anyhow!("job {id} is a hands step: use resume"))?)?;
+    let script = j.get_blob(job.script_sha256.as_deref().ok_or_else(|| anyhow!("job {} is a hands step: use resume", Shown::line(id, 80)))?)?;
     let work = j.dir().join("run");
     if !work.exists() {
         std::fs::create_dir_all(&work)?;
@@ -961,7 +954,7 @@ fn check(j: &Journal, id: &str, ctx: &RunCtx) -> Result<(Job, Vec<u8>, PathBuf)>
     // nothing then says it would change nothing.
     if dry {
         if let Err(why) = approval::verb_takes(&job, &approval::Verb::RunDry) {
-            bail!("{why}. Read it (praxis show {id}), then apply:\n{}", apply_line(&snap, &job, &ctx.inputs));
+            bail!("{}. Read it (praxis show {}), then apply:\n{}", Shown::new(&why), Shown::line(id, 80), apply_line(&snap, &job, &ctx.inputs));
         }
     }
     // A dry run needs a signature that covers it too (the script still runs), but never uses one up, moves the
@@ -1030,10 +1023,10 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
         }
         Err(e) => {
             if !dry {
-                set(j, id, State::Failed, "praxis", &format!("could not run: {e}"))?;
+                set(j, id, State::Failed, "praxis", &format!("could not run: {}", Shown::new(&e.to_string())))?;
             }
             // Its start is ended too, so the record shows no live run of it.
-            end_open_run(j, &start, format!("could not run: {e}"), "could not run")?;
+            end_open_run(j, &start, format!("could not run: {}", Shown::new(&e.to_string())), "could not run")?;
             return Err(e);
         }
     };
@@ -1050,7 +1043,7 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     // Item 18: a fleet-decisions script whose job just had its first real successful run is retired into
     // retired/ beside it, before the job is marked done. A failure here is said, and never fails the run.
     let script = if outcome.run.succeeded() {
-        crate::import::retire_scripts(j, Some(&job.id), true).map(|v| v.iter().map(|f| f.line(true)).collect::<Vec<String>>()).unwrap_or_else(|e| vec![format!("could not retire the imported script: {e:#}")])
+        crate::import::retire_scripts(j, Some(&job.id), true).map(|v| v.iter().map(|f| f.line(true)).collect::<Vec<String>>()).unwrap_or_else(|e| vec![format!("could not retire the imported script: {}", Shown::new(&format!("{e:#}")))])
     } else {
         vec![]
     };
@@ -1073,18 +1066,19 @@ pub struct Look {
 impl Look {
     /// The log of this look: one line for the look, one per job. Every wait says why and when it looks again.
     pub fn lines(&self, node: &str, next: &str) -> Vec<String> {
-        let mut v = vec![format!("serve-starts on {node}: looked at {}; started {}, left {}; next look {next}", self.at, self.started.len(), self.left.len())];
+        let mut v = vec![format!("serve-starts on {}: looked at {}; started {}, left {}; next look {next}", Shown::line(node, 80), self.at, self.started.len(), self.left.len())];
         for (id, r) in &self.started {
+            let id = Shown::line(id, 80);
             v.push(match r {
-                Ok(r) => format!("  started {id}: run {} {}; {}", r.run.id, r.run.summary, match &r.report {
+                Ok(r) => format!("  started {id}: run {} {}; {}", Shown::line(&r.run.id, 80), Shown::new(&r.run.summary), match &r.report {
                     Ok(_) => "reported to the asker over chitin".to_string(),
-                    Err(e) => format!("not reported to the asker: {e}"),
+                    Err(e) => format!("not reported to the asker: {}", Shown::new(&e.to_string())),
                 }),
-                Err(e) => format!("  could not start {id}: {e}"),
+                Err(e) => format!("  could not start {id}: {}", Shown::new(&e.to_string())),
             });
         }
         for (id, why) in &self.left {
-            v.push(format!("  left {id}: {why}; looks again {next}"));
+            v.push(format!("  left {}: {}; looks again {next}", Shown::line(id, 80), Shown::new(why)));
         }
         v
     }
@@ -1096,7 +1090,7 @@ impl Look {
 /// no timer: run it when chitin's jobs dir changes (a launchd WatchPaths or systemd path unit on it).
 pub fn serve_starts(j: &Journal, ctx: &RunCtx, on_line: &mut dyn FnMut(&str, &str)) -> Result<Look> {
     if ctx.starter.serve.as_deref() != Some(ctx.node_id.as_str()) {
-        bail!("serve-starts runs as node {}'s serve pass; this start is {}", ctx.node_id, ctx.starter.describe());
+        bail!("serve-starts runs as node {}'s serve pass; this start is {}", Shown::line(&ctx.node_id, 80), Shown::new(&ctx.starter.describe()));
     }
     let mut look = Look { at: clock::now_iso(), ..Default::default() };
     let snap = Snapshot::from_events(&j.load()?);
@@ -1122,7 +1116,7 @@ pub fn resume(j: &Journal, id: &str, ctx: &RunCtx) -> Result<()> {
     // Picked, not used up, until every check has passed: a refused resume must leave the signature usable.
     let (job, intent) = gate(j, &snap, id, ctx, true, Mode::Apply)?;
     if snap.state_of(id) != State::AwaitingHands {
-        bail!("step {id} is not waiting for hands yet (it is {})", snap.state_of(id).as_str());
+        bail!("step {} is not waiting for hands yet (it is {})", Shown::line(id, 80), snap.state_of(id).as_str());
     }
     if !j.consume(&intent.use_key(id))? {
         bail!("{}", Refusal::Replay);
@@ -1228,7 +1222,7 @@ mod tests {
         assert!(s.line(&job.id).contains("declares no dry mode") && !s.line(&job.id).contains("praxis run"), "{}", s.line(&job.id));
         w.ctx.apply = false;
         assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("declares no dry mode"));
-        assert!(!w.j.is_consumed("aabbccddeef1"));
+        assert!(!w.j.used("aabbccddeef1"));
 
         // A hands step: show and the review name `praxis resume`, never `praxis run` (finding 8, ops.rs:244); resume
         // takes the sign, and its use fact names it, so show then says used (finding 4).
@@ -1265,7 +1259,7 @@ mod tests {
         w.ctx.starter = Starter { uid: approval::own_uid(), terminal: None, serve: Some("other-node".into()) };
         let look = serve_starts(&w.j, &w.ctx, &mut |_, _| {}).unwrap();
         assert!(look.started.is_empty() && look.left.is_empty(), "the pass on other-node never looks at it: {:?}", look.left);
-        assert!(!w.j.is_consumed("112233445566"));
+        assert!(!w.j.used("112233445566"));
         w.ctx.node_id = "test-node".into();
         w.ctx.starter = Starter { uid: approval::own_uid(), terminal: None, serve: Some("test-node".into()) };
         // On its own node the pass refuses the same sign too (it names another node's pass), using nothing up.
@@ -1277,7 +1271,7 @@ mod tests {
         assert!(s.line(&phone.id).contains("serve-starts pass on test-node"), "{}", s.line(&phone.id));
         let look = serve_starts(&w.j, &w.ctx, &mut |_, _| {}).unwrap();
         assert_eq!(look.started.len(), 1, "{:?}", look.left);
-        assert!(w.j.is_consumed("112233445567") && !w.j.is_consumed("112233445566"));
+        assert!(w.j.used("112233445567") && !w.j.used("112233445566"));
     }
 
     /// Tests queue against a spec they write (crate::name::tests), never the shared file.
@@ -1370,7 +1364,7 @@ mod tests {
         sign(&w, &job, "aabbccddeeff");
         // the run needs an input nobody gave: refused before anything is used up
         assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("input WHO is required"));
-        assert!(!w.j.is_consumed("aabbccddeeff"));
+        assert!(!w.j.used("aabbccddeeff"));
     }
 
     #[test]
@@ -1385,6 +1379,34 @@ mod tests {
         assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("retired"));
         assert_eq!(describe(&snap, "ffffffffffff"), "no job or sitting ffffffffffff");
         assert!(retire(&w.j, &job.id, "x", "again").is_err());
+    }
+
+    /// Outside text reaches the human only through `Shown`: a hostile title, retire reason and id come out escaped, from
+    /// describe and from the gate's error alike, with no raw hidden character left in either.
+    #[test]
+    fn a_hostile_title_is_escaped_in_describe_and_the_gate_error() {
+        let hostile = "evil\u{202E}x\u{2067}y\u{00AD}z\u{2028}a\u{2029}b\nc";
+        let raw = ['\u{202E}', '\u{2067}', '\u{00AD}', '\u{2028}', '\u{2029}', '\n'];
+        let w = world();
+        let job = queue(&w.j, spec(&w, hostile, "echo")).unwrap();
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        let live = describe(&snap, &job.id);
+        assert!(live.contains("\\u{202E}") && live.contains("\\u{000A}"), "{live}");
+        assert!(!live.contains(&raw[..]), "{live:?}");
+
+        retire(&w.j, &job.id, "by\u{202E}", hostile).unwrap();
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        let d = describe(&snap, &job.id);
+        assert!(d.contains("\\u{202E}") && d.contains("\\u{000A}"), "{d}");
+        assert!(!d.contains(&raw[..]), "{d:?}");
+        let gate = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(gate.contains("\\u{202E}") && gate.contains("\\u{000A}"), "{gate}");
+        assert!(!gate.contains(&raw[..]), "{gate:?}");
+
+        let unknown = describe(&snap, hostile);
+        assert!(unknown.contains("\\u{202E}") && !unknown.contains(&raw[..]), "{unknown:?}");
+        let no_job = run_job(&w.j, hostile, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(no_job.contains("\\u{202E}") && !no_job.contains(&raw[..]), "{no_job:?}");
     }
 
     #[test]
@@ -1446,7 +1468,7 @@ mod tests {
         set(&w.j, &theirs.id, State::Running, "praxis", "run started").unwrap();
         let e = run_job(&w.j, &mine.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("is live") && e.contains(&theirs.id), "{e}");
-        assert!(!w.j.is_consumed("aabbccddeeff"), "a refused start does not use the signature");
+        assert!(!w.j.used("aabbccddeeff"), "a refused start does not use the signature");
         set(&w.j, &theirs.id, State::Done, "praxis", "exit 0").unwrap();
         assert!(run_job(&w.j, &mine.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
     }
@@ -1463,7 +1485,7 @@ mod tests {
         crate::live::tests::record(&w.ctx.runs_dir, "20261210T120000Z-land-home", serde_json::json!({"name": "land/home", "kind": "LAND-home", "pid": c.id(), "state": "running"}));
         let e = run_job(&w.j, &mine.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("is live") && e.contains("start-run run 20261210T120000Z-land-home"), "{e}");
-        assert!(!w.j.is_consumed("aabbccddeef0"), "a refused start does not use the signature");
+        assert!(!w.j.used("aabbccddeef0"), "a refused start does not use the signature");
         // the shell run ends without writing its end (its record still says running): it is stale, not live
         crate::live::tests::end(c);
         assert!(run_job(&w.j, &mine.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
@@ -1530,10 +1552,10 @@ mod tests {
         let e = run_job(&w.j, &start.id, &w.ctx, &mut |_, l| ran.push(l.to_string())).map(|r| r.run.summary).unwrap_err().to_string();
         assert!(e.contains("retired") && e.contains("the plan changed"), "{e}");
         assert!(ran.is_empty(), "a step of a retired sitting printed {ran:?}");
-        assert!(!w.j.is_consumed("a00000000001"), "the refusal does not use up the signature");
+        assert!(!w.j.used("a00000000001"), "the refusal does not use up the signature");
         let e = resume(&w.j, &hands.id, &w.ctx).unwrap_err().to_string();
         assert!(e.contains("retired"), "{e}");
-        assert!(!w.j.is_consumed("b00000000001"));
+        assert!(!w.j.used("b00000000001"));
     }
 
     #[test]
@@ -1577,7 +1599,7 @@ mod tests {
         sign(&w, &step, "c00000000001");
         let e = resume(&w.j, &step.id, &w.ctx).unwrap_err().to_string();
         assert!(e.contains("not waiting for hands yet"), "{e}");
-        assert!(!w.j.is_consumed("c00000000001"), "a refused resume leaves Bobby's signature usable");
+        assert!(!w.j.used("c00000000001"), "a refused resume leaves Bobby's signature usable");
     }
 
     #[test]
@@ -1589,7 +1611,7 @@ mod tests {
         sign(&w, &job, "aabbccddeeff");
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("placed on orthrus") && e.contains("test-node"), "{e}");
-        assert!(!w.j.is_consumed("aabbccddeeff"));
+        assert!(!w.j.used("aabbccddeeff"));
         assert!(Snapshot::from_events(&w.j.load().unwrap()).q_job_runs(&job.id, crate::fold::Page::first()).is_empty(), "not even a refusal run: it was never this node's job");
         for ok in [Some("test-node"), Some("anywhere"), None] {
             let mut s = spec(&w, "here", "echo hi");
@@ -1614,7 +1636,7 @@ mod tests {
         sign(&w, &build, "b00000000001");
         let e = run_job(&w.j, &build.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("cannot run on test-node") && e.contains("no build work"), "{e}");
-        assert!(!w.j.is_consumed("b00000000001") && runs(&build.id) == 0);
+        assert!(!w.j.used("b00000000001") && runs(&build.id) == 0);
         // other heavy work runs here, one job at a time: the second waits with its signature unused
         let first = heavy("first", "heavy");
         let second = heavy("second", "heavy");
@@ -1622,7 +1644,7 @@ mod tests {
         sign(&w, &second, "b00000000002");
         let e = run_job(&w.j, &second.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains(&format!("waits: heavy job {} is running on test-node", first.id)), "{e}");
-        assert!(!w.j.is_consumed("b00000000002"));
+        assert!(!w.j.used("b00000000002"));
         // light work does not wait for it
         let mut light = spec(&w, "light", "echo light");
         light.runs_on = Some("anywhere".into());
@@ -1692,7 +1714,7 @@ mod tests {
         w.ctx.secret_source = Box::new(crate::secrets::tests::Fake(BTreeMap::new()));
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("op-item"), "{e}");
-        assert!(!w.j.is_consumed("aabbccddeeff"));
+        assert!(!w.j.used("aabbccddeeff"));
         // found: runs, output scrubbed, nothing secret in the journal
         w.ctx.secret_source = Box::new(Counting(calls.clone()));
         let mut lines = vec![];
@@ -1725,7 +1747,7 @@ mod tests {
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).map(|r| r.run.summary).unwrap_err().to_string();
         assert!(e.contains("retired") && e.contains("changed my mind"), "{e}");
         assert!(lines.is_empty(), "the retired job printed {lines:?}");
-        assert!(!w.j.is_consumed("aabbccddeeff"), "the signature is not used up by a run that did not start");
+        assert!(!w.j.used("aabbccddeeff"), "the signature is not used up by a run that did not start");
         let snap = Snapshot::from_events(&w.j.load().unwrap());
         assert_eq!(snap.state_of(&job.id), State::Retired);
         assert!(snap.q_job_runs(&job.id, crate::fold::Page::first()).iter().all(|r| r.is_refusal()), "only the refusal is on the record");
@@ -1749,7 +1771,7 @@ mod tests {
         assert!(r.run.succeeded() && r.run.dry, "{}", r.run.summary);
         assert_eq!(lines, vec!["mode=dry"]);
         assert_eq!(r.apply_line.as_deref(), Some(format!("praxis run {} --apply", job.name).as_str()));
-        assert!(!w.j.is_consumed("aabbccddeeff"), "a dry run does not use the signature up");
+        assert!(!w.j.used("aabbccddeeff"), "a dry run does not use the signature up");
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&job.id), State::Waiting, "a dry run does not move the job");
 
         w.ctx.apply = true;
@@ -1757,7 +1779,7 @@ mod tests {
         let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
         assert!(r.run.succeeded() && !r.run.dry && r.apply_line.is_none());
         assert_eq!(lines, vec!["mode=apply"]);
-        assert!(w.j.is_consumed("aabbccddeeff"));
+        assert!(w.j.used("aabbccddeeff"));
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&job.id), State::Done);
     }
 
@@ -1778,7 +1800,7 @@ mod tests {
         let snap = Snapshot::from_events(&w.j.load().unwrap());
         assert!(snap.q_job_runs(&job.id, crate::fold::Page::first()).is_empty());
         assert_eq!(snap.state_of(&job.id), State::Waiting);
-        assert!(!w.j.is_consumed("aabbccddeeff"));
+        assert!(!w.j.used("aabbccddeeff"));
     }
 
     #[test]
@@ -1795,7 +1817,7 @@ mod tests {
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap_err().to_string();
         assert!(e.contains("MODE"), "{e}");
         assert!(lines.is_empty());
-        assert!(!w.j.is_consumed("aabbccddeeff"));
+        assert!(!w.j.used("aabbccddeeff"));
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&job.id), State::Waiting);
     }
 
@@ -1808,7 +1830,7 @@ mod tests {
         assert!(Snapshot::from_events(&w.j.load().unwrap()).q_job_runs(&job.id, crate::fold::Page::first())[0].is_refusal(), "the refusal is on the record");
         sign(&w, &job, "aabbccddeeff");
         check_start(&w.j, &job.id, &w.ctx).unwrap();
-        assert!(!w.j.is_consumed("aabbccddeeff"), "checking a start uses nothing up");
+        assert!(!w.j.used("aabbccddeeff"), "checking a start uses nothing up");
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&job.id), State::Waiting);
         w.ctx.run_id = Some("0123456789ab".into());
         let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap();
@@ -1917,7 +1939,7 @@ mod tests {
         w.ctx.apply = true;
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("is live") && e.contains("dddddddddddd") && e.contains("dry"), "{e}");
-        assert!(!w.j.is_consumed("aabbccddeeff"), "a refused start does not use the signature");
+        assert!(!w.j.used("aabbccddeeff"), "a refused start does not use the signature");
     }
 
     #[test]
@@ -2002,7 +2024,7 @@ mod tests {
         let mut lines = vec![];
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap_err().to_string();
         assert!(e.starts_with("START") && e.contains("no terminal"), "{e}");
-        assert!(lines.is_empty() && !w.j.is_consumed("aabbccddeeff"), "nothing ran and the approval is still Bobby's");
+        assert!(lines.is_empty() && !w.j.used("aabbccddeeff"), "nothing ran and the approval is still Bobby's");
         let snap = Snapshot::from_events(&w.j.load().unwrap());
         assert_eq!(snap.state_of(&job.id), State::Waiting);
         let tried = snap.q_job_runs(&job.id, crate::fold::Page::first());
@@ -2045,7 +2067,7 @@ mod tests {
         w.ctx.starter = bobby.clone();
         let e = run_job(&w.j, &phone.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.starts_with("START") && e.contains("serve-starts on test-node"), "{e}");
-        assert!(!w.j.is_consumed("112233445566"));
+        assert!(!w.j.used("112233445566"));
         w.ctx.starter = pass.clone();
         let look = serve_starts(&w.j, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
         assert_eq!(look.started.len(), 1, "{look:?}");
@@ -2065,7 +2087,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         // the job signed for a terminal start was never started by the pass; its approval is still Bobby's
         assert_eq!(snap.state_of(&hands_on.id), State::Waiting);
-        assert!(snap.q_job_runs(&hands_on.id, crate::fold::Page::first()).is_empty() && !w.j.is_consumed("aabbccddeeff"));
+        assert!(snap.q_job_runs(&hands_on.id, crate::fold::Page::first()).is_empty() && !w.j.used("aabbccddeeff"));
         w.ctx.starter = bobby;
         assert!(run_job(&w.j, &hands_on.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded(), "and Bobby starts it at a terminal");
     }
@@ -2110,7 +2132,7 @@ mod tests {
         sign(&w, &gone, "334455667788");
         let e = run_job(&w.j, &gone.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("no agent socket here"), "{e}");
-        assert!(!w.j.is_consumed("334455667788"));
+        assert!(!w.j.used("334455667788"));
     }
 
     #[test]
@@ -2145,7 +2167,7 @@ mod tests {
         if crate::sandbox::available() {
             // one signature, but the sitting's order still holds and a refused start uses nothing up
             assert!(run_job(&w.j, &second.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("waits for earlier step"));
-            assert!(!w.j.is_consumed(&format!("abababababab_{}", second.id)));
+            assert!(!w.j.used(&format!("abababababab_{}", second.id)));
             let mut lines = vec![];
             for j in [&first, &second] {
                 let r = run_job(&w.j, &j.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
@@ -2154,14 +2176,14 @@ mod tests {
             assert_eq!(lines, vec!["first", "second"]);
             let snap = Snapshot::from_events(&w.j.load().unwrap());
             assert_eq!(snap.sitting_state(&s.id), State::Done);
-            assert!(w.j.is_consumed(&format!("abababababab_{}", first.id)) && w.j.is_consumed(&format!("abababababab_{}", second.id)));
+            assert!(w.j.used(&format!("abababababab_{}", first.id)) && w.j.used(&format!("abababababab_{}", second.id)));
             // a job already done is not signed again
             assert!(queue_batch(&w.j, &[first.id.clone()]).unwrap_err().to_string().contains("is done"));
         } else {
             // no sandbox here: the batched jobs are refused, never run uncontained, and nothing is used up
             let e = run_job(&w.j, &first.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
             assert!(e.contains("boundary sandbox needs"), "{e}");
-            assert!(!w.j.is_consumed(&format!("abababababab_{}", first.id)));
+            assert!(!w.j.used(&format!("abababababab_{}", first.id)));
         }
         // the widenings were named, not signed: each waits for its own signature
         for (j, id) in [(&wide, "cdcdcdcdcdcd"), (&undeclared, "efefefefefef")] {
@@ -2229,7 +2251,7 @@ mod tests {
         assert!(refused.starts_with("NOT-THE-PERSON"), "{refused}");
         let refused = detached_start_ticket(&w.j, &covered, &BTreeMap::new(), "a1b2c3d4e5f6", &w.ctx).unwrap_err().to_string();
         assert!(refused.starts_with("NOT-THE-PERSON"), "{refused}");
-        assert!(!w.j.is_consumed("aabbccddeeff"));
+        assert!(!w.j.used("aabbccddeeff"));
 
         // A covered job its class's seat signs for the serve pass: show says signed, not started, and names the pass; the
         // pass starts it; the run is recorded under the class, and its use fact names the sign.
@@ -2269,7 +2291,7 @@ mod tests {
         let look = serve_starts(&w.j, &w.ctx, &mut |_, _| {}).unwrap();
         assert!(look.started.is_empty(), "{:?}", look.started.iter().map(|s| &s.0).collect::<Vec<_>>());
         assert!(look.left.iter().any(|(id, why)| *id == old.id && why.starts_with("USE-UNKNOWN")), "{:?}", look.left);
-        assert!(!w.j.is_consumed("ccddeeff0011"));
+        assert!(!w.j.used("ccddeeff0011"));
         w.ctx.starter = bobby;
 
         // The same seat's key, on a job no class covers, is refused: naming a seat in one class never

@@ -49,7 +49,7 @@ impl StartRule {
     pub fn line(&self) -> String {
         match self {
             StartRule::Uid { uid, terminal } => format!("uid {uid}{}", if *terminal { " at a terminal" } else { "" }),
-            StartRule::Serve { node, uid } => format!("{SERVE_STARTS} on {node} as uid {uid}"),
+            StartRule::Serve { node, uid } => format!("{SERVE_STARTS} on {} as uid {uid}", crate::chitin::Shown::new(node)),
         }
     }
     pub fn parse(s: &str) -> Option<StartRule> {
@@ -90,7 +90,7 @@ pub fn batch_sign_url(base: &str, b: &Batch) -> Result<String, String> {
 }
 
 fn sign_link(base: &str, query: &str) -> Result<String, String> {
-    let bad = |why: &str| Err(format!("{SIGN_URL_BASE_ENV} {base:?} {why}"));
+    let bad = |why: &str| Err(format!("{SIGN_URL_BASE_ENV} {:?} {why}", crate::chitin::Shown::new(base).as_str()));
     let Some(rest) = base.strip_prefix("https://") else { return bad("is not an https address") };
     let host = rest.split(&['/', '?'][..]).next().unwrap_or("");
     if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')) {
@@ -178,10 +178,10 @@ pub fn intent_text_for(job: &Job, mode: Mode) -> String {
 }
 
 pub fn intent_text_with(job: &Job, mode: Mode, sign_url: Option<&str>) -> String {
-    let name = if job.name.is_empty() { String::new() } else { format!("\npraxis-name: {}", job.name) };
+    let name = if job.name.is_empty() { String::new() } else { format!("\npraxis-name: {}", crate::chitin::Shown::new(&job.name)) };
     // Not cut to a length like the title: a cut link is a broken one. Every hidden char (Cc, Cf, U+2028/2029) shows as
     // `\u{XXXX}`, the same escape the reports use (`chitin::shown`), so none can add a line or reorder what Bobby reads.
-    let sign = sign_url.map(|u| format!("\npraxis-sign: {}", crate::chitin::shown(u))).unwrap_or_default();
+    let sign = sign_url.map(|u| format!("\npraxis-sign: {}", crate::chitin::Shown::new(u))).unwrap_or_default();
     let start = StartRule::for_job(job).line();
     format!("praxis-job: {}\npraxis-digest: sha256:{}\npraxis-mode: {}\npraxis-boundary: {}\npraxis-start: {start}{name}{sign}\npraxis: {}", job.id, job.digest(), mode.as_str(), job.manifest.boundary.as_str(), one_line(&job.title))
 }
@@ -199,7 +199,7 @@ pub fn mode_ok(intent: &Intent, want: Mode) -> Result<(), Refusal> {
 /// A title as Bobby reads it in the signed text: every hidden char (Cc, Cf, U+2028/2029) shows as `\u{XXXX}`, the same
 /// escape the reports use (`chitin::shown`), so none can add a line or reorder the line; then cut to 120 chars.
 fn one_line(s: &str) -> String {
-    crate::chitin::shown(s).chars().take(120).collect()
+    crate::chitin::Shown::new(s).as_str().chars().take(120).collect()
 }
 
 /// The only title whose approval runs a job: praxis queues every intent as this title (src/chitin.rs).
@@ -264,16 +264,16 @@ impl Batch {
             }
         }
         if safe.is_empty() {
-            let named = left_out.iter().map(|(j, w)| format!("{} {}: {}", j.id, j.name, reasons(w))).collect::<Vec<_>>().join(" | ");
+            let named = left_out.iter().map(|(j, w)| format!("{} {}: {}", j.id, crate::chitin::Shown::new(&j.name), crate::chitin::Shown::new(&reasons(w)))).collect::<Vec<_>>().join(" | ");
             return Err(format!("nothing to batch: each job widens what it may do, and a widening is signed alone; queue it alone (praxis queue, without --no-chitin) [{named}]"));
         }
         let asker = safe[0].asker.clone();
         if let Some(o) = safe.iter().find(|j| j.asker != asker) {
-            return Err(format!("a batch is asked for by one seat: {} is from {asker}, {} is from {}", safe[0].id, o.id, o.asker));
+            return Err(format!("a batch is asked for by one seat: {} is from {}, {} is from {}", safe[0].id, crate::chitin::Shown::new(&asker), o.id, crate::chitin::Shown::new(&o.asker)));
         }
         let start = StartRule::for_job(&safe[0]);
         if let Some(o) = safe.iter().find(|j| StartRule::for_job(j) != start) {
-            return Err(format!("a batch is started one way: {} starts by {}, {} by {}", safe[0].id, start.line(), o.id, StartRule::for_job(o).line()));
+            return Err(format!("a batch is started one way: {} starts by {}, {} by {}", safe[0].id, crate::chitin::Shown::new(&start.line()), o.id, crate::chitin::Shown::new(&StartRule::for_job(o).line())));
         }
         let digest = crate::digest::sha256_hex(batch_lines(&safe).as_bytes());
         Ok(Batch { id: digest[..12].to_string(), digest, asker, start, jobs: safe, left_out })
@@ -281,7 +281,7 @@ impl Batch {
 }
 
 fn batch_lines(jobs: &[Job]) -> String {
-    jobs.iter().map(|j| format!("{BATCH_JOB}{} sha256:{} {}", j.id, j.digest(), j.name)).collect::<Vec<_>>().join("\n")
+    jobs.iter().map(|j| format!("{BATCH_JOB}{} sha256:{} {}", j.id, j.digest(), crate::chitin::Shown::new(&j.name))).collect::<Vec<_>>().join("\n")
 }
 
 /// The text of a batch intent: what Bobby reads on the sign page. One line per job (id, digest, name), the start
@@ -292,7 +292,7 @@ pub fn batch_text(b: &Batch) -> String {
 }
 
 pub fn batch_text_with(b: &Batch, sign_url: Option<&str>) -> String {
-    let flat = crate::chitin::shown;
+    let flat = |s: &str| crate::chitin::Shown::new(s);
     // praxis-batch-id and praxis-batch-digest are what the sign page matches a `?batch=<id>&digest=sha256:<hex>` link
     // against (chitin#211), as it matches praxis-job and praxis-digest for one job's link.
     // A batch is asked for to start its jobs, so it is signed for apply, which covers a dry run of each too
@@ -316,7 +316,7 @@ pub fn batch_text_with(b: &Batch, sign_url: Option<&str>) -> String {
         t.push_str(&format!("\npraxis-sign: {}", flat(u)));
     }
     let titles = b.jobs.iter().map(|j| j.title.as_str()).collect::<Vec<_>>().join("; ");
-    t.push_str(&format!("\npraxis: {} jobs from {}: {}", b.jobs.len(), b.asker, one_line(&titles)));
+    t.push_str(&format!("\npraxis: {} jobs from {}: {}", b.jobs.len(), flat(&b.asker), one_line(&titles)));
     t
 }
 
@@ -409,7 +409,7 @@ pub enum Refusal {
     /// A batch signature names a job that widens; a widening is signed alone.
     Widening { reasons: String },
     /// A detached run's start ticket does not hold (`starter_for_detached_run`).
-    Ticket(String),
+    Ticket(crate::chitin::Shown),
     /// A use the record cannot place: written under a class record, before uses named their sign, so it may have been
     /// this one (`ops::sign_use`). Refused, never taken as unused.
     UseUnknown,
@@ -418,7 +418,17 @@ pub enum Refusal {
 }
 
 impl fmt::Display for Refusal {
+    /// The whole text is escaped on the way out (`chitin::Shown`), so no field (signer, verifier, signed text, names,
+    /// reasons, a ticket's cause) can reach a person with a hidden char intact.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut raw = String::new();
+        self.write_raw(&mut raw)?;
+        f.write_str(crate::chitin::Shown::new(&raw).as_str())
+    }
+}
+
+impl Refusal {
+    fn write_raw(&self, f: &mut impl fmt::Write) -> fmt::Result {
         match self {
             Refusal::NoApproval => write!(f, "NOT-APPROVED: nothing signed for this job; approve it first"),
             Refusal::WrongJob => write!(f, "BIND-JOB: the signed text names a different job"),
@@ -612,7 +622,7 @@ impl Verb {
             Verb::RunDry => format!("`praxis run {job_id}` (dry)"),
             Verb::RunApply => format!("`praxis run {job_id} --apply`"),
             Verb::Resume => format!("`praxis resume {job_id}`"),
-            Verb::Serve(n) => format!("`praxis serve-starts` on {n}"),
+            Verb::Serve(n) => format!("`praxis serve-starts` on {}", crate::chitin::Shown::new(n)),
         }
     }
 }
@@ -626,8 +636,8 @@ pub fn verb_takes(job: &Job, verb: &Verb) -> Result<(), String> {
         (Verb::RunDry | Verb::RunApply | Verb::Serve(_), Some(_)) => Err(format!("job {} is a hands step: use resume, not run", job.id)),
         (Verb::RunDry, None) if !job.manifest.dry_mode => Err(format!("job {} declares no dry mode (queue --dry-mode), so a dry run would not be safe and its script was not run", job.id)),
         (Verb::Serve(n), None) if job.manifest.start_on_sign.as_deref() != Some(n.as_str()) => Err(match &job.manifest.start_on_sign {
-            Some(m) => format!("the serve-starts pass on {n} never starts job {}: it was queued to start on {m}", job.id),
-            None => format!("the serve-starts pass on {n} never starts job {}: it was not queued to start on a sign (queue --start-on-sign)", job.id),
+            Some(m) => format!("the serve-starts pass on {} never starts job {}: it was queued to start on {}", crate::chitin::Shown::new(n), job.id, crate::chitin::Shown::new(m)),
+            None => format!("the serve-starts pass on {} never starts job {}: it was not queued to start on a sign (queue --start-on-sign)", crate::chitin::Shown::new(n), job.id),
         }),
         _ => Ok(()),
     }
@@ -692,7 +702,7 @@ impl SignState {
             ),
             SignState::Used { intent, signed_at } => format!("sign: signed at {} (intent {intent}); a run used it (praxis runs)", iso(*signed_at)),
             SignState::Lapsed { intent, signed_at, until } => format!("sign: signed at {} (intent {intent}), never started; the sign lapsed at {}. Sign again, then start it inside the window", iso(*signed_at), iso(*until)),
-            SignState::DoesNotHold { intent, signed_at, why } => format!("sign: signed at {} (intent {intent}), but it cannot start this job: {why}", iso(*signed_at)),
+            SignState::DoesNotHold { intent, signed_at, why } => format!("sign: signed at {} (intent {intent}), but it cannot start this job: {}", iso(*signed_at), crate::chitin::Shown::new(why)),
         }
     }
 
@@ -718,7 +728,7 @@ fn what_starts(job_id: &str, verb: &Verb, start: &StartRule) -> String {
     let who = match start {
         StartRule::Uid { uid, terminal: true } => format!("uid {uid} at a terminal"),
         StartRule::Uid { uid, terminal: false } => format!("uid {uid}"),
-        StartRule::Serve { node, uid } => format!("the serve-starts pass on {node} as uid {uid}"),
+        StartRule::Serve { node, uid } => format!("the serve-starts pass on {} as uid {uid}", crate::chitin::Shown::new(node)),
     };
     let cmd = verb.command(job_id);
     match verb {
@@ -797,7 +807,7 @@ impl StartTicket {
     /// ticket made by hand (by a process with no terminal) names no issued key and is refused.
     /// Fails closed: a ticket that cannot be written out has no key, so it is neither issued nor redeemed.
     fn issued_key(&self) -> Result<String, Refusal> {
-        let canon = serde_json::to_string(self).map_err(|e| Refusal::Ticket(format!("run {}: the start ticket could not be written out: {e}", self.run)))?;
+        let canon = serde_json::to_string(self).map_err(|e| Refusal::Ticket(format!("run {}: the start ticket could not be written out: {}", crate::chitin::Shown::new(&self.run), crate::chitin::Shown::new(&format!("{e:#}"))).into()))?;
         Ok(format!("start-ticket_{}_{}", self.run, &crate::digest::sha256_hex(canon.as_bytes())[..32]))
     }
     fn redeemed_key(&self) -> String {
@@ -808,7 +818,7 @@ impl StartTicket {
 /// sha256 of the inputs as the start was given them.
 /// Fails closed: inputs that cannot be written out have no digest, never the digest of an empty string.
 pub fn inputs_digest(inputs: &std::collections::BTreeMap<String, String>) -> Result<String, Refusal> {
-    let canon = serde_json::to_string(inputs).map_err(|e| Refusal::Ticket(format!("the start's inputs could not be written out: {e}")))?;
+    let canon = serde_json::to_string(inputs).map_err(|e| Refusal::Ticket(format!("the start's inputs could not be written out: {}", crate::chitin::Shown::new(&format!("{e:#}"))).into()))?;
     Ok(crate::digest::sha256_hex(canon.as_bytes()))
 }
 
@@ -820,8 +830,8 @@ pub fn issue_start_ticket(job: &Job, inputs: &std::collections::BTreeMap<String,
     let t = StartTicket { run: run_id.into(), job: job.id.clone(), digest: job.digest(), boundary: job.manifest.boundary.as_str().into(), inputs: inputs_digest(inputs)?, intent: i.id.clone(), starter: starter.clone() };
     match journal.consume(&t.issued_key()?) {
         Ok(true) => Ok(t),
-        Ok(false) => Err(Refusal::Ticket(format!("run {run_id} already has a start ticket"))),
-        Err(e) => Err(Refusal::Ticket(format!("run {run_id}: the start ticket could not be recorded: {e:#}"))),
+        Ok(false) => Err(Refusal::Ticket(format!("run {} already has a start ticket", crate::chitin::Shown::new(run_id)).into())),
+        Err(e) => Err(Refusal::Ticket(format!("run {}: the start ticket could not be recorded: {}", crate::chitin::Shown::new(run_id), crate::chitin::Shown::new(&format!("{e:#}"))).into())),
     }
 }
 
@@ -831,7 +841,7 @@ pub fn issue_start_ticket(job: &Job, inputs: &std::collections::BTreeMap<String,
 /// (`ops::start_plan` with the returned start), so an expired, replayed or changed signature is still refused.
 /// Every failure names its cause; one that is not the ticket's (the record could not be read or written) refuses too.
 pub fn starter_for_detached_run(ticket: &StartTicket, job: &Job, inputs: &std::collections::BTreeMap<String, String>, run_id: &str, journal: &Journal) -> Result<Starter, Refusal> {
-    let bad = |why: &str| Err(Refusal::Ticket(format!("run {run_id}: {why}")));
+    let bad = |why: &str| Err(Refusal::Ticket(format!("run {}: {}", crate::chitin::Shown::new(run_id), crate::chitin::Shown::new(why)).into()));
     if ticket.run != run_id || ticket.job != job.id {
         return bad("the start ticket is for another run or job");
     }
@@ -844,8 +854,11 @@ pub fn starter_for_detached_run(ticket: &StartTicket, job: &Job, inputs: &std::c
     if ticket.starter.uid != own_uid() || ticket.starter.serve.is_some() {
         return bad("the start ticket is for another account or start");
     }
-    if !journal.is_consumed(&ticket.issued_key()?) {
-        return bad("no terminal start issued this start ticket");
+    // An unreadable ticket ledger is a refusal, never "unused" and never "issued".
+    match journal.is_consumed(&ticket.issued_key()?) {
+        Ok(true) => {}
+        Ok(false) => return bad("no terminal start issued this start ticket"),
+        Err(e) => return bad(&format!("the start ticket's issue could not be read: {e:#}")),
     }
     match journal.consume(&ticket.redeemed_key()) {
         Ok(true) => Ok(ticket.starter.clone()),
@@ -1202,7 +1215,7 @@ mod tests {
         let e = pick(&j, &dry, &jr, &me, 1100, Mode::Apply).unwrap_err();
         assert!(matches!(e, Refusal::WrongMode { .. }) && e.to_string().starts_with("MODE"), "{e}");
         assert_eq!(authorize(&j, &dry, &jr, &me, 1100, Mode::Apply).unwrap_err(), e, "and nothing is used up trying");
-        assert!(!jr.is_consumed("i1"));
+        assert!(!jr.used("i1"));
         assert_eq!(pick(&j, &dry, &jr, &me, 1100, Mode::Dry).unwrap().id, "i1", "a dry signature covers a dry run");
         let apply = vec![at(intent_text(&j))];
         assert_eq!(field(&apply[0].text, "praxis-mode"), Some("apply"));
@@ -1232,7 +1245,7 @@ mod tests {
         // at the terminal: the ticket is issued, nothing is used up yet
         let t = foreground_start_ticket(&j, &inputs, "aaaaaaaaaaaa", &intents, &jr, &at_terminal(), 1100).unwrap();
         assert_eq!((t.intent.as_str(), t.boundary.as_str(), t.digest.clone()), ("i1", "none", j.digest()));
-        assert!(!jr.is_consumed(&intents[0].use_key(&j.id)));
+        assert!(!jr.used(&intents[0].use_key(&j.id)));
         assert!(foreground_start_ticket(&j, &inputs, "aaaaaaaaaaaa", &intents, &jr, &at_terminal(), 1100).is_err(), "one ticket per run");
         // what the detached run may not start on: another run, a changed job or boundary, other inputs, a made-up ticket
         let refused = |t: &StartTicket, job: &Job, inputs: &std::collections::BTreeMap<String, String>, run: &str| matches!(starter_for_detached_run(t, job, inputs, run, &jr), Err(Refusal::Ticket(_)));
@@ -1253,6 +1266,42 @@ mod tests {
         assert_eq!(authorize(&j, &intents, &jr, &starter, 1100, Mode::Apply).unwrap().id, "i1");
         assert!(refused(&t, &j, &inputs, "aaaaaaaaaaaa"), "a ticket starts one run once");
         assert!(Refusal::Ticket("x".into()).to_string().starts_with("START"));
+    }
+
+    #[test]
+    fn a_ticket_refusal_escapes_a_hostile_run_id() {
+        let d = tempfile::tempdir().unwrap();
+        let journal = Journal::open(d.path()).unwrap();
+        let j = job("0123456789ab", "t", None, false);
+        let i = signed(&j, "i1", 1000);
+        let starter = Starter { uid: own_uid(), terminal: Some("/dev/ttys009".into()), serve: None };
+        let hostile = "r\u{202E}x\u{2067}y\u{00AD}z\u{2028}w\u{2029}v\nq";
+        let e = issue_start_ticket(&j, &Default::default(), hostile, &i, &journal, &starter).unwrap_err().to_string();
+        let raw = ['\u{202E}', '\u{2067}', '\u{00AD}', '\u{2028}', '\u{2029}', '\n'];
+        assert!(!e.chars().any(|c| raw.contains(&c)), "{e:?}");
+        assert!(e.contains("\\u{202E}") && e.contains("\\u{000A}"), "{e:?}");
+        let np = Refusal::NotThePerson { signer: "a\u{202E}b".into(), verifier: "v".into() }.to_string();
+        assert!(np.contains("\\u{202E}") && !np.contains('\u{202E}'), "{np:?}");
+    }
+
+    #[test]
+    fn an_unreadable_ticket_ledger_refuses_the_detached_start() {
+        let d = tempfile::tempdir().unwrap();
+        let jr = Journal::open(d.path()).unwrap();
+        let j = job("0123456789ab", "t", None, false);
+        let intents = vec![signed(&j, "i1", 1000)];
+        let inputs: std::collections::BTreeMap<String, String> = [("WHO".to_string(), "bobby".to_string())].into();
+        let t = foreground_start_ticket(&j, &inputs, "aaaaaaaaaaaa", &intents, &jr, &at_terminal(), 1100).unwrap();
+        // the ledger directory becomes a file: every lookup under it fails with ENOTDIR, which is not "not found"
+        fs::remove_dir_all(jr.dir().join("consumed")).unwrap();
+        fs::write(jr.dir().join("consumed"), b"x").unwrap();
+        match starter_for_detached_run(&t, &j, &inputs, "aaaaaaaaaaaa", &jr) {
+            Err(Refusal::Ticket(why)) => {
+                let why = why.to_string();
+                assert!(why.contains("could not be read") && !why.contains("no terminal start issued"), "{why}");
+            }
+            other => panic!("an unreadable ledger must refuse, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1281,7 +1330,7 @@ mod tests {
         let headless = Starter { uid: own_uid(), terminal: None, serve: None };
         let e = authorize(&j, &[i.clone()], &jr, &headless, 1100, Mode::Apply).unwrap_err();
         assert!(matches!(e, Refusal::WrongStarter { .. }) && e.to_string().starts_with("START"), "{e}");
-        assert!(!jr.is_consumed("i1"), "a refused start uses nothing up");
+        assert!(!jr.used("i1"), "a refused start uses nothing up");
         // another account, even at a terminal, does not either
         let other = Starter { uid: own_uid().wrapping_add(1), terminal: Some("/dev/pts/3".into()), serve: None };
         assert!(matches!(authorize(&j, &[i.clone()], &jr, &other, 1100, Mode::Apply), Err(Refusal::WrongStarter { .. })));
@@ -1441,7 +1490,7 @@ mod tests {
         let mut widened = b.clone();
         widened.manifest.network = true;
         assert!(matches!(authorize(&widened, &[i.clone()], &jr, &me, 1100, Mode::Apply), Err(Refusal::Mismatch { .. })), "widened after signing: a new signature, alone");
-        assert!(!jr.is_consumed(&i.use_key(&b.id)), "a refused job uses nothing up");
+        assert!(!jr.used(&i.use_key(&b.id)), "a refused job uses nothing up");
         assert_eq!(authorize(&a, &[i.clone()], &jr, &me, 1100, Mode::Apply).unwrap().id, "i1", "the unchanged job still runs");
         assert_eq!(authorize(&b, &[i.clone()], &jr, &me, 1100, Mode::Apply).unwrap().id, "i1", "and so does the one as it was signed");
     }
@@ -1465,7 +1514,7 @@ mod tests {
         forged.text = format!("{}\n{BATCH_JOB}{} sha256:{} {}", i.text, w.id, w.digest(), w.name);
         let e = authorize(&w, &[forged], &jr, &me, 1100, Mode::Apply).unwrap_err();
         assert!(matches!(e, Refusal::Widening { .. }) && e.to_string().starts_with("WIDENING") && e.to_string().contains("ssh agent"), "{e}");
-        assert!(!jr.is_consumed(&format!("i1_{}", w.id)));
+        assert!(!jr.used(&format!("i1_{}", w.id)));
         // its own signature, alone, starts it; the safe job runs on the batch
         assert_eq!(authorize(&w, &[signed(&w, "i2", 1000)], &jr, &me, 1100, Mode::Apply).unwrap().id, "i2");
         assert_eq!(authorize(&a, &[i.clone()], &jr, &me, 1100, Mode::Apply).unwrap().id, "i1");
