@@ -25,7 +25,19 @@ pub enum Event {
     ApprovalConsumed { at: String, approval: String, job: String },
     /// The chooser's pick for a job signed `runs_on: anywhere`, recorded when sync-node sends it there. The first one
     /// for a job is its claim: the job goes to that node only, and every other node refuses it. Not signed (`place`).
-    JobPlaced { at: String, job: String, node: String, why: String },
+    ///
+    /// `uses_checked`: the dispatch that wrote it held the start lock and saw no use of a sign for the job and no open
+    /// start of it on the node that held it. A node takes an `anywhere` job only with that word (`place::check_here`);
+    /// a placement without it, written before this field existed, leaves the job's use unknown there, so it is refused.
+    /// Written only when true, so a placement written before keeps its line and its hash.
+    JobPlaced {
+        at: String,
+        job: String,
+        node: String,
+        why: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        uses_checked: bool,
+    },
     /// A run is starting (who, what, where, which process and log). Its end is the RunRecorded with its id.
     RunStarted { at: String, start: RunStart },
     /// A fleet-decisions script became this job; it is retired after the job's first real run.

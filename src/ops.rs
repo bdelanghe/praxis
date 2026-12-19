@@ -815,7 +815,16 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
     let intents = approval::find_intents(&ctx.chitin_jobs_dir, id);
     let now = clock::now_secs();
     let seats = class_seats(ctx, snap, &job, now);
-    let intent = approval::pick_as(&job, &intents, j, &ctx.starter, now, mode, seats.as_deref()).map_err(|e: Refusal| anyhow!("{e}"))?;
+    // A sign whose use for this job is on the record from another node (synced `ApprovalConsumed`) is not offered to
+    // the gate; if it was the only one that would have passed, the refusal is the replay it is.
+    let (fresh, used_elsewhere): (Vec<_>, Vec<_>) = intents.into_iter().partition(|i| j.is_consumed(&i.use_key(id)) || !sign_consumed(j, snap, &job, i));
+    let intent = approval::pick_as(&job, &fresh, j, &ctx.starter, now, mode, seats.as_deref()).map_err(|e: Refusal| {
+        if approval::pick_as(&job, &used_elsewhere, j, &ctx.starter, now, mode, seats.as_deref()).is_ok() {
+            anyhow!("{}", Refusal::Replay)
+        } else {
+            anyhow!("{e}")
+        }
+    })?;
     Ok((job, intent))
 }
 
@@ -877,7 +886,7 @@ pub fn sign_state(j: &Journal, snap: &Snapshot, job: &Job, ctx: &RunCtx) -> appr
 /// by that signer when a run of this job under that record started inside the intent's window.
 pub fn sign_used(j: &Journal, snap: &Snapshot, job: &Job, intent: &approval::Intent) -> bool {
     let key = intent.use_key(&job.id);
-    if j.is_consumed(&key) || snap.consumed.iter().any(|(a, jb)| jb == &job.id && (a == &key || a == &intent.id)) {
+    if sign_consumed(j, snap, job, intent) {
         return true;
     }
     let class_record = |a: &str| a.starts_with("class:") && a.rsplit_once('/').map_or(false, |(_, signer)| signer == intent.signer);
@@ -890,6 +899,13 @@ pub fn sign_used(j: &Journal, snap: &Snapshot, job: &Job, intent: &approval::Int
                 _ => false,
             }
     })
+}
+
+/// The gate's replay fact: the sign's use is in this node's ledger, or a use of it for this job is on the record,
+/// made here or on another node and synced in (`ApprovalConsumed`, which sync carries both ways for a placed job).
+pub fn sign_consumed(j: &Journal, snap: &Snapshot, job: &Job, intent: &approval::Intent) -> bool {
+    let key = intent.use_key(&job.id);
+    j.is_consumed(&key) || snap.consumed.iter().any(|(a, jb)| jb == &job.id && (a == &key || a == &intent.id))
 }
 
 fn record_refusal(j: &Journal, job: &Job, ctx: &RunCtx, e: anyhow::Error) -> anyhow::Error {
