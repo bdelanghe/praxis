@@ -543,13 +543,10 @@ pub fn sign_state(job: &Job, intents: &[Intent], used: &dyn Fn(&Intent) -> bool,
     let of = |i: &Intent| {
         let used = used(i);
         let until = i.signed_at + TTL_SECS;
-        let read = verify_as(job, i, now, used, seats).and_then(|()| {
-            // The run's own checks, in its own words: a mode no run reads covers nothing (`mode_ok`), and a start no run
-            // reads binds nothing (`verify_start`).
-            mode_ok(i, Mode::Dry)?;
-            let mode = field(&i.text, "praxis-mode").and_then(Mode::parse).ok_or(Refusal::Unbound)?;
-            let start = field(&i.text, "praxis-start").and_then(StartRule::parse).ok_or(Refusal::Unbound)?;
-            Ok((mode, start))
+        let (mode, starter) = named_start(job, i);
+        let read = admit(job, i, now, used, seats, mode, &starter).map(|()| {
+            // Admitted, so the gate read both lines: the parses below cannot fail.
+            (mode, field(&i.text, "praxis-start").and_then(StartRule::parse).unwrap_or(StartRule::Uid { uid: starter.uid, terminal: true }))
         });
         match read {
             Ok((mode, start)) => SignState::SignedNotStarted { intent: i.id.clone(), signed_at: i.signed_at, until, mode, start, hands: job.hands.is_some() },
@@ -606,13 +603,42 @@ fn what_starts(job_id: &str, mode: Mode, start: &StartRule, hands: bool) -> Stri
         StartRule::Uid { uid, terminal: false } => format!("uid {uid}"),
         StartRule::Serve { node, uid } => format!("the serve-starts pass on {node} as uid {uid}"),
     };
-    match (mode, hands, start) {
-        (Mode::Dry, _, _) => format!("It covers a dry run only, never an apply: what it starts changes nothing. An apply needs a sign for apply. Who may start the dry run: {who}"),
-        (Mode::Apply, true, StartRule::Serve { .. }) => "Nothing starts it: it is a hands step, which resumes only at a terminal, and this sign names the serve-starts pass; queue it again".into(),
-        (Mode::Apply, true, _) => format!("What starts it: Bobby does the hands step, then {who} runs `praxis resume {job_id}`"),
-        (Mode::Apply, false, StartRule::Serve { .. }) => format!("What starts it: {who}, at its next look"),
-        (Mode::Apply, false, _) => format!("What starts it: {who} runs `praxis run {job_id} --apply`"),
+    let verb = if hands { format!("after Bobby does the hands step, runs `praxis resume {job_id}`") } else if mode == Mode::Apply { format!("runs `praxis run {job_id} --apply`") } else { format!("runs `praxis run {job_id}` (dry)") };
+    match (mode, start) {
+        (Mode::Dry, _) => format!("It covers a dry run only, never an apply: what it starts changes nothing, and an apply needs a sign for apply. What starts the dry run: {who} {verb}"),
+        (Mode::Apply, StartRule::Serve { .. }) => format!("What starts it: {who}, at its next look"),
+        (Mode::Apply, _) => format!("What starts it: {who} {verb}"),
     }
+}
+
+/// The run gate's decision for one intent: may this start, in this mode, use this sign now? `pick_as`, `authorize` and
+/// `sign_state` all decide through this one function, so `praxis show` says "signed, not started" only for a start the
+/// gate would admit.
+pub fn admit(job: &Job, intent: &Intent, now: u64, used: bool, seats: Option<&[String]>, mode: Mode, starter: &Starter) -> Result<(), Refusal> {
+    verify_as(job, intent, now, used, seats)?;
+    mode_ok(intent, mode)?;
+    verify_start(intent, starter)
+}
+
+/// The start a sign names, put to the gate exactly as the verb that would start it puts it:
+/// - a hands step: `praxis resume` at a terminal, always an apply (`ops::resume`), whatever the start line says, so a
+///   serve line fails the gate as it does at a real resume;
+/// - a serve line: the serve-starts pass on that node, always an apply (`praxis serve-starts` runs with apply);
+/// - a uid line: `praxis run` by that uid (at a terminal if the line says so), in the mode the sign was signed for.
+/// A text with no mode line, or one no run reads, is put as a dry start, which `mode_ok` refuses for it; a text with no
+/// start line no run reads is put as this account at a terminal, which `verify_start` refuses as unbound.
+pub fn named_start(job: &Job, intent: &Intent) -> (Mode, Starter) {
+    let signed = field(&intent.text, "praxis-mode").and_then(Mode::parse).unwrap_or(Mode::Dry);
+    let rule = field(&intent.text, "praxis-start").and_then(StartRule::parse).unwrap_or(StartRule::Uid { uid: own_uid(), terminal: true });
+    let at_terminal = |uid: u32| Starter { uid, terminal: Some("a terminal".into()), serve: None };
+    let starter = match (&rule, job.hands.is_some()) {
+        (StartRule::Uid { uid, .. } | StartRule::Serve { uid, .. }, true) => at_terminal(*uid),
+        (StartRule::Uid { uid, terminal: true }, false) => at_terminal(*uid),
+        (StartRule::Uid { uid, terminal: false }, false) => Starter { uid: *uid, terminal: None, serve: None },
+        (StartRule::Serve { node, uid }, false) => Starter { uid: *uid, terminal: None, serve: Some(node.clone()) },
+    };
+    let mode = if job.hands.is_some() || starter.serve.is_some() { Mode::Apply } else { signed };
+    (mode, starter)
 }
 
 /// The approval a run would use, without using it up, as a bobby-class job. `pick_as(..., None)` at its own
@@ -625,7 +651,7 @@ pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter,
 pub fn pick_as(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode, seats: Option<&[String]>) -> Result<Intent, Refusal> {
     let mut first_err = None;
     for i in intents {
-        match verify_as(job, i, now, journal.is_consumed(&i.use_key(&job.id)), seats).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
+        match admit(job, i, now, journal.is_consumed(&i.use_key(&job.id)), seats, mode, starter) {
             Ok(()) => return Ok(i.clone()),
             Err(e) => {
                 first_err.get_or_insert(e);
@@ -640,7 +666,7 @@ pub fn pick_as(job: &Job, intents: &[Intent], journal: &Journal, starter: &Start
 pub fn authorize(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
     let mut first_err = None;
     for i in intents {
-        match verify(job, i, now, journal.is_consumed(&i.use_key(&job.id))).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
+        match admit(job, i, now, journal.is_consumed(&i.use_key(&job.id)), None, mode, starter) {
             Ok(()) => match journal.consume(&i.use_key(&job.id)) {
                 Ok(true) => return Ok(i.clone()),
                 _ => {
@@ -815,8 +841,68 @@ mod tests {
         assert!(line.contains("`praxis resume 0123456789ac`") && !line.contains("praxis run"), "{line}");
         let mut hs = h.clone();
         hs.manifest.start_on_sign = Some("phobos".into());
-        let line = sign_state(&hs, &[signed(&hs, "i3", 1000)], &never, None, 1100).line(&hs.id);
-        assert!(line.contains("Nothing starts it") && !line.contains("praxis run") && !line.contains("praxis resume"), "{line}");
+        // A hands step signed for the serve pass: resume runs only at a terminal, so the gate refuses it; so does show.
+        let s = sign_state(&hs, &[signed(&hs, "i3", 1000)], &never, None, 1100);
+        assert_eq!(s.as_str(), "does-not-hold", "{}", s.line(&hs.id));
+        assert!(s.line(&hs.id).contains("START") && !s.line(&hs.id).contains("praxis run"), "{}", s.line(&hs.id));
+        // A dry sign on a serve job: the pass only applies, so the gate refuses it; so does show.
+        let mut sv = j.clone();
+        sv.manifest.start_on_sign = Some("phobos".into());
+        let mut dry = signed(&sv, "i4", 1000);
+        dry.text = dry.text.replace("praxis-mode: apply", "praxis-mode: dry");
+        let s = sign_state(&sv, &[dry], &never, None, 1100);
+        assert_eq!(s.as_str(), "does-not-hold", "{}", s.line(&sv.id));
+        assert!(s.line(&sv.id).contains("MODE"), "{}", s.line(&sv.id));
+    }
+
+    /// One source (the Consolidator's direction after the e512fcb refusal): over every mix of mode line, start line,
+    /// hands, signer, class seats, use and time, `sign_state` says signed-not-started exactly when the run gate
+    /// (`pick_as`, the function `praxis run`, `resume` and `serve-starts` call) admits the start the sign names, in the
+    /// mode that start runs; and a sign it calls signed-not-started for a dry start never advertises an apply.
+    #[test]
+    fn show_says_signed_not_started_exactly_when_the_gate_admits_the_named_start() {
+        let d = tempfile::tempdir().unwrap();
+        let journal = Journal::open(d.path()).unwrap();
+        journal.consume("used-one").unwrap();
+        let seats = vec!["work-desktop".to_string()];
+        let mut checked = 0;
+        for hands in [false, true] {
+            for serve in [false, true] {
+                let mut j = job(if hands { "0123456789ac" } else { "0123456789ab" }, "t", None, hands);
+                if serve {
+                    j.manifest.start_on_sign = Some("phobos".into());
+                }
+                for mode_line in ["praxis-mode: apply", "praxis-mode: dry", "praxis-mode: wet", ""] {
+                    for start_edit in [None, Some(("praxis-start: ", "praxis-strt: ")), Some(("praxis-start: ", "praxis-start: uid 999999 at a terminal\npraxis-x: "))] {
+                        for (signer, verifier) in [("bobby", "external-signer"), ("work-desktop", SEAT_VERIFIER), ("work-desktop", "external-signer")] {
+                            for class in [None, Some(&seats[..])] {
+                                for (id, now) in [("fresh", 1100), ("used-one", 1100), ("late", 1000 + TTL_SECS + 5)] {
+                                    let mut i = signed(&j, id, 1000);
+                                    i.signer = signer.into();
+                                    i.verifier = verifier.into();
+                                    i.text = i.text.replace("praxis-mode: apply", mode_line);
+                                    if let Some((a, b)) = start_edit {
+                                        i.text = i.text.replacen(a, b, 1);
+                                    }
+                                    let used = |x: &Intent| journal.is_consumed(&x.use_key(&j.id));
+                                    let s = sign_state(&j, &[i.clone()], &used, class, now);
+                                    let (mode, starter) = named_start(&j, &i);
+                                    let gate = pick_as(&j, &[i.clone()], &journal, &starter, now, mode, class);
+                                    assert_eq!(s.as_str() == "signed-not-started", gate.is_ok(), "{id} {signer}/{verifier} class={class:?} hands={hands} serve={serve} mode={mode_line:?} start={start_edit:?}: show {:?}, gate {gate:?}", s.line(&j.id));
+                                    let line = s.line(&j.id);
+                                    assert!(!line.to_lowercase().contains("waiting"), "{line}");
+                                    if gate.is_ok() && mode == Mode::Dry {
+                                        assert!(!line.contains("--apply") && line.contains("dry run only"), "{line}");
+                                    }
+                                    checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 2 * 2 * 4 * 3 * 3 * 2 * 3);
     }
 
     /// Codex on e512fcb: a class seat's valid sign read as does-not-hold (approval.rs:542).
