@@ -826,7 +826,7 @@ fn real_main() -> Result<()> {
             let answer = opt(&mut a, "--answer")?;
             let say = opt(&mut a, "--say")?;
             let to = opt(&mut a, "--to")?;
-            let seat = opt(&mut a, "--as")?;
+            let seat = opt(&mut a, "--as")?.map(|s| chitin::acting_seat(&s, "--as")).transpose()?;
             let msg = opt(&mut a, "--msg")?;
             let usage = "sync-node <node> [--target HOST] [--no-report] | sync-node <node> --request push|pull | sync-node <node> --answer push|pull [--msg ID] | sync-node <node> --say push|pull --to SEAT [--as SEAT]";
             let node = a.first().ok_or_else(|| anyhow!(usage))?.clone();

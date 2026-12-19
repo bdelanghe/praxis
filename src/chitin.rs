@@ -184,7 +184,22 @@ pub fn queued_intent(out: &str) -> Result<String> {
 /// journaled (PRAXIS-GAPS 3 and 4, 2026-12-19), so an unnamed asker refuses before anything is written.
 pub fn resolve_seat(flag: Option<String>, env_title: Option<String>, flag_name: &str) -> Result<String> {
     let named = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
-    named(flag).or_else(|| named(env_title)).ok_or_else(|| anyhow!("no asking seat: pass {flag_name} SEAT or set CHITIN_TITLE to the seat that asks (praxis never falls back to bobby, who signs)"))
+    let seat = named(flag).or_else(|| named(env_title)).ok_or_else(|| anyhow!("no asking seat: pass {flag_name} SEAT or set CHITIN_TITLE to the seat that asks (praxis never falls back to bobby, who signs)"))?;
+    acting_seat(&seat, flag_name)
+}
+
+/// Every name a caller supplies for who asks or acts (--asker, --by, --as, CHITIN_TITLE, a script's `# from:`) passes
+/// here. "bobby" never does: that name signs, by passkey, and nothing a seat types can stand for it. An agent seat that
+/// passed --by bobby retired 24 jobs under his name on 2026-12-19; the record could not tell them from his.
+pub fn acting_seat(name: &str, what: &str) -> Result<String> {
+    let n = name.trim();
+    if n.is_empty() {
+        bail!("{what} is empty: name the seat that asks or acts");
+    }
+    if n == crate::approval::APPROVER {
+        bail!("refused: {what} {n}: bobby is the signer, never a seat that asks or acts; name the seat that does (its CHITIN_TITLE)");
+    }
+    Ok(n.to_string())
 }
 
 pub fn report(home: &str, job: &Job, run: &Run) -> Result<String> {

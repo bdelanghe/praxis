@@ -588,6 +588,24 @@ fn retire_with_no_seat_refuses_and_never_records_bobby() {
 }
 
 #[test]
+fn no_verb_takes_bobby_as_the_seat_that_asks_or_acts() {
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    let refused = |out: Output| {
+        assert!(!out.status.success() && text(&out).contains("bobby is the signer"), "{}", text(&out));
+    };
+    refused(praxis_as(t.path(), "seat-a", &["retire", "some/job", "--reason", "done", "--by", "bobby"]));
+    refused(praxis_as(t.path(), "bobby", &["retire", "some/job", "--reason", "done"]));
+    refused(praxis(t.path(), &["sitting", "new", "--title", "t", "--asker", "bobby"]));
+    refused(praxis(t.path(), &["sync-node", "n", "--say", "push", "--to", "seat-b", "--as", "bobby"]));
+    refused(praxis(t.path(), &["queue", "--name", "land/x", "--title", "t", "--why", "w", "--asker", "bobby", "--kind", "legacy-script", "--boundary", "session", "--reason", "r", "--effect", "e", "--undo", "u", "--no-chitin", "/bin/echo"]));
+    let script = t.path().join("thing.sh");
+    fs::write(&script, "#!/bin/sh\n# job: land/thing\necho x\n").unwrap();
+    refused(praxis_with_chitin(t.path(), &["start-script", "--asker", "bobby", &script.to_string_lossy()]));
+    assert!(!t.path().join("chitin-asked").exists(), "chitin was asked");
+}
+
+#[test]
 fn a_spooled_say_is_not_reported_as_a_queued_sign() {
     use std::os::unix::fs::PermissionsExt;
     let t = tempfile::tempdir().unwrap();
