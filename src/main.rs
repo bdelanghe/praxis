@@ -942,6 +942,7 @@ fn real_main() -> Result<()> {
             if json {
                 return print_json(&serde_json::json!({ "dispatched": rep.dispatched, "pushed_events": rep.pushed_events, "push_accepted": rep.push_accepted, "push_rejected": rep.push_rejected, "pulled": rep.pulled.added.len(), "pull_duplicate": rep.pulled.duplicate, "pull_rejected": rep.pulled.rejected }));
             }
+            let node = chitin::Shown::new(&node).to_string();
             for id in &rep.dispatched {
                 println!("{node}: dispatched {} (signed anywhere; the chooser picked {node})", chitin::Shown::new(id));
             }

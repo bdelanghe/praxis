@@ -82,7 +82,8 @@ pub fn queue(j: &Journal, spec: QueueSpec, names: &crate::name::Spec) -> Result<
         None => None,
     };
     let snap = Snapshot::from_events(&j.load()?);
-    names.check(&spec.name).map_err(|e| anyhow!(e))?;
+    // The refusal quotes the unchecked name: outside text.
+    names.check(&spec.name).map_err(|e| anyhow!("{}", Shown::new(&e)))?;
     // No dupes: one open job per name. A new version of a job waits until the open one is done or retired.
     if let Some(held) = snap.open_named(&spec.name).first() {
         bail!("job name {} is held by open job {} ({}); retire it first (praxis retire {} --reason ...) or let it finish", spec.name, held.id, snap.state_of(&held.id).as_str(), held.id);

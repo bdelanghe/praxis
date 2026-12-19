@@ -507,6 +507,17 @@ mod tests {
     /// which replaced Cc only, so a Cf char (U+202E, U+2067, U+00AD) or U+2028/2029 reached Bobby's prompt. They are
     /// `Shown` now; checked through the real argv builders, one job and a batch, on every argv element.
     #[test]
+    fn a_sign_states_line_escapes_the_intent_id_read_from_chitins_job_file() {
+        let hostile = "ab\u{202E}c\u{2028}d\ne";
+        let used = crate::approval::SignState::Used { intent: hostile.into(), signed_at: 0 };
+        let dnh = crate::approval::SignState::DoesNotHold { intent: hostile.into(), signed_at: 0, why: "w\u{2067}".into() };
+        for l in [used.line("0123456789ab"), dnh.line("0123456789ab")] {
+            assert!(l.contains("ab\\u{202E}c\\u{2028}d\\u{000A}e"), "{l}");
+            assert!(!l.chars().any(|c| c == '\u{202E}' || c == '\u{2028}' || c == '\u{2067}' || c == '\n'), "{l:?}");
+        }
+    }
+
+    #[test]
     fn hostile_words_never_reach_the_signing_request_argv_raw() {
         const BAD: [char; 6] = ['\u{202E}', '\u{2067}', '\u{00AD}', '\u{2028}', '\u{2029}', '\n'];
         let hostile = |w: &str| format!("{w}\u{202E}a\u{2067}b\u{00AD}c\u{2028}d\u{2029}e\nf");

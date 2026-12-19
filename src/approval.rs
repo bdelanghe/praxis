@@ -691,6 +691,8 @@ impl SignState {
     /// One plain line: what was signed, whether anything started, and what starts it.
     pub fn line(&self, job_id: &str) -> String {
         use crate::clock::iso;
+        // The intent id is read from chitin's job file, not checked as a key here: outside text.
+        let shown = |i: &str| crate::chitin::Shown::new(i).to_string();
         match self {
             SignState::Unsigned => "sign: not signed yet".into(),
             SignState::SignedNotStarted { intent, signed_at, until, verb, start } => format!(
@@ -698,11 +700,12 @@ impl SignState {
                 iso(*signed_at),
                 verb.mode().as_str(),
                 what_starts(job_id, verb, start),
-                iso(*until)
+                iso(*until),
+                intent = shown(intent)
             ),
-            SignState::Used { intent, signed_at } => format!("sign: signed at {} (intent {intent}); a run used it (praxis runs)", iso(*signed_at)),
-            SignState::Lapsed { intent, signed_at, until } => format!("sign: signed at {} (intent {intent}), never started; the sign lapsed at {}. Sign again, then start it inside the window", iso(*signed_at), iso(*until)),
-            SignState::DoesNotHold { intent, signed_at, why } => format!("sign: signed at {} (intent {intent}), but it cannot start this job: {}", iso(*signed_at), crate::chitin::Shown::new(why)),
+            SignState::Used { intent, signed_at } => format!("sign: signed at {} (intent {intent}); a run used it (praxis runs)", iso(*signed_at), intent = shown(intent)),
+            SignState::Lapsed { intent, signed_at, until } => format!("sign: signed at {} (intent {intent}), never started; the sign lapsed at {}. Sign again, then start it inside the window", iso(*signed_at), iso(*until), intent = shown(intent)),
+            SignState::DoesNotHold { intent, signed_at, why } => format!("sign: signed at {} (intent {intent}), but it cannot start this job: {}", iso(*signed_at), crate::chitin::Shown::new(why), intent = shown(intent)),
         }
     }
 
