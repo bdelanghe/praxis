@@ -407,6 +407,8 @@ pub enum Refusal {
     Widening { reasons: String },
     /// A detached run's start ticket does not hold (`starter_for_detached_run`).
     Ticket(String),
+    /// A start order (option B) does not hold for this start.
+    StartOrder(String),
 }
 
 impl fmt::Display for Refusal {
@@ -426,6 +428,7 @@ impl fmt::Display for Refusal {
             Refusal::WrongStarter { named, got } => write!(f, "START: the approval is for a start by {named}; this start is {got}, so it is not used"),
             Refusal::Widening { reasons } => write!(f, "WIDENING: this job widens what it may do ({reasons}); a batch signature never covers it, it is signed alone"),
             Refusal::Ticket(why) => write!(f, "START: {why}; a detached run starts only on the ticket its foreground start, at a terminal, issued"),
+            Refusal::StartOrder(why) => write!(f, "START-ORDER: {why}"),
         }
     }
 }
@@ -634,6 +637,142 @@ pub fn starter_for_detached_run(ticket: &StartTicket, job: &Job, inputs: &std::c
     }
 }
 
+/// Option B (Bobby 2026-12-19, "C now, then B"): a start is its own signed act. A sign says "may run" and names a
+/// hands-on start; a start order says "start now" on a node's serve pass. Both are Bobby's, by passkey or the
+/// external signer, and the page can put the two in one passkey ceremony, so one touch signs and starts. A sign
+/// alone still starts nothing; a start order alone starts nothing either: it never stands in for the sign.
+/// Only a session-boundary job takes a start order. The serve pass that honors it is the one that already starts
+/// `start_on_sign` jobs (`praxis serve-starts`); no new executor.
+pub const START_ORDER: &str = "praxis-start-order";
+
+/// The text of a start order for `job` on `node`'s serve pass, as this account. It carries no `praxis-job` line,
+/// so it is never read as a sign (`find_intents`), and it binds the job's digest, so a changed job needs a new one.
+pub fn start_order_text(job: &Job, node: &str) -> String {
+    let start = StartRule::Serve { node: node.to_string(), uid: own_uid() }.line();
+    format!("{START_ORDER}: {}\npraxis-digest: sha256:{}\npraxis-boundary: {}\npraxis-start: {start}\npraxis: start now: {}", job.id, job.digest(), job.manifest.boundary.as_str(), one_line(&job.title))
+}
+
+/// Can `job` take a start order? Only at the session boundary, only when it is not already signed to start on
+/// signing (that is a start chosen at queue time), and never a hands step (nobody is there).
+pub fn takes_start_order(job: &Job) -> Result<(), String> {
+    if job.manifest.boundary != crate::model::Boundary::Session {
+        return Err(format!("only a session-boundary job takes a start order; job {} is {}", job.id, job.manifest.boundary.as_str()));
+    }
+    if job.manifest.start_on_sign.is_some() {
+        return Err(format!("job {} is already signed to start on signing; it needs no start order", job.id));
+    }
+    if job.hands.is_some() || !job.manifest.inputs.is_empty() {
+        return Err(format!("job {} needs hands or inputs; nobody is there to give them, so it starts at a terminal", job.id));
+    }
+    Ok(())
+}
+
+/// chitin's signed intents that are start orders for this job, newest first (the same records `find_intents`
+/// reads; a file that does not parse is skipped).
+pub fn find_start_orders(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
+    let Ok(rd) = std::fs::read_dir(chitin_jobs_dir) else { return vec![] };
+    let mut v: Vec<Intent> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".json") && e.file_type().map_or(false, |t| t.is_file()))
+        .filter_map(|e| {
+            let j: Value = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
+            let text = j.get("text")?.as_str()?.to_string();
+            (field(&text, START_ORDER) == Some(job_id)).then_some(())?;
+            let signed = j.get("signed")?;
+            Some(Intent {
+                id: j.get("id")?.as_str()?.to_string(),
+                signed_at: clock::parse_iso(signed.get("at")?.as_str()?)?,
+                signer: j.get("as").and_then(Value::as_str).unwrap_or("").to_string(),
+                verifier: signed.get("verifier").and_then(Value::as_str).unwrap_or("unknown").to_string(),
+                closed: j.get("closed").map_or(false, |c| !c.is_null()),
+                text,
+            })
+        })
+        .collect();
+    v.sort_by(|a, b| b.signed_at.cmp(&a.signed_at).then(a.id.cmp(&b.id)));
+    v
+}
+
+impl Intent {
+    /// The ledger key when a start order is used: its own, apart from any sign's.
+    pub fn start_order_key(&self) -> String {
+        format!("start-order_{}", self.id)
+    }
+}
+
+/// Is `order` Bobby's unused, fresh start order for `job` as it is now, for exactly this serve start?
+pub fn verify_start_order(job: &Job, order: &Intent, starter: &Starter, now: u64, consumed: bool) -> Result<(), Refusal> {
+    let bad = |why: String| Err(Refusal::StartOrder(why));
+    if field(&order.text, START_ORDER) != Some(job.id.as_str()) {
+        return Err(Refusal::WrongJob);
+    }
+    // Bobby only: a class's seats never order a start.
+    if !signer_ok(order, None) {
+        return Err(Refusal::NotThePerson { signer: order.signer.clone(), verifier: order.verifier.clone() });
+    }
+    let signed = field(&order.text, "praxis-digest").and_then(|d| d.strip_prefix("sha256:")).ok_or(Refusal::MissingDigest)?;
+    if signed != job.digest() {
+        return Err(Refusal::Mismatch { signed: signed.to_string(), now: job.digest() });
+    }
+    if let Err(why) = takes_start_order(job) {
+        return bad(why);
+    }
+    if field(&order.text, "praxis-boundary") != Some(job.manifest.boundary.as_str()) {
+        return bad("the order names another boundary than the job's".into());
+    }
+    let Some(rule @ StartRule::Serve { .. }) = field(&order.text, "praxis-start").and_then(StartRule::parse) else {
+        return bad("the order names no serve start".into());
+    };
+    if !rule.allows(starter) {
+        return Err(Refusal::WrongStarter { named: rule.line(), got: starter.describe() });
+    }
+    if order.closed {
+        return Err(Refusal::Closed);
+    }
+    if order.signed_at > now + SKEW_SECS {
+        return Err(Refusal::NotYetSigned { signed_at: order.signed_at, now });
+    }
+    if now > order.signed_at + TTL_SECS {
+        return Err(Refusal::Expired { signed_at: order.signed_at, now });
+    }
+    if consumed {
+        return Err(Refusal::Replay);
+    }
+    Ok(())
+}
+
+/// The sign and the start order a serve start of `job` would use, without using either up. The sign must be
+/// Bobby's own (no class seat), for apply, valid and unused, and name a hands-on start: the start order stands in
+/// for the terminal, and only for it. Err is the newest start order's refusal, or the sign's.
+pub fn pick_ordered(job: &Job, signs: &[Intent], orders: &[Intent], journal: &Journal, starter: &Starter, now: u64) -> Result<(Intent, Intent), Refusal> {
+    if starter.serve.is_none() {
+        return Err(Refusal::StartOrder("a start order is used only by a node's serve pass".into()));
+    }
+    let mut first_err = None;
+    let order = orders.iter().find(|o| match verify_start_order(job, o, starter, now, journal.is_consumed(&o.start_order_key())) {
+        Ok(()) => true,
+        Err(e) => {
+            first_err.get_or_insert(e);
+            false
+        }
+    });
+    let Some(order) = order else { return Err(first_err.unwrap_or(Refusal::StartOrder("no start order for this job".into()))) };
+    let hands_on = |i: &Intent| matches!(field(&i.text, "praxis-start").and_then(StartRule::parse), Some(StartRule::Uid { uid, .. }) if uid == starter.uid);
+    let mut sign_err = None;
+    for i in signs {
+        match verify(job, i, now, journal.is_consumed(&i.use_key(&job.id))).and_then(|_| mode_ok(i, Mode::Apply)) {
+            Ok(()) if hands_on(i) => return Ok((i.clone(), order.clone())),
+            Ok(()) => {
+                sign_err.get_or_insert(Refusal::StartOrder("the sign names a start other than a hands-on start by this account".into()));
+            }
+            Err(e) => {
+                sign_err.get_or_insert(e);
+            }
+        }
+    }
+    Err(sign_err.unwrap_or(Refusal::NoApproval))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,6 +781,54 @@ mod tests {
 
     fn signed(j: &Job, id: &str, at: u64) -> Intent {
         Intent { id: id.into(), text: intent_text(j), signed_at: at, signer: APPROVER.into(), verifier: "external-signer".into(), closed: false }
+    }
+
+    #[test]
+    fn a_start_order_starts_a_signed_session_job_on_its_serve_pass_and_neither_starts_anything_alone() {
+        use crate::model::Boundary;
+        let mut j = job("0123456789ab", "t", None, false);
+        j.manifest.boundary = Boundary::Session;
+        let d = tempfile::tempdir().unwrap();
+        let jr = Journal::open(d.path()).unwrap();
+        let pass = Starter { uid: own_uid(), terminal: None, serve: Some("phobos".into()) };
+        let sign = signed(&j, "s1", 1000);
+        let order = Intent { id: "o1".into(), text: start_order_text(&j, "phobos"), signed_at: 1010, signer: APPROVER.into(), verifier: "webauthn".into(), closed: false };
+        // A start order is never read as a sign, and a sign never as a start order.
+        assert!(!names_job(&order.text, &j.id));
+        assert_eq!(field(&sign.text, START_ORDER), None);
+        // The sign alone says may run: the serve pass cannot start it.
+        assert!(matches!(pick(&j, &[sign.clone()], &jr, &pass, 1100, Mode::Apply), Err(Refusal::WrongStarter { .. })));
+        // The start order alone starts nothing.
+        assert_eq!(pick_ordered(&j, &[], &[order.clone()], &jr, &pass, 1100), Err(Refusal::NoApproval));
+        // Both: that node's serve pass may start it.
+        assert_eq!(pick_ordered(&j, &[sign.clone()], &[order.clone()], &jr, &pass, 1100).map(|(s, o)| (s.id, o.id)), Ok(("s1".to_string(), "o1".to_string())));
+        // Another node's pass, or a terminal, cannot use the order.
+        let other = Starter { serve: Some("orthrus".into()), ..pass.clone() };
+        assert!(matches!(pick_ordered(&j, &[sign.clone()], &[order.clone()], &jr, &other, 1100), Err(Refusal::WrongStarter { .. })));
+        let me = Starter { uid: own_uid(), terminal: Some("/dev/ttys001".into()), serve: None };
+        assert!(matches!(pick_ordered(&j, &[sign.clone()], &[order.clone()], &jr, &me, 1100), Err(Refusal::StartOrder(_))));
+        // Only Bobby orders a start: never a class's seat.
+        let mut seat = order.clone();
+        seat.signer = "work-desktop".into();
+        seat.verifier = SEAT_VERIFIER.into();
+        assert!(matches!(verify_start_order(&j, &seat, &pass, 1100, false), Err(Refusal::NotThePerson { .. })));
+        // Used, lapsed, or for a job that changed: refused.
+        assert_eq!(verify_start_order(&j, &order, &pass, 1100, true), Err(Refusal::Replay));
+        assert!(matches!(verify_start_order(&j, &order, &pass, 1010 + TTL_SECS + 1, false), Err(Refusal::Expired { .. })));
+        let mut changed = j.clone();
+        changed.manifest.effect = "something else".into();
+        assert!(matches!(verify_start_order(&changed, &order, &pass, 1100, false), Err(Refusal::Mismatch { .. })));
+        // Only the session boundary takes one, and not a job already signed to start on signing.
+        let mut sandbox = j.clone();
+        sandbox.manifest.boundary = Boundary::Sandbox;
+        assert!(takes_start_order(&sandbox).is_err());
+        let mut on_sign = j.clone();
+        on_sign.manifest.start_on_sign = Some("phobos".into());
+        assert!(takes_start_order(&on_sign).is_err());
+        // A sign for a dry run does not pair with a start order: the order starts an apply.
+        let mut dry = signed(&j, "s2", 1000);
+        dry.text = intent_text_for(&j, Mode::Dry);
+        assert!(matches!(pick_ordered(&j, &[dry], &[order], &jr, &pass, 1100), Err(Refusal::WrongMode { .. })));
     }
 
     #[test]

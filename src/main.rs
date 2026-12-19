@@ -61,7 +61,10 @@ const USAGE: &str = "usage:
   praxis sync-node <node> --say push|pull --to <seat> [--as <seat>]   the request half as one chitin say to the node's runner seat
   praxis sync-node <node> --answer push|pull --msg <id>   the answer from the blob that say's done ack names, instead of stdin
   praxis node-serve                            the forced command on a node (PRAXIS_NODE, PRAXIS_NO_SECRETS)
-  praxis serve-starts [--no-report]            one look: start each job signed to start on signing on this node
+  praxis serve-starts [--no-report]            one look: start each job signed to start on signing on this node,
+                                               and each signed session-boundary job Bobby ordered started here
+  praxis start-order <id> --node NODE [--queue]  Bobby's "start now" for a signed session-boundary job, on NODE's
+                                               serve pass (printed; --queue asks his passkey); a sign alone stays may-run
         (PRAXIS_NODE); run it from a launchd WatchPaths or systemd path unit on PRAXIS_CHITIN_JOBS, not a timer
   praxis node announce --id NAME [--kind phobos|orthrus|planar|exe] [--tag T]... [--capability C]... [--gui]   record what this machine is
   praxis place <id|name>                       the node the chooser picks for a job, and why (changes nothing)
@@ -475,6 +478,26 @@ fn real_main() -> Result<()> {
             }
         }
         "show" => show(&journal()?, a.first().ok_or_else(|| anyhow!("show <id>"))?, json)?,
+        "start-order" => {
+            // Option B: Bobby's start order for a session-boundary job, for a node's serve pass. Printed for review; with
+            // --queue, queued for his passkey beside the job's sign. It starts nothing itself, and nothing without the sign.
+            let usage = "start-order <id> --node NODE [--queue]";
+            let node = opt(&mut a, "--node")?.ok_or_else(|| anyhow!(usage))?;
+            let queue = flag(&mut a, "--queue");
+            if !praxis::model::node_ok(&node) {
+                bail!("--node {node:?} is not a plain node id");
+            }
+            let j = journal()?;
+            let id = job_id(&j, a.first().ok_or_else(|| anyhow!(usage))?)?;
+            let job = Snapshot::from_events(&j.load()?).job(&id).cloned().ok_or_else(|| anyhow!("no job {id}"))?;
+            praxis::approval::takes_start_order(&job).map_err(|e| anyhow!(e))?;
+            println!("{}", ops::visible(&praxis::approval::start_order_text(&job, &node)));
+            if queue {
+                eprintln!("queued the start order for Bobby over chitin: {}", chitin::queue_start_order(&home()?, &job, &node)?);
+            } else {
+                eprintln!("not queued (a dry run); --queue sends it to Bobby beside the job's sign. Signed alone, neither starts anything");
+            }
+        }
         "capabilities" => println!("{CAPABILITIES}"),
         // `__run` is the detached run itself, started by `run --apply` (see `start_detached`); not for people.
         "run" | "__run" => {

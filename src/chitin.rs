@@ -161,6 +161,18 @@ pub fn queue_intent(home: &str, job: &Job, mode: Mode) -> Result<String> {
     run_chitin(home, &queue_argv(job, mode), &queue_env(job))
 }
 
+/// The start order for `job` on `node`'s serve pass (option B), queued for Bobby like a sign, from the job's asker.
+/// The page can show it beside the job's sign, so one passkey ceremony signs both; signed alone it starts nothing.
+pub fn queue_start_order_argv(job: &Job, node: &str) -> Vec<String> {
+    let (can, how) = undo(job);
+    let why = format!("start now, on {node}'s serve pass, the job you signed (the sign alone says may run); {}", job.why);
+    say_queue(&format!("Start now: {}", job.title), &why, &effect(job), can, &how, &job.asker, crate::approval::start_order_text(job, node))
+}
+
+pub fn queue_start_order(home: &str, job: &Job, node: &str) -> Result<String> {
+    run_chitin(home, &queue_start_order_argv(job, node), &queue_env(job))
+}
+
 pub fn queue_batch_intent(home: &str, b: &Batch) -> Result<String> {
     run_chitin(home, &queue_batch_argv(b), &asker_env(&b.asker))
 }

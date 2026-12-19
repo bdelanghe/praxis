@@ -773,7 +773,9 @@ fn set(j: &Journal, id: &str, st: State, by: &str, reason: &str) -> Result<()> {
 
 /// Common gate for `run` and `resume`: the job exists, is not retired or finished, its sitting is not retired, it is
 /// next in its sitting, and is signed. It picks the approval; the caller uses it up.
-fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, mode: Mode) -> Result<(Job, approval::Intent)> {
+/// The job, the sign the start would use, and the start order that stands in for a hands-on start (option B), if
+/// this is a serve pass starting a session-boundary job on Bobby's start order. Nothing is used up.
+fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, mode: Mode) -> Result<(Job, approval::Intent, Option<approval::Intent>)> {
     let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {id}"))?;
     match snap.state_of(id) {
         State::Retired => bail!("{}", describe(snap, id)),
@@ -815,8 +817,21 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
     let intents = approval::find_intents(&ctx.chitin_jobs_dir, id);
     let now = clock::now_secs();
     let seats = class_seats(ctx, snap, &job, now);
-    let intent = approval::pick_as(&job, &intents, j, &ctx.starter, now, mode, seats.as_deref()).map_err(|e: Refusal| anyhow!("{e}"))?;
-    Ok((job, intent))
+    match approval::pick_as(&job, &intents, j, &ctx.starter, now, mode, seats.as_deref()) {
+        Ok(intent) => Ok((job, intent, None)),
+        Err(e) => {
+            // Option B: on a serve pass, an apply of a session-boundary job whose sign names a hands-on start starts
+            // only on Bobby's own start order for this pass. With no start order, the sign's own refusal stands.
+            if mode == Mode::Apply && ctx.starter.serve.is_some() && approval::takes_start_order(&job).is_ok() {
+                let orders = approval::find_start_orders(&ctx.chitin_jobs_dir, id);
+                if !orders.is_empty() {
+                    let (sign, order) = approval::pick_ordered(&job, &intents, &orders, j, &ctx.starter, now).map_err(|e: Refusal| anyhow!("{e}"))?;
+                    return Ok((job, sign, Some(order)));
+                }
+            }
+            Err(anyhow!("{e}"))
+        }
+    }
 }
 
 /// The class covering `job` now, by its policy (`ctx.policy`) and its imported script's recorded path
@@ -901,7 +916,7 @@ fn check(j: &Journal, id: &str, ctx: &RunCtx) -> Result<(Job, Vec<u8>, PathBuf)>
     // A dry run needs a signature that covers it too (the script still runs), but never uses one up, moves the
     // job's state or advances its sitting: the apply that follows is the run.
     match gate(j, &snap, id, ctx, false, mode) {
-        Ok((job, _)) => Ok((job, script, work)),
+        Ok((job, _, _)) => Ok((job, script, work)),
         Err(e) => Err(record_refusal(j, &job, ctx, e)),
     }
 }
@@ -930,12 +945,19 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     // longer hold: the job may have been retired, started elsewhere, or the signature may have expired. Look again
     // at the journal as it is now, and use the approval that passes now.
     let snap = Snapshot::from_events(&j.load()?);
-    let (job, intent) = match gate(j, &snap, id, ctx, false, mode) {
+    let (job, intent, order) = match gate(j, &snap, id, ctx, false, mode) {
         Ok(x) => x,
         Err(e) => return refuse(e),
     };
     let recorded = recorded_approval(ctx, &snap, &job, &intent, clock::now_secs());
     if !dry {
+        // A start order (option B) is used up first, so a sign is never spent on a start the order refuses.
+        if let Some(o) = &order {
+            if !j.consume(&o.start_order_key())? {
+                return refuse(anyhow!("{}", Refusal::Replay));
+            }
+            j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: recorded_approval(ctx, &snap, &job, o, clock::now_secs()), job: id.into() })?;
+        }
         if !j.consume(&intent.use_key(id))? {
             return refuse(anyhow!("{}", Refusal::Replay));
         }
@@ -1034,7 +1056,9 @@ pub fn serve_starts(j: &Journal, ctx: &RunCtx, on_line: &mut dyn FnMut(&str, &st
     }
     let mut look = Look { at: clock::now_iso(), ..Default::default() };
     let snap = Snapshot::from_events(&j.load()?);
-    let mut mine: Vec<Job> = snap.jobs.iter().filter(|x| x.manifest.start_on_sign.as_deref() == Some(ctx.node_id.as_str()) && x.hands.is_none() && matches!(snap.state_of(&x.id), State::Waiting | State::Failed)).cloned().collect();
+    // Its own: jobs signed to start on signing here, and (option B) session-boundary jobs Bobby ordered started here.
+    let ordered = |x: &Job| approval::takes_start_order(x).is_ok() && !approval::find_start_orders(&ctx.chitin_jobs_dir, &x.id).is_empty();
+    let mut mine: Vec<Job> = snap.jobs.iter().filter(|x| (x.manifest.start_on_sign.as_deref() == Some(ctx.node_id.as_str()) || ordered(x)) && x.hands.is_none() && matches!(snap.state_of(&x.id), State::Waiting | State::Failed)).cloned().collect();
     mine.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     for job in mine {
         // Looked at again for each job: an earlier start in this look may have changed what is runnable.
@@ -1052,7 +1076,7 @@ pub fn serve_starts(j: &Journal, ctx: &RunCtx, on_line: &mut dyn FnMut(&str, &st
 pub fn resume(j: &Journal, id: &str, ctx: &RunCtx) -> Result<()> {
     let snap = Snapshot::from_events(&j.load()?);
     // Picked, not used up, until every check has passed: a refused resume must leave the signature usable.
-    let (job, intent) = gate(j, &snap, id, ctx, true, Mode::Apply)?;
+    let (job, intent, _) = gate(j, &snap, id, ctx, true, Mode::Apply)?;
     if snap.state_of(id) != State::AwaitingHands {
         bail!("step {id} is not waiting for hands yet (it is {})", snap.state_of(id).as_str());
     }
