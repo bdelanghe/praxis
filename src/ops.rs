@@ -1796,7 +1796,8 @@ mod tests {
         let mut lines = vec![];
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap_err().to_string();
         assert!(e.contains("declares no dry mode"), "{e}");
-        assert_eq!(e.lines().last(), Some(format!("praxis run {} --apply --input 'WHO=it'\\''s me'", job.name).as_str()), "{e}");
+        assert!(e.ends_with(&format!("then apply with: praxis run {} --apply --input 'WHO=it'\\''s me'", job.name)), "{e}");
+        assert_eq!(e.lines().count(), 1, "{e}");
         assert!(lines.is_empty(), "the script ran: {lines:?}");
         let snap = Snapshot::from_events(&w.j.load().unwrap());
         assert!(snap.q_job_runs(&job.id, crate::fold::Page::first()).is_empty());

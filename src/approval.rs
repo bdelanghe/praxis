@@ -439,7 +439,7 @@ impl Refusal {
             Refusal::Replay => write!(f, "REPLAY: this approval was already used"),
             Refusal::Closed => write!(f, "CLOSED: the approval was closed"),
             Refusal::WrongMode { signed, want } => write!(f, "MODE: the signature covers {signed}, and this is {} run; sign it for apply", if *want == Mode::Apply { "an apply" } else { "a dry" }),
-            Refusal::NotThePerson { signer, verifier } => write!(f, "NOT-THE-PERSON: signed as {signer:?} by {verifier:?}; only {APPROVER} signing with {} counts", VERIFIERS.join(" or ")),
+            Refusal::NotThePerson { signer, verifier } => write!(f, "NOT-THE-PERSON: signed as \"{signer}\" by \"{verifier}\"; only {APPROVER} signing with {} counts", VERIFIERS.join(" or ")),
             Refusal::Unbound => write!(f, "START: the signed text does not say who may start the run (no praxis-start line); queue it again and sign the new text"),
             Refusal::WrongStarter { named, got } => write!(f, "START: the approval is for a start by {named}; this start is {got}, so it is not used"),
             Refusal::Widening { reasons } => write!(f, "WIDENING: this job widens what it may do ({reasons}); a batch signature never covers it, it is signed alone"),

@@ -321,7 +321,9 @@ mod tests {
     /// titles and sign link (each was filtered by `is_control` only, so a Cf char such as U+202E passed through).
     #[test]
     fn titles_and_the_batch_sign_link_in_signed_text_are_escaped_by_category() {
-        let raw = |t: &str| t.chars().any(|c| c == '\u{202E}' || c == '\u{2067}' || c == '\u{00AD}' || c == '\u{2028}' || c == '\n');
+        // The signed text is lines by design, so its own newlines are not hidden chars; the title's newline is pinned
+        // escaped (`\u{000A}`) by the ends_with check below.
+        let raw = |t: &str| t.chars().any(|c| c == '\u{202E}' || c == '\u{2067}' || c == '\u{00AD}' || c == '\u{2028}');
         let mut j = job("0123456789ab", "t", None, false);
         j.title = "a\u{202E}b\u{2067}c\u{00AD}d\u{2028}e\nf".into();
         let t = crate::approval::intent_text_with(&j, crate::model::Mode::Apply, None);
@@ -535,9 +537,14 @@ mod tests {
         let b = Batch::of(&[mk("0123456789ab"), mk("ba9876543210")]).unwrap();
         let many = queue_batch_argv(&b);
         for q in [&one, &many] {
-            for a in q.iter() {
+            // The last element is the text Bobby signs, which is lines by design: its own newlines are structure, and
+            // no line of it may carry a raw hidden char. Every other element is one line.
+            let (text, flags) = q.split_last().unwrap();
+            for a in flags {
                 assert!(!a.chars().any(|c| BAD.contains(&c)), "a raw hidden char reached argv: {a:?}");
             }
+            assert!(!text.chars().any(|c| c != '\n' && BAD.contains(&c)), "a raw hidden char reached the signed text: {text:?}");
+            assert!(text.lines().any(|l| l.ends_with("title\\u{202E}a\\u{2067}b\\u{00AD}c\\u{2028}d\\u{2029}e\\u{000A}f")), "{text:?}");
             let at = |flag: &str| q[q.iter().position(|a| a == flag).unwrap() + 1].clone();
             for (flag, word) in [("--ask", "title"), ("--why", "why"), ("--effect", "effect"), ("--undo-how", "undo")] {
                 let v = at(flag);
