@@ -183,6 +183,11 @@ pub fn check_here(snap: &Snapshot, job: &Job, here: &str) -> Result<()> {
         if let Some((there, _)) = snap.placement(&job.id).filter(|(n, _)| *n != here) {
             bail!("job {} was placed by the chooser on {there} and this node is {here}; it runs there, once", job.id);
         }
+        // Placed here: take it only on the dispatch's word that no sign for it was used where it was held. Without
+        // that word its use is unknown, and an unknown use is refused, never admitted.
+        if snap.placement(&job.id).is_some() && !snap.placement_uses_checked(&job.id) {
+            bail!("use unknown: job {} was placed on {here} without the placing node's word that no sign for it was used there; it is not run on an unknown use. Queue it again to place it anew", job.id);
+        }
     }
     let Some(n) = node(snap, here) else {
         let w = work(job);

@@ -90,6 +90,8 @@ pub struct Snapshot {
     pub reports: Vec<(String, ExecutionReport)>,
     /// job id -> (node, why): the first `JobPlaced` per job. Later ones never move it.
     placements: HashMap<String, (String, String)>,
+    /// Jobs whose counting placement says the node that held it had used no sign for it (`JobPlaced::uses_checked`).
+    placements_checked: std::collections::HashSet<String>,
     /// Every run's registration as it started, oldest first (`Event::RunStarted`).
     pub starts: Vec<RunStart>,
     /// Scripts that became jobs, oldest first, and the ones retired after their job's first real run.
@@ -139,8 +141,13 @@ impl Snapshot {
                     s.nodes.push(node.clone());
                 }
                 Event::ReportRecorded { at, report } => s.reports.push((at.clone(), report.clone())),
-                Event::JobPlaced { job, node, why, .. } => {
-                    s.placements.entry(job.clone()).or_insert_with(|| (node.clone(), why.clone()));
+                Event::JobPlaced { job, node, why, uses_checked, .. } => {
+                    if !s.placements.contains_key(job) {
+                        s.placements.insert(job.clone(), (node.clone(), why.clone()));
+                        if *uses_checked {
+                            s.placements_checked.insert(job.clone());
+                        }
+                    }
                 }
                 Event::RunStarted { start, .. } => s.starts.push(start.clone()),
                 Event::ScriptImported { import, .. } => s.imports.push(import.clone()),
@@ -153,6 +160,12 @@ impl Snapshot {
     /// The node the chooser placed an `anywhere` job on, and why; None until sync-node dispatches it.
     pub fn placement(&self, job: &str) -> Option<(&str, &str)> {
         self.placements.get(job).map(|(n, w)| (n.as_str(), w.as_str()))
+    }
+
+    /// Whether the placement that counts for `job` says no sign for it was used, and none of its runs was open, on
+    /// the node that held it when it was placed.
+    pub fn placement_uses_checked(&self, job: &str) -> bool {
+        self.placements_checked.contains(job)
     }
 
     /// The jobs that belong to `node`: signed for it, or signed `anywhere` and placed on it by the chooser.
