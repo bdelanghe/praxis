@@ -63,7 +63,7 @@ const USAGE: &str = "usage:
   praxis node-serve                            the forced command on a node (PRAXIS_NODE, PRAXIS_NO_SECRETS)
   praxis serve-starts [--no-report]            one look: start each job signed to start on signing on this node,
                                                and each signed session-boundary job Bobby ordered started here
-  praxis start-order <id> --node NODE [--queue]  Bobby's "start now" for a signed session-boundary job, on NODE's
+  praxis start-order <id> --node NODE [--queue]  Bobby's start-now for a signed session-boundary job, on NODE's
                                                serve pass (printed; --queue asks his passkey); a sign alone stays may-run
         (PRAXIS_NODE); run it from a launchd WatchPaths or systemd path unit on PRAXIS_CHITIN_JOBS, not a timer
   praxis node announce --id NAME [--kind phobos|orthrus|planar|exe] [--tag T]... [--capability C]... [--gui]   record what this machine is
