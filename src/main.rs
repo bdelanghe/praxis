@@ -159,6 +159,17 @@ fn kv(s: &str) -> Result<(String, String)> {
     s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).ok_or_else(|| anyhow!("expected NAME=value, got {s:?}"))
 }
 
+/// The two sign lines `praxis show` prints: where the sign stands and what starts the job, then the sign page. A signed
+/// job's page line says it was signed, so neither line reads as a job still waiting for its sign.
+fn sign_lines(sign: &praxis::approval::SignState, id: &str, link: Result<String, String>) -> [String; 2] {
+    let page = match link {
+        Ok(u) if sign.is_signed() => format!("sign page: {u} (it was signed; see the line above)"),
+        Ok(u) => format!("sign: {u}"),
+        Err(e) => e,
+    };
+    [sign.line(id), page]
+}
+
 /// The https sign link for a job, or why there is none (shown, never a failure: the job is queued either way).
 fn sign_link(job: &praxis::model::Job) -> Result<String, String> {
     praxis::approval::sign_url_here(job).unwrap_or_else(|| Err(format!("no sign link: {} is not set", praxis::approval::SIGN_URL_BASE_ENV)))
@@ -280,17 +291,14 @@ fn show(j: &Journal, arg: &str, json: bool) -> Result<()> {
         bail!("nothing to show");
     };
     // Gap 1: after a sign, say "signed, not started" and what starts it, never "waiting" alone.
-    let sign = ops::sign_state(j, job, &chitin_jobs_dir(&home()?));
+    let sign = ops::sign_state(j, &snap, job, &ctx(BTreeMap::new(), false, false)?);
     if json {
         return print_json(&serde_json::json!({ "job": job, "state": snap.state_of(&id), "note": snap.state_note(&id), "sign_state": sign.as_str(), "sign_line": sign.line(&id), "digest": job.digest(), "link": praxis::fold::job_link(&id), "sign_url": sign_link(job).ok(), "runs": snap.q_job_runs(&id, Page::first()) }));
     }
     println!("{}", ops::visible(&ops::describe(&snap, &id)));
-    println!("{}", ops::visible(&sign.line(&id)));
-    println!("{}\n", ops::visible(&match sign_link(job) {
-        Ok(u) if sign.is_signed() => format!("sign page: {u} (it was signed; see the line above)"),
-        Ok(u) => format!("sign: {u}"),
-        Err(e) => e,
-    }));
+    let [state, page] = sign_lines(&sign, &id, sign_link(job));
+    println!("{}", ops::visible(&state));
+    println!("{}\n", ops::visible(&page));
     println!("{}", ops::visible(&class_line(job, &snap)?));
     println!("{}", ops::review(job));
     let listing = |sha: &str| -> Result<()> {
@@ -1025,4 +1033,26 @@ fn real_main() -> Result<()> {
         other => bail!("unknown command {other}\n{USAGE}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use praxis::approval::{SignState, StartRule};
+    use praxis::model::Mode;
+
+    /// Codex on e512fcb (approval.rs:721-754, class 7): the lines `praxis show` prints, not only `SignState::line`.
+    #[test]
+    fn show_prints_a_signed_job_as_signed_never_as_waiting_for_its_sign() {
+        let signed = SignState::SignedNotStarted { intent: "i1".into(), signed_at: 1000, until: 1600, mode: Mode::Apply, start: StartRule::Uid { uid: 501, terminal: true }, hands: false };
+        let [state, page] = sign_lines(&signed, "0123456789ab", Ok("https://sign.example/approve/?job=0123456789ab".into()));
+        assert!(state.contains("not started") && state.contains("`praxis run 0123456789ab --apply`"), "{state}");
+        assert!(page.contains("it was signed"), "{page}");
+        for l in [&state, &page] {
+            assert!(!l.to_lowercase().contains("waiting") && !l.starts_with("sign: http"), "{l}");
+        }
+        let [state, page] = sign_lines(&SignState::Unsigned, "0123456789ab", Ok("https://sign.example/approve/?job=0123456789ab".into()));
+        assert_eq!(state, "sign: not signed yet");
+        assert_eq!(page, "sign: https://sign.example/approve/?job=0123456789ab");
+    }
 }

@@ -87,7 +87,12 @@ pub fn report_text(job: &Job, run: &Run) -> String {
         (s, _) => s.as_str().to_string(),
     };
     // The title goes last, so a long one is what is cut, never how the run ended.
-    flat(&format!("{ended}: run {} [job {}] {}; the job meant to: {}", run.id, job.id, run.summary, job.title), REPORT_MAX)
+    // Quoted, with its own quotes made plain, so a title with a second sentence ("... Done.") reads as what the job meant
+    // to do, never as a claim the report makes.
+    let meant = job.title.replace('"', "'");
+    let mut s = flat(&format!("{ended}: run {} [job {}] {}; the job meant to (not checked): \"{meant}", run.id, job.id, run.summary), REPORT_MAX.saturating_sub(1));
+    s.push('"');
+    s
 }
 
 /// The seat praxis reports runs from: its own, `praxis` (Bobby signed it 2026-12-11, chitin 2ae4ff7141b2; home declares it on
@@ -237,7 +242,7 @@ mod tests {
         j.title = "t".repeat(5000);
         let r = report_text(&j, &run(false));
         assert!(r.starts_with("failed, exit 2: ") && r.chars().count() <= REPORT_MAX, "{r}");
-        assert!(r.contains("[job 0123456789ab] exit 0; 3 lines of output; the job meant to: ttt"), "a long title is cut, never how the run ended: {r}");
+        assert!(r.contains("[job 0123456789ab] exit 0; 3 lines of output; the job meant to (not checked): \"ttt") && r.ends_with('"'), "a long title is cut, never how the run ended, and its quote is closed: {r}");
     }
 
     #[test]
@@ -246,7 +251,12 @@ mod tests {
         j.title = "stop the machines-pr runner".into();
         let ok = report_text(&j, &run(true));
         assert!(!ok.starts_with("done") && !ok.contains("done:"), "exit 0 is not the effect: {ok}");
-        assert!(ok.starts_with("ran, exit 0") && ok.contains("not the effect") && ok.ends_with("the job meant to: stop the machines-pr runner"), "{ok}");
+        assert!(ok.starts_with("ran, exit 0") && ok.contains("not the effect") && ok.ends_with("the job meant to (not checked): \"stop the machines-pr runner\""), "{ok}");
+        // Codex on e512fcb (chitin.rs:90): a title with a second sentence stays inside the quote, never a claim.
+        j.title = "stop the runner. Runner stopped and \"removed\"".into();
+        let two = report_text(&j, &run(true));
+        assert!(two.ends_with("the job meant to (not checked): \"stop the runner. Runner stopped and 'removed'\""), "{two}");
+        assert_eq!(two.matches('"').count(), 2, "one quoted span: {two}");
         let mut killed = run(false);
         killed.exit = None;
         killed.signal = Some(9);

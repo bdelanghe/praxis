@@ -524,8 +524,10 @@ pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
 pub enum SignState {
     /// No signed intent names this job.
     Unsigned,
-    /// Signed, still inside its window, and no run has used it. `start` is the signed praxis-start line.
-    SignedNotStarted { intent: String, signed_at: u64, until: u64, mode: String, start: Option<StartRule> },
+    /// Signed, still inside its window, and no run has used it. `mode` and `start` are the signed lines, both read as a
+    /// run reads them (a sign whose mode or start a run would refuse is `DoesNotHold`, never this). `hands`: the job is a
+    /// hands step, which `praxis resume` starts after Bobby's step, never `praxis run`.
+    SignedNotStarted { intent: String, signed_at: u64, until: u64, mode: Mode, start: StartRule, hands: bool },
     /// A run used this sign (the ledger has it).
     Used { intent: String, signed_at: u64 },
     /// Signed, never used, and its window closed.
@@ -534,13 +536,23 @@ pub enum SignState {
     DoesNotHold { intent: String, signed_at: u64, why: String },
 }
 
-/// The sign state of `job` at `now`: a usable sign first, else the newest one's. `consumed` is the ledger.
-pub fn sign_state(job: &Job, intents: &[Intent], consumed: &dyn Fn(&str) -> bool, now: u64) -> SignState {
+/// The sign state of `job` at `now`: a usable sign first, else the newest one's. `used` says whether any run used the
+/// intent: this node's ledger, or a use recorded on another node and synced here (`ops::sign_state`). `seats` is the
+/// job's class's approver seats, as the run gate passes them to `verify_as` (None for a bobby-class job).
+pub fn sign_state(job: &Job, intents: &[Intent], used: &dyn Fn(&Intent) -> bool, seats: Option<&[String]>, now: u64) -> SignState {
     let of = |i: &Intent| {
-        let used = consumed(&i.use_key(&job.id));
+        let used = used(i);
         let until = i.signed_at + TTL_SECS;
-        match verify(job, i, now, used) {
-            Ok(()) => SignState::SignedNotStarted { intent: i.id.clone(), signed_at: i.signed_at, until, mode: field(&i.text, "praxis-mode").unwrap_or("no mode").to_string(), start: field(&i.text, "praxis-start").and_then(StartRule::parse) },
+        let read = verify_as(job, i, now, used, seats).and_then(|()| {
+            // The run's own checks, in its own words: a mode no run reads covers nothing (`mode_ok`), and a start no run
+            // reads binds nothing (`verify_start`).
+            mode_ok(i, Mode::Dry)?;
+            let mode = field(&i.text, "praxis-mode").and_then(Mode::parse).ok_or(Refusal::Unbound)?;
+            let start = field(&i.text, "praxis-start").and_then(StartRule::parse).ok_or(Refusal::Unbound)?;
+            Ok((mode, start))
+        });
+        match read {
+            Ok((mode, start)) => SignState::SignedNotStarted { intent: i.id.clone(), signed_at: i.signed_at, until, mode, start, hands: job.hands.is_some() },
             Err(Refusal::Replay) => SignState::Used { intent: i.id.clone(), signed_at: i.signed_at },
             Err(Refusal::Expired { .. }) if used => SignState::Used { intent: i.id.clone(), signed_at: i.signed_at },
             Err(Refusal::Expired { .. }) => SignState::Lapsed { intent: i.id.clone(), signed_at: i.signed_at, until },
@@ -557,15 +569,11 @@ impl SignState {
         use crate::clock::iso;
         match self {
             SignState::Unsigned => "sign: not signed yet".into(),
-            SignState::SignedNotStarted { intent, signed_at, until, mode, start } => format!(
-                "sign: signed at {} (intent {intent}, {mode}), not started. The sign says may run; it starts nothing. {}. It holds until {}; after that it must be signed again",
+            SignState::SignedNotStarted { intent, signed_at, until, mode, start, hands } => format!(
+                "sign: signed at {} (intent {intent}, {}), not started. The sign says may run; it starts nothing. {}. It holds until {}; after that it must be signed again",
                 iso(*signed_at),
-                match start {
-                    Some(StartRule::Uid { uid, terminal: true }) => format!("What starts it: uid {uid} at a terminal runs `praxis run {job_id} --apply`"),
-                    Some(StartRule::Uid { uid, terminal: false }) => format!("What starts it: uid {uid} runs `praxis run {job_id} --apply`"),
-                    Some(StartRule::Serve { node, uid }) => format!("What starts it: the serve-starts pass on {node} as uid {uid}, at its next look"),
-                    None => "Nothing can start it: the signed text names no praxis-start; queue it again".into(),
-                },
+                mode.as_str(),
+                what_starts(job_id, *mode, start, *hands),
                 iso(*until)
             ),
             SignState::Used { intent, signed_at } => format!("sign: signed at {} (intent {intent}); a run used it (praxis runs)", iso(*signed_at)),
@@ -587,6 +595,23 @@ impl SignState {
 
     pub fn is_signed(&self) -> bool {
         !matches!(self, SignState::Unsigned)
+    }
+}
+
+/// What starts a signed job, as the run gate reads the sign: a dry sign never starts an apply, and a hands step is
+/// started by `praxis resume` (at a terminal) after Bobby's step, never by `praxis run` or the serve pass.
+fn what_starts(job_id: &str, mode: Mode, start: &StartRule, hands: bool) -> String {
+    let who = match start {
+        StartRule::Uid { uid, terminal: true } => format!("uid {uid} at a terminal"),
+        StartRule::Uid { uid, terminal: false } => format!("uid {uid}"),
+        StartRule::Serve { node, uid } => format!("the serve-starts pass on {node} as uid {uid}"),
+    };
+    match (mode, hands, start) {
+        (Mode::Dry, _, _) => format!("It covers a dry run only, never an apply: what it starts changes nothing. An apply needs a sign for apply. Who may start the dry run: {who}"),
+        (Mode::Apply, true, StartRule::Serve { .. }) => "Nothing starts it: it is a hands step, which resumes only at a terminal, and this sign names the serve-starts pass; queue it again".into(),
+        (Mode::Apply, true, _) => format!("What starts it: Bobby does the hands step, then {who} runs `praxis resume {job_id}`"),
+        (Mode::Apply, false, StartRule::Serve { .. }) => format!("What starts it: {who}, at its next look"),
+        (Mode::Apply, false, _) => format!("What starts it: {who} runs `praxis run {job_id} --apply`"),
     }
 }
 
@@ -720,37 +745,92 @@ mod tests {
     #[test]
     fn a_signed_job_reads_signed_not_started_never_waiting_for_its_sign() {
         let j = job("0123456789ab", "t", None, false);
-        let never = |_: &str| false;
-        assert_eq!(sign_state(&j, &[], &never, 1100), SignState::Unsigned);
-        assert_eq!(sign_state(&j, &[], &never, 1100).line(&j.id), "sign: not signed yet");
-        let s = sign_state(&j, &[signed(&j, "i1", 1000)], &never, 1100);
+        let never = |_: &Intent| false;
+        let st = |j: &Job, ins: &[Intent], used: &dyn Fn(&Intent) -> bool, now: u64| sign_state(j, ins, used, None, now);
+        assert_eq!(st(&j, &[], &never, 1100), SignState::Unsigned);
+        assert_eq!(st(&j, &[], &never, 1100).line(&j.id), "sign: not signed yet");
+        let s = st(&j, &[signed(&j, "i1", 1000)], &never, 1100);
         assert_eq!(s.as_str(), "signed-not-started");
         let line = s.line(&j.id);
         assert!(line.contains("signed at 1970-01-01T00:16:40Z (intent i1, apply), not started"), "{line}");
         assert!(line.contains("it starts nothing") && line.contains("at a terminal runs `praxis run 0123456789ab --apply`"), "says what starts it: {line}");
         assert!(line.contains(&format!("holds until {}", crate::clock::iso(1000 + TTL_SECS))), "{line}");
-        // Used by a run: the ledger has it, inside or after the window.
-        let used = |k: &str| k == "i1";
+        // Every state's line: none says the job waits for its sign.
         for now in [1100, 1000 + TTL_SECS + 5] {
-            assert_eq!(sign_state(&j, &[signed(&j, "i1", 1000)], &used, now).as_str(), "used", "at {now}");
+            for used in [&never as &dyn Fn(&Intent) -> bool, &|i: &Intent| i.id == "i1"] {
+                let l = st(&j, &[signed(&j, "i1", 1000)], used, now).line(&j.id);
+                assert!(!l.to_lowercase().contains("waiting") && !l.to_lowercase().contains("waits"), "{l}");
+            }
+        }
+        // Used by a run (the ledger, or a use synced from another node: `ops::sign_used`), inside or after the window.
+        let used = |i: &Intent| i.id == "i1";
+        for now in [1100, 1000 + TTL_SECS + 5] {
+            assert_eq!(st(&j, &[signed(&j, "i1", 1000)], &used, now).as_str(), "used", "at {now}");
         }
         // Never used and the window closed: lapsed, and it says to sign again.
-        let lapsed = sign_state(&j, &[signed(&j, "i1", 1000)], &never, 1000 + TTL_SECS + 5);
+        let lapsed = st(&j, &[signed(&j, "i1", 1000)], &never, 1000 + TTL_SECS + 5);
         assert_eq!(lapsed.as_str(), "lapsed");
         assert!(lapsed.line(&j.id).contains("never started") && lapsed.line(&j.id).contains("Sign again"));
         // A sign for an older digest is signed, but cannot start this job: the run's own refusal says why.
         let mut stale = signed(&j, "i0", 1050);
         stale.text = stale.text.replace(&j.digest(), &"0".repeat(64));
-        let s = sign_state(&j, &[stale.clone()], &never, 1100);
+        let s = st(&j, &[stale.clone()], &never, 1100);
         assert_eq!(s.as_str(), "does-not-hold");
         assert!(s.line(&j.id).contains("BIND-DIGEST"), "{}", s.line(&j.id));
         // A usable sign wins over a newer one that does not hold.
-        assert_eq!(sign_state(&j, &[stale, signed(&j, "i1", 1000)], &never, 1100).as_str(), "signed-not-started");
+        assert_eq!(st(&j, &[stale, signed(&j, "i1", 1000)], &never, 1100).as_str(), "signed-not-started");
         // A serve start names the pass that starts it, not a terminal.
         let mut phone = j.clone();
         phone.manifest.start_on_sign = Some("phobos".into());
-        let line = sign_state(&phone, &[signed(&phone, "i2", 1000)], &never, 1100).line(&phone.id);
+        let line = st(&phone, &[signed(&phone, "i2", 1000)], &never, 1100).line(&phone.id);
         assert!(line.contains("the serve-starts pass on phobos as uid") && !line.contains("terminal"), "{line}");
+    }
+
+    /// Codex on e512fcb: a sign whose mode or start a run refuses read as signed-not-started (approval.rs:543).
+    #[test]
+    fn a_sign_a_run_would_refuse_for_its_mode_or_start_never_reads_signed_not_started() {
+        let j = job("0123456789ab", "t", None, false);
+        let never = |_: &Intent| false;
+        for (from, to) in [("praxis-mode: apply", "praxis-mode: wet"), ("praxis-mode: apply\n", ""), ("praxis-start: ", "praxis-start: anyone "), ("praxis-start: ", "praxis-strt: ")] {
+            let mut i = signed(&j, "i1", 1000);
+            assert!(i.text.contains(from), "{from:?} in {}", i.text);
+            i.text = i.text.replacen(from, to, 1);
+            let s = sign_state(&j, &[i.clone()], &never, None, 1100);
+            assert_eq!(s.as_str(), "does-not-hold", "{to:?}: {}", s.line(&j.id));
+            assert!(s.line(&j.id).contains("MODE") || s.line(&j.id).contains("START"), "{}", s.line(&j.id));
+        }
+    }
+
+    /// Codex on e512fcb: a dry sign advertised an apply start, and a hands step advertised `run` (approval.rs:564-566).
+    #[test]
+    fn a_dry_sign_never_names_an_apply_and_a_hands_step_names_resume() {
+        let j = job("0123456789ab", "t", None, false);
+        let never = |_: &Intent| false;
+        let mut dry = signed(&j, "i1", 1000);
+        dry.text = dry.text.replace("praxis-mode: apply", "praxis-mode: dry");
+        let line = sign_state(&j, &[dry], &never, None, 1100).line(&j.id);
+        assert!(line.contains("(intent i1, dry)") && line.contains("dry run only") && !line.contains("--apply"), "{line}");
+        let h = job("0123456789ac", "t", None, true);
+        let line = sign_state(&h, &[signed(&h, "i2", 1000)], &never, None, 1100).line(&h.id);
+        assert!(line.contains("`praxis resume 0123456789ac`") && !line.contains("praxis run"), "{line}");
+        let mut hs = h.clone();
+        hs.manifest.start_on_sign = Some("phobos".into());
+        let line = sign_state(&hs, &[signed(&hs, "i3", 1000)], &never, None, 1100).line(&hs.id);
+        assert!(line.contains("Nothing starts it") && !line.contains("praxis run") && !line.contains("praxis resume"), "{line}");
+    }
+
+    /// Codex on e512fcb: a class seat's valid sign read as does-not-hold (approval.rs:542).
+    #[test]
+    fn a_class_seat_sign_reads_as_the_run_gate_reads_it() {
+        let j = job("0123456789ab", "t", None, false);
+        let never = |_: &Intent| false;
+        let mut seat = signed(&j, "i1", 1000);
+        seat.signer = "work-desktop".into();
+        seat.verifier = SEAT_VERIFIER.into();
+        let seats = vec!["work-desktop".to_string()];
+        assert_eq!(sign_state(&j, &[seat.clone()], &never, Some(&seats), 1100).as_str(), "signed-not-started");
+        // No class: the same sign holds nothing, as at the gate.
+        assert_eq!(sign_state(&j, &[seat], &never, None, 1100).as_str(), "does-not-hold");
     }
 
     #[test]

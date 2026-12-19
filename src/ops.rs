@@ -862,9 +862,34 @@ pub fn signature(j: &Journal, job: &Job, chitin_jobs_dir: &std::path::Path, star
     approval::pick(job, &approval::find_intents(chitin_jobs_dir, &job.id), j, starter, clock::now_secs(), mode)
 }
 
-/// Where `job`'s sign stands now (`approval::SignState`): read-only, nothing is used up.
-pub fn sign_state(j: &Journal, job: &Job, chitin_jobs_dir: &std::path::Path) -> approval::SignState {
-    approval::sign_state(job, &approval::find_intents(chitin_jobs_dir, &job.id), &|k: &str| j.is_consumed(k), clock::now_secs())
+/// Where `job`'s sign stands now (`approval::SignState`): read-only, nothing is used up. It reads the sign as the run
+/// gate does: with the job's class seats (`class_seats`), and a sign counts as used when this node's ledger has it or
+/// when a use recorded on another node has synced here (`sign_used`).
+pub fn sign_state(j: &Journal, snap: &Snapshot, job: &Job, ctx: &RunCtx) -> approval::SignState {
+    let now = clock::now_secs();
+    let seats = class_seats(ctx, snap, job, now);
+    approval::sign_state(job, &approval::find_intents(&ctx.chitin_jobs_dir, &job.id), &|i: &approval::Intent| sign_used(j, snap, job, i), seats.as_deref(), now)
+}
+
+/// Did any run use `intent` for `job`? This node's single-use ledger, or the `ApprovalConsumed` facts and runs the
+/// journal holds from every node (a run on another node uses the sign in that node's ledger; only its facts sync
+/// here). A use under a class is recorded as `class:<name>/<signer>`, not the intent id, so it counts for an intent
+/// by that signer when a run of this job under that record started inside the intent's window.
+pub fn sign_used(j: &Journal, snap: &Snapshot, job: &Job, intent: &approval::Intent) -> bool {
+    let key = intent.use_key(&job.id);
+    if j.is_consumed(&key) || snap.consumed.iter().any(|(a, jb)| jb == &job.id && (a == &key || a == &intent.id)) {
+        return true;
+    }
+    let class_record = |a: &str| a.starts_with("class:") && a.rsplit_once('/').map_or(false, |(_, signer)| signer == intent.signer);
+    let in_window = |r: &Run| clock::parse_iso(&r.started_at).map_or(false, |t| t + approval::SKEW_SECS >= intent.signed_at && t <= intent.signed_at + approval::TTL_SECS);
+    snap.runs.iter().any(|r| {
+        r.job == job.id
+            && match r.approval.as_deref() {
+                Some(a) if a == intent.id || a == key => true,
+                Some(a) if class_record(a) => in_window(r),
+                _ => false,
+            }
+    })
 }
 
 fn record_refusal(j: &Journal, job: &Job, ctx: &RunCtx, e: anyhow::Error) -> anyhow::Error {
@@ -1096,6 +1121,34 @@ mod tests {
         let ctx = RunCtx { home: t.path().to_str().unwrap().into(), caller_env: [("HOME", t.path().to_str().unwrap()), ("USER", "u")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), inputs: BTreeMap::new(), chitin_jobs_dir: chitin.clone(), interpreter: "/bin/sh".into(), report: false, node_id: "test-node".into(), starter: Starter { uid: approval::own_uid(), terminal: Some("/dev/ttys009".into()), serve: None }, secret_source: Box::new(crate::secrets::tests::Fake([("op-item".to_string(), "s3cret-value".to_string())].into())), apply: true, run_id: None, runs_dir: t.path().join("runs"), policy: None };
         let j = Journal::open(t.path().join("praxis")).unwrap();
         World { bin: bin.to_string_lossy().into(), _t: t, j, ctx, chitin }
+    }
+
+    /// Codex on e512fcb (ops.rs:867): a sign a run used on another node read as unused once that run synced home.
+    #[test]
+    fn a_sign_used_on_another_node_reads_used_once_its_facts_sync_here() {
+        let job = crate::fold::tests::job("0123456789ab", "t", None, false);
+        let intent = |id: &str, signer: &str| approval::Intent { id: id.into(), text: approval::intent_text(&job), signed_at: 1000, signer: signer.into(), verifier: "external-signer".into(), closed: false };
+        let snap = |w: &World| Snapshot::from_events(&w.j.load().unwrap());
+        let ran = |approval: &str, at: u64| Run { id: format!("r-{approval}-{at}"), job: job.id.clone(), name: String::new(), started_at: clock::iso(at), ended_at: clock::iso(at + 1), exit: Some(0), signal: None, spawn_error: None, boundary_used: Boundary::None, env_digest: String::new(), output_digest: String::new(), output_bytes: 0, approval: Some(approval.into()), summary: String::new(), dry: false, started_by: None };
+        // Nothing in this node's ledger, nothing synced: unused.
+        let w = world();
+        assert!(!sign_used(&w.j, &snap(&w), &job, &intent("i1", "bobby")));
+        // The other node's ApprovalConsumed fact synced here.
+        w.j.append(&Event::ApprovalConsumed { at: clock::iso(1100), approval: "i1".into(), job: job.id.clone() }).unwrap();
+        assert!(sign_used(&w.j, &snap(&w), &job, &intent("i1", "bobby")));
+        assert!(!sign_used(&w.j, &snap(&w), &job, &intent("i2", "bobby")), "another intent stays unused");
+        // Only its run synced here.
+        let w = world();
+        w.j.append(&Event::RunRecorded { at: clock::iso(1101), run: ran("i1", 1100) }).unwrap();
+        assert!(sign_used(&w.j, &snap(&w), &job, &intent("i1", "bobby")));
+        // A class use is recorded as class:<name>/<signer>: it counts for that signer's intent inside its window only.
+        let w = world();
+        w.j.append(&Event::RunRecorded { at: clock::iso(1101), run: ran("class:fleet/work-desktop", 1100) }).unwrap();
+        assert!(sign_used(&w.j, &snap(&w), &job, &intent("i1", "work-desktop")));
+        assert!(!sign_used(&w.j, &snap(&w), &job, &intent("i1", "other-seat")));
+        let mut late = intent("i3", "work-desktop");
+        late.signed_at = 5000;
+        assert!(!sign_used(&w.j, &snap(&w), &job, &late), "a class run before this sign was signed did not use it");
     }
 
     /// Tests queue against a spec they write (crate::name::tests), never the shared file.
