@@ -34,7 +34,8 @@ The cypher in `queries/` has not been run against a live facto.
 
 Planar boxes: a session's Bash runs in a box as a `remote` job, `--target <box>@planar-box` (the ssh alias that jumps
 through fleet-lab). Praxis on phobos checks the signature, dials out and records the log and exit; the box holds no
-praxis, no chitin key and no token. Its PATH is the box's, signed with `--path` (`/usr/local/bin`, `/usr/bin`, `/bin`),
+praxis, no chitin key and no token. Its PATH is the box's, signed with `--path` (a `remote` job may list `/usr/local/bin`, `/usr/bin`, `/bin` and
+their sbin dirs besides store paths: the box has no Nix, its golden image is its pin),
 and HOME, USER and LOGNAME are the box login's own: a `remote` job inherits none of the caller's login variables (the
 Mac's HOME and TMPDIR do not exist there), unless a signed `--var` sets one. A box as a full node (`node-serve`
 behind `sync-node --target <box>@planar-box`) needs praxis and the job's approval on the box; it is not built.
