@@ -817,7 +817,8 @@ mod tests {
         let body = if name == "limactl" {
             "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n"
         } else {
-            "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\nexec /bin/sh -c \"$last\"\n"
+            // ssh: the remote shell runs as the target's login, whose HOME and USER are not the caller's.
+            "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\nHOME=/home/target USER=target LOGNAME=target exec /bin/sh -c \"$last\"\n"
         };
         let p = dir.join(name);
         fs::write(&p, body).unwrap();
@@ -826,7 +827,7 @@ mod tests {
     }
 
     fn remote_job(b: Boundary) -> (tempfile::TempDir, Job, Vec<u8>, BTreeMap<String, String>) {
-        let (t, mut job, bytes, caller) = setup("echo \"note=$NOTE\"; echo \"sec=$PRAXIS_SECRET_OP_ITEM\"; echo \"in=$PRAXIS_INPUT_WHO\"; echo \"path=$PATH\"; echo \"leak=${OP_SERVICE_ACCOUNT_TOKEN:-none}\"", &[]);
+        let (t, mut job, bytes, caller) = setup("echo \"note=$NOTE\"; echo \"sec=$PRAXIS_SECRET_OP_ITEM\"; echo \"in=$PRAXIS_INPUT_WHO\"; echo \"path=$PATH\"; echo \"leak=${OP_SERVICE_ACCOUNT_TOKEN:-none}\"; echo \"home=$HOME user=$USER tmp=${TMPDIR:-unset}\"", &[]);
         job.manifest.boundary = b;
         job.manifest.target = Some("some-target".into());
         job.manifest.path = vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin".into()];
@@ -853,6 +854,9 @@ mod tests {
         assert!(log.contains("sec=***") && !log.contains("s3cret value"), "secret reached the job on stdin and was scrubbed from the output: {log}");
         assert!(log.contains("leak=none"), "the caller's OP token did not cross: {log}");
         assert_eq!(o.run.boundary_used, boundary);
+        if boundary == Boundary::Remote {
+            assert!(log.contains("home=/home/target user=target tmp=unset"), "a remote job runs with the target's own login, none of the Mac's: {log}");
+        }
         assert!(!o.report.sampled && o.report.cpu_s.is_none() && o.report.peak_rss_mb.is_none() && o.report.assessment == crate::report::Assessment::Unknown, "a launcher's ps must not pass for the job's resources: {:?}", o.report);
         assert!(o.report.wall_s > 0.0, "timing is still recorded");
         assert!(!serde_json::to_string(&o.report).unwrap().contains("s3cret"));

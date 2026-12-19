@@ -8,6 +8,12 @@ use std::collections::BTreeMap;
 /// The only caller variables a job inherits, by name.
 pub const BASE_VARS: [&str; 4] = ["HOME", "USER", "LOGNAME", "TMPDIR"];
 
+/// For a `remote` job these come from the target's own login (`remote::plan` passes `K="$K"`, expanded by the
+/// target's shell), not from the caller: the Mac's /Users/... HOME and /var/folders TMPDIR do not exist on a Linux
+/// box such as a Planar one. TMPDIR is not passed at all, so the target's tools use their own default. A manifest
+/// var of the same name still wins (it is signed).
+pub const TARGET_LOGIN_VARS: [&str; 3] = ["HOME", "USER", "LOGNAME"];
+
 /// For a `session` job (legacy scripts, things that truly need Bobby's session) there is no pinned closure;
 /// it gets this fixed login-style PATH, the same one fleet-run had to be patched with.
 pub fn session_path(home: &str) -> String {
@@ -31,7 +37,8 @@ pub fn agent_socket(m: &Manifest, caller: &BTreeMap<String, String>) -> Option<S
 
 pub fn build_env(m: &Manifest, caller: &BTreeMap<String, String>, inputs: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut e = BTreeMap::new();
-    for k in BASE_VARS {
+    // A remote job inherits none of the caller's: see TARGET_LOGIN_VARS.
+    for k in BASE_VARS.into_iter().filter(|_| m.boundary != Boundary::Remote) {
         if let Some(v) = caller.get(k) {
             e.insert(k.to_string(), v.clone());
         }
@@ -113,6 +120,19 @@ mod tests {
         let mut unset = caller("/x");
         unset.remove("SSH_AUTH_SOCK");
         assert_eq!(agent_socket(&signed, &unset), None);
+    }
+
+    #[test]
+    fn a_remote_job_inherits_no_caller_login_var_but_a_signed_var_still_counts() {
+        let mut man = m(Boundary::Remote, &["/usr/bin"]);
+        let e = build_env(&man, &caller("/x"), &BTreeMap::new());
+        for k in BASE_VARS {
+            assert!(!e.contains_key(k), "{k} of the Mac must not reach a remote target: {e:?}");
+        }
+        man.vars.insert("HOME".into(), "/srv/job".into());
+        assert_eq!(build_env(&man, &caller("/x"), &BTreeMap::new()).get("HOME").map(String::as_str), Some("/srv/job"));
+        let vm = build_env(&m(Boundary::Vm, &["/usr/bin"]), &caller("/x"), &BTreeMap::new());
+        assert_eq!(vm.get("HOME").map(String::as_str), Some("/Users/x"), "vm is unchanged");
     }
 
     #[test]

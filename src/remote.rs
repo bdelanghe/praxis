@@ -97,7 +97,11 @@ pub fn plan(boundary: Boundary, target: &str, interpreter: &str, job_env: &BTree
             ("limactl", a)
         }
         Boundary::Remote => {
-            let cmd = remote_argv.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ");
+            // The target's own login vars (env::TARGET_LOGIN_VARS), unquoted so the target's shell expands them: the
+            // only words not passed through sh_quote, and their text is fixed here, never from the job.
+            let login = crate::env::TARGET_LOGIN_VARS.iter().filter(|k| !job_env.contains_key(**k)).map(|k| format!("{k}=\"${k}\""));
+            let quoted = remote_argv.iter().map(|a| sh_quote(a));
+            let cmd = quoted.clone().take(2).chain(login).chain(quoted.skip(2)).collect::<Vec<_>>().join(" ");
             let a: Vec<String> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=yes"].iter().map(|s| s.to_string()).chain([target.to_string(), cmd]).collect();
             ("ssh", a)
         }
@@ -128,6 +132,20 @@ mod tests {
         let d = format!("{l:?}");
         assert!(!d.contains("hunter2") && !d.contains("the-script-body") && !d.contains("agent.sock"), "{d}");
         assert!(d.contains("redacted"));
+    }
+
+    #[test]
+    fn a_remote_job_takes_home_user_and_logname_from_the_targets_login_unless_signed() {
+        let mut job_env: BTreeMap<String, String> = [("PATH", "/usr/bin:/bin")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let l = plan(Boundary::Remote, "seats-small-abcd@planar-box", "/bin/bash", &job_env, &BTreeMap::new(), b"true\n", &caller(), &fake).unwrap();
+        let cmd = l.args.last().unwrap();
+        assert_eq!(cmd, "'/usr/bin/env' '-i' HOME=\"$HOME\" USER=\"$USER\" LOGNAME=\"$LOGNAME\" 'PATH=/usr/bin:/bin' '/bin/bash' '-s'");
+        assert!(!cmd.contains("/h") && !cmd.contains("TMPDIR"), "nothing of the caller's login: {cmd}");
+        job_env.insert("HOME".into(), "/srv/$job".into());
+        let cmd = plan(Boundary::Remote, "h", "/bin/bash", &job_env, &BTreeMap::new(), b"true\n", &caller(), &fake).unwrap().args.last().unwrap().clone();
+        assert!(cmd.contains("'HOME=/srv/$job'") && !cmd.contains("HOME=\"$HOME\"") && cmd.contains("USER=\"$USER\""), "a signed HOME is literal: {cmd}");
+        let vm = plan(Boundary::Vm, "lima", "/bin/bash", &job_env, &BTreeMap::new(), b"true\n", &caller(), &fake).unwrap();
+        assert!(!vm.args.iter().any(|a| a.contains("$USER")), "vm is unchanged: {:?}", vm.args);
     }
 
     #[test]
