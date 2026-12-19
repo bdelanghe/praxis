@@ -229,6 +229,34 @@ pub fn report(home: &str, job: &Job, run: &Run) -> Result<String> {
 mod tests {
     use super::*;
     use crate::fold::tests::job;
+
+    /// The sign link in the text Bobby signs is escaped like a report (Codex re-check of 95607c8, approval.rs:183): a
+    /// char that is Cf (U+202E, U+2067, U+00AD) or Zl (U+2028) shows as `\u{XXXX}`, so it cannot reorder or break the line.
+    #[test]
+    fn the_sign_link_in_the_signed_text_is_escaped_by_category() {
+        let j = job("0123456789ab", "t", None, false);
+        let t = crate::approval::intent_text_with(&j, crate::model::Mode::Apply, Some("https://h/a\u{202E}b\u{2067}c\u{00AD}d\u{2028}e"));
+        let line = t.lines().find(|l| l.starts_with("praxis-sign: ")).expect("a sign line");
+        assert_eq!(line, "praxis-sign: https://h/a\\u{202E}b\\u{2067}c\\u{00AD}d\\u{2028}e", "{t}");
+        assert!(!t.chars().any(|c| c == '\u{202E}' || c == '\u{2067}' || c == '\u{00AD}' || c == '\u{2028}'), "{t:?}");
+    }
+
+    /// A start ticket that cannot be recorded says so; it is never reported as "already has a start ticket"
+    /// (Codex re-check of 95607c8, approval.rs:859-862). A run id the record refuses as a key makes the write fail.
+    #[test]
+    fn a_ticket_that_cannot_be_recorded_names_the_cause_not_a_replay() {
+        let d = tempfile::tempdir().unwrap();
+        let journal = crate::journal::Journal::open(d.path()).unwrap();
+        let j = job("0123456789ab", "t", None, false);
+        let i = crate::approval::Intent { id: "aabbccddeeff".into(), text: crate::approval::intent_text(&j), signed_at: 0, signer: "bobby".into(), verifier: "webauthn".into(), closed: false };
+        let starter = crate::model::Starter { uid: crate::approval::own_uid(), terminal: Some("/dev/ttys009".into()), serve: None };
+        let e = crate::approval::issue_start_ticket(&j, &Default::default(), "not/a key", &i, &journal, &starter).unwrap_err().to_string();
+        assert!(e.contains("could not be recorded") && !e.contains("already has"), "{e}");
+        let ok = crate::approval::issue_start_ticket(&j, &Default::default(), "a1b2c3d4e5f6", &i, &journal, &starter);
+        assert!(ok.is_ok(), "{ok:?}");
+        let again = crate::approval::issue_start_ticket(&j, &Default::default(), "a1b2c3d4e5f6", &i, &journal, &starter).unwrap_err().to_string();
+        assert!(again.contains("already has a start ticket"), "{again}");
+    }
     use crate::model::Boundary;
 
     const NASTY: &[&str] = &["plain", "(parenthetical) here", "it's \"quoted\"", "a; b && c | d", "$(whoami) `id` $HOME", "line1\nline2\r\n# from: evil", "emoji 🦉 and ünïcode", "<tag> & {brace} [x] *?", "--flag-looking", "-", ""];
