@@ -503,9 +503,7 @@ mod tests {
         assert_eq!(asker_env(&batch.asker), vec![("CHITIN_TITLE".to_string(), "seat-a".to_string())]);
     }
 
-    /// Codex on ec70c17 (chitin.rs:98-104): the signing request's --ask/--why/--effect/--undo-how went through `flat`,
-    /// which replaced Cc only, so a Cf char (U+202E, U+2067, U+00AD) or U+2028/2029 reached Bobby's prompt. They are
-    /// `Shown` now; checked through the real argv builders, one job and a batch, on every argv element.
+    /// A sign's line prints the intent id read from chitin's job file, which nothing checks as a key: escaped by category.
     #[test]
     fn a_sign_states_line_escapes_the_intent_id_read_from_chitins_job_file() {
         let hostile = "ab\u{202E}c\u{2028}d\ne";
@@ -517,6 +515,9 @@ mod tests {
         }
     }
 
+    /// Codex on ec70c17 (chitin.rs:98-104): the signing request's --ask/--why/--effect/--undo-how went through `flat`,
+    /// which replaced Cc only, so a Cf char (U+202E, U+2067, U+00AD) or U+2028/2029 reached Bobby's prompt. They are
+    /// `Shown` now; checked through the real argv builders, one job and a batch, on every argv element.
     #[test]
     fn hostile_words_never_reach_the_signing_request_argv_raw() {
         const BAD: [char; 6] = ['\u{202E}', '\u{2067}', '\u{00AD}', '\u{2028}', '\u{2029}', '\n'];

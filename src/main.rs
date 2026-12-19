@@ -422,7 +422,7 @@ fn fleet_run(a: Vec<String>) -> Result<(String, Vec<String>)> {
                     eprintln!("imported {} as job {} ({})", chitin::Shown::new(import::legacy_name(x).unwrap_or(x.name.as_str())), x.id, chitin::Shown::new(&x.name));
                 }
             }
-            Err(e) => eprintln!("not every pending script could be imported: {}", chitin::Shown::lines(&format!("{e:#}"))),
+            Err(e) => eprintln!("not every pending script could be imported: {}", chitin::Shown::new(&format!("{e:#}"))),
         }
     }
     match a.as_slice() {
@@ -451,7 +451,8 @@ fn fleet_run(a: Vec<String>) -> Result<(String, Vec<String>)> {
 
 fn main() {
     if let Err(e) = real_main() {
-        eprintln!("praxis: {}", chitin::Shown::lines(&format!("{e:#}")));
+        // Every error is one line: Shown::new escapes \n too, so outside text inside an error cannot add a line.
+        eprintln!("praxis: {}", chitin::Shown::new(&format!("{e:#}")));
         std::process::exit(1);
     }
 }
@@ -627,7 +628,7 @@ fn real_main() -> Result<()> {
                 Ok(Some(line)) => println!("{}", chitin::Shown::new(&line)),
                 Ok(None) => std::process::exit(1),
                 Err(e) => {
-                    eprintln!("praxis: {}", chitin::Shown::lines(&format!("{e:#}")));
+                    eprintln!("praxis: {}", chitin::Shown::new(&format!("{e:#}")));
                     std::process::exit(2);
                 }
             }
@@ -866,7 +867,7 @@ fn real_main() -> Result<()> {
                     _ => bail!("{usage}"),
                 };
                 let seat = seat.as_deref().or(chitin::REPORT_SEAT).ok_or_else(|| anyhow!("no seat to say as; pass --as"))?;
-                println!("{}", chitin::Shown::lines(&chitin::say_node(&home()?, seat, to, &node, half, &body)?));
+                println!("{}", chitin::Shown::new(&chitin::say_node(&home()?, seat, to, &node, half, &body)?));
                 return Ok(());
             }
             if let Some(half) = request.as_deref() {
@@ -977,7 +978,7 @@ fn real_main() -> Result<()> {
                     println!("No imported script is waiting to be retired.");
                 }
                 for r in &done {
-                    println!("{}", chitin::Shown::lines(&r.line(apply)));
+                    println!("{}", chitin::Shown::new(&r.line(apply)));
                 }
                 if !apply && done.iter().any(|r| r.kept.is_none()) {
                     println!("dry run: nothing was moved. To move them:\npraxis retire --apply");
@@ -1042,7 +1043,10 @@ fn real_main() -> Result<()> {
             }
             println!("{} imported. They are unclassified (boundary session) and need a signature before they run.", jobs.len());
         }
-        other => bail!("unknown command {}\n{USAGE}", chitin::Shown::new(other)),
+        other => {
+            eprintln!("{USAGE}");
+            bail!("unknown command {}", chitin::Shown::new(other))
+        }
     }
     Ok(())
 }

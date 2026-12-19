@@ -74,6 +74,20 @@ fn sign_apply(home: &Path, id: &str, digest: &str) {
     fs::write(home.join("chitin-jobs/aabbccddeeff.json"), approval.to_string()).unwrap();
 }
 
+/// Every error praxis prints is one line: a newline, U+2028 or a bidi char inside it (here, from the command line) is
+/// escaped at the printer, so outside text in an error cannot forge a second line or reorder it.
+#[test]
+fn an_error_is_one_escaped_line_whatever_text_it_carries() {
+    let t = tempfile::tempdir().unwrap();
+    let o = praxis(t.path(), &["no-such\npraxis: forged\u{2028}x\u{202E}y"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    let line = err.lines().find(|l| l.starts_with("praxis: ")).expect("the error line");
+    assert_eq!(line, "praxis: unknown command no-such\\u{000A}praxis: forged\\u{2028}x\\u{202E}y", "{err}");
+    assert_eq!(err.lines().filter(|l| l.starts_with("praxis: ")).count(), 1, "{err}");
+    assert!(!err.chars().any(|c| c == '\u{2028}' || c == '\u{202E}'), "{err:?}");
+}
+
 #[test]
 fn run_is_dry_by_default_and_its_last_line_applies_it() {
     let t = tempfile::tempdir().unwrap();

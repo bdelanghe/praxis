@@ -955,7 +955,7 @@ fn check(j: &Journal, id: &str, ctx: &RunCtx) -> Result<(Job, Vec<u8>, PathBuf)>
     // nothing then says it would change nothing.
     if dry {
         if let Err(why) = approval::verb_takes(&job, &approval::Verb::RunDry) {
-            bail!("{}. Read it (praxis show {}), then apply:\n{}", Shown::new(&why), Shown::line(id, 80), apply_line(&snap, &job, &ctx.inputs));
+            bail!("{}. Read it (praxis show {}), then apply with: {}", Shown::new(&why), Shown::line(id, 80), apply_line(&snap, &job, &ctx.inputs));
         }
     }
     // A dry run needs a signature that covers it too (the script still runs), but never uses one up, moves the
