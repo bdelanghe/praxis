@@ -77,13 +77,24 @@ pub struct RunRow {
     pub source: String,
 }
 
+/// One use of a sign, as its `ApprovalConsumed` fact says it: when, the run's record of the approval, the job, and the
+/// sign it used (None on a fact written before uses named their sign).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Consumed {
+    pub at: String,
+    pub approval: String,
+    pub job: String,
+    pub intent: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Snapshot {
     pub jobs: Vec<Job>,
     pub sittings: Vec<Sitting>,
     state: HashMap<String, (State, String, String, String)>,
     pub runs: Vec<Run>,
-    pub consumed: Vec<(String, String)>,
+    /// Every use of a sign the record holds, from this node and synced from others (`Event::ApprovalConsumed`).
+    pub consumed: Vec<Consumed>,
     /// Latest fact per node id.
     pub nodes: Vec<Node>,
     /// (recorded at, report)
@@ -133,7 +144,7 @@ impl Snapshot {
                     s.state.insert(target.clone(), (*state, at.clone(), by.clone(), reason.clone()));
                 }
                 Event::RunRecorded { run, .. } => s.runs.push(run.clone()),
-                Event::ApprovalConsumed { approval, job, .. } => s.consumed.push((approval.clone(), job.clone())),
+                Event::ApprovalConsumed { at, approval, job, intent } => s.consumed.push(Consumed { at: at.clone(), approval: approval.clone(), job: job.clone(), intent: intent.clone() }),
                 Event::NodeSeen { node, .. } => {
                     s.nodes.retain(|n| n.id != node.id);
                     s.nodes.push(node.clone());

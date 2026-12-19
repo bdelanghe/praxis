@@ -12,6 +12,46 @@ use std::process::{Command, Stdio};
 /// chitin's own text limit for a say is generous; stay well under it.
 pub const REPORT_MAX: usize = 600;
 
+/// Unicode general category Cf (format characters), whole: every range the UCD gives that category, generated from
+/// Unicode 17.0.0 (`unicodedata.category(chr(c)) == 'Cf'` over every code point), not a pick of the ones known to
+/// harm. Bidi controls, isolates, zero-width marks, the soft hyphen and tag characters are all in it.
+const FORMAT_CHARS: &[(u32, u32)] = &[
+    (0xAD, 0xAD),
+    (0x600, 0x605),
+    (0x61C, 0x61C),
+    (0x6DD, 0x6DD),
+    (0x70F, 0x70F),
+    (0x890, 0x891),
+    (0x8E2, 0x8E2),
+    (0x180E, 0x180E),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x2064),
+    (0x2066, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+];
+
+/// Does `c` change how text around it is shown rather than show itself? By category: Cc (`char::is_control`), Cf
+/// (`FORMAT_CHARS`), and the line and paragraph separators U+2028 and U+2029 (Zl, Zp).
+fn hidden(c: char) -> bool {
+    let u = c as u32;
+    c.is_control() || u == 0x2028 || u == 0x2029 || FORMAT_CHARS.iter().any(|&(lo, hi)| (lo..=hi).contains(&u))
+}
+
+/// A title as a reader can see it: every hidden character (`hidden`) becomes the visible `\u{XXXX}`, so none can move
+/// the quotes around the title, reorder it, or end its line.
+fn shown(s: &str) -> String {
+    s.chars().map(|c| if hidden(c) { format!("\\u{{{:04X}}}", c as u32) } else { c.to_string() }).collect()
+}
+
 fn flat(s: &str, max: usize) -> String {
     let t: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -89,8 +129,9 @@ pub fn report_text(job: &Job, run: &Run) -> String {
     // The title goes last, so a long one is what is cut, never how the run ended.
     // Quoted, with its own quotes made plain, so a title with a second sentence ("... Done.") reads as what the job meant
     // to do, never as a claim the report makes.
-    let meant = job.title.replace('"', "'");
-    let mut s = flat(&format!("{ended}: run {} [job {}] {}; the job meant to (not checked): \"{meant}", run.id, job.id, run.summary), REPORT_MAX.saturating_sub(1));
+    // Hidden characters are escaped first, so a bidi override or isolate cannot carry the closing quote elsewhere.
+    let meant = shown(&job.title).replace('"', "'");
+    let mut s = flat(&format!("{ended}: run {} [job {}] {}; the job meant to (not checked): \"{meant}", run.id, job.id, shown(&run.summary)), REPORT_MAX.saturating_sub(1));
     s.push('"');
     s
 }
@@ -257,6 +298,17 @@ mod tests {
         let two = report_text(&j, &run(true));
         assert!(two.ends_with("the job meant to (not checked): \"stop the runner. Runner stopped and 'removed'\""), "{two}");
         assert_eq!(two.matches('"').count(), 2, "one quoted span: {two}");
+        // Codex on 1b7c899 (chitin.rs:92): a hidden character cannot move the closing quote. Escaped by category, so a
+        // character no list named is escaped too: U+202E (RLO), U+2067 (RLI), U+00AD (soft hyphen), U+E0041 (a tag),
+        // U+2028 (line separator) and U+0007 (bell).
+        j.title = "a\u{202E}b\u{2067}c\u{00AD}d\u{E0041}e\u{2028}f\u{0007}g".into();
+        let hid = report_text(&j, &run(true));
+        assert!(hid.ends_with("\"a\\u{202E}b\\u{2067}c\\u{00AD}d\\u{E0041}e\\u{2028}f\\u{0007}g\""), "{hid}");
+        assert!(!hid.chars().any(hidden), "no hidden character reaches the report: {hid:?}");
+        // The run's own words too: they come before the quote and could reorder it.
+        let mut odd = run(true);
+        odd.summary = "ok\u{202E}".into();
+        assert!(report_text(&j, &odd).contains("ok\\u{202E}"));
         let mut killed = run(false);
         killed.exit = None;
         killed.signal = Some(9);

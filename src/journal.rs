@@ -22,7 +22,16 @@ pub enum Event {
     SittingQueued { at: String, sitting: Sitting },
     StateSet { at: String, target: String, state: State, by: String, reason: String },
     RunRecorded { at: String, run: Run },
-    ApprovalConsumed { at: String, approval: String, job: String },
+    /// A run or resume used a sign. `approval` is how the run records it (`class:<name>/<signer>` under a class, else
+    /// the intent id); `intent` names the sign itself. Facts written before `intent` existed have none: their line, and
+    /// so its hash, is unchanged, since a None is never written.
+    ApprovalConsumed {
+        at: String,
+        approval: String,
+        job: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent: Option<String>,
+    },
     /// The chooser's pick for a job signed `runs_on: anywhere`, recorded when sync-node sends it there. The first one
     /// for a job is its claim: the job goes to that node only, and every other node refuses it. Not signed (`place`).
     JobPlaced { at: String, job: String, node: String, why: String },
@@ -256,5 +265,25 @@ mod tests {
         assert!(!j.consume("abc123").unwrap());
         assert!(j.is_consumed("abc123"));
         assert!(j.consume("../x").is_err());
+    }
+
+    /// A use fact written before facts named their sign still parses, with no sign, and writes back byte for byte, so
+    /// its hash (`nodesync::event_hash`, what sync compares) is unchanged; a new fact carries its sign.
+    #[test]
+    fn an_old_use_fact_without_its_sign_parses_and_hashes_as_it_did() {
+        let old = r#"{"type":"approval-consumed","at":"2026-11-07T10:00:00Z","approval":"class:land/work-desktop","job":"0123456789ab"}"#;
+        let e: Event = serde_json::from_str(old).unwrap();
+        assert_eq!(e, Event::ApprovalConsumed { at: "2026-11-07T10:00:00Z".into(), approval: "class:land/work-desktop".into(), job: "0123456789ab".into(), intent: None });
+        assert_eq!(serde_json::to_string(&e).unwrap(), old);
+        assert_eq!(crate::nodesync::event_hash(&e), sha256_hex(old.as_bytes()));
+        // Through the record too: appended and loaded back, it is the same fact.
+        let t = tempfile::tempdir().unwrap();
+        let j = Journal::open(t.path().join("j")).unwrap();
+        std::fs::write(t.path().join("j/events.jsonl"), format!("{old}\n")).unwrap();
+        assert_eq!(j.load().unwrap(), vec![e]);
+        let new = Event::ApprovalConsumed { at: "2026-12-19T10:00:00Z".into(), approval: "class:land/work-desktop".into(), job: "0123456789ab".into(), intent: Some("aabbccddeeff".into()) };
+        let line = serde_json::to_string(&new).unwrap();
+        assert!(line.ends_with(r#","intent":"aabbccddeeff"}"#), "{line}");
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), new);
     }
 }

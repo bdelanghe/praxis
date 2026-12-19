@@ -1035,24 +1035,3 @@ fn real_main() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use praxis::approval::{SignState, StartRule};
-    use praxis::model::Mode;
-
-    /// Codex on e512fcb (approval.rs:721-754, class 7): the lines `praxis show` prints, not only `SignState::line`.
-    #[test]
-    fn show_prints_a_signed_job_as_signed_never_as_waiting_for_its_sign() {
-        let signed = SignState::SignedNotStarted { intent: "i1".into(), signed_at: 1000, until: 1600, mode: Mode::Apply, start: StartRule::Uid { uid: 501, terminal: true }, hands: false };
-        let [state, page] = sign_lines(&signed, "0123456789ab", Ok("https://sign.example/approve/?job=0123456789ab".into()));
-        assert!(state.contains("not started") && state.contains("`praxis run 0123456789ab --apply`"), "{state}");
-        assert!(page.contains("it was signed"), "{page}");
-        for l in [&state, &page] {
-            assert!(!l.to_lowercase().contains("waiting") && !l.starts_with("sign: http"), "{l}");
-        }
-        let [state, page] = sign_lines(&SignState::Unsigned, "0123456789ab", Ok("https://sign.example/approve/?job=0123456789ab".into()));
-        assert_eq!(state, "sign: not signed yet");
-        assert_eq!(page, "sign: https://sign.example/approve/?job=0123456789ab");
-    }
-}

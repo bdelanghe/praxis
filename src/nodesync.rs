@@ -692,7 +692,7 @@ mod tests {
         // a bundle that smuggles a job for another node, or a result-type event, is refused by the node
         let other = queue(&w.phobos, spec("other", "echo c", Some("elsewhere"))).unwrap();
         let ev = w.phobos.load().unwrap();
-        let sneaky: Vec<Line> = ev.iter().filter(|e| matches!(e, Event::JobQueued { job, .. } if job.id == other.id)).map(|e| Line::Event { event: e.clone() }).chain(std::iter::once(Line::Event { event: Event::ApprovalConsumed { at: "t".into(), approval: "x".into(), job: ok.id.clone() } })).collect();
+        let sneaky: Vec<Line> = ev.iter().filter(|e| matches!(e, Event::JobQueued { job, .. } if job.id == other.id)).map(|e| Line::Event { event: e.clone() }).chain(std::iter::once(Line::Event { event: Event::ApprovalConsumed { at: "t".into(), approval: "x".into(), job: ok.id.clone(), intent: None } })).collect();
         let o = accept_push(&w.orthrus, &sneaky, "orthrus", true).unwrap();
         assert_eq!(o.accepted, 0);
         assert!(o.rejected.iter().any(|r| r.contains("not placed on orthrus")) && o.rejected.iter().any(|r| r.contains("do not travel")), "{:?}", o.rejected);
@@ -717,7 +717,7 @@ mod tests {
         let rep = crate::report::build_report(&run.id, &crate::report::Timing { wall_s: 5.0, lines: 1, ..Default::default() }, None, None);
         let mut rep = rep;
         rep.node = "orthrus".into();
-        w.orthrus.append(&Event::ApprovalConsumed { at: "2026-11-07T10:00:00Z".into(), approval: "ap1".into(), job: job_id.into() }).unwrap();
+        w.orthrus.append(&Event::ApprovalConsumed { at: "2026-11-07T10:00:00Z".into(), approval: "ap1".into(), job: job_id.into(), intent: None }).unwrap();
         w.orthrus.append(&Event::StateSet { at: "2026-11-07T10:00:00Z".into(), target: job_id.into(), state: State::Running, by: "praxis".into(), reason: "run started".into() }).unwrap();
         w.orthrus.append(&Event::RunRecorded { at: "2026-11-07T10:00:05Z".into(), run: run.clone() }).unwrap();
         w.orthrus.append(&Event::ReportRecorded { at: "2026-11-07T10:00:05Z".into(), report: rep }).unwrap();

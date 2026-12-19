@@ -241,9 +241,11 @@ pub fn review(job: &Job) -> String {
     rows.push(("vars", list(m.vars.iter().map(|(k, v)| format!("{k}={v}")).collect(), "none")));
     rows.push(("secrets", list(m.secrets.clone(), "none")));
     rows.push(("agent", if m.agent { "yes: Bobby's ssh agent socket is passed in (his key stays in the agent)" } else { "no" }.into()));
-    rows.push(("starts", match &m.start_on_sign {
-        Some(n) => format!("when Bobby signs: praxis serve-starts on {n} starts it, with nobody at a terminal"),
-        None => "by Bobby at a terminal (praxis run)".into(),
+    // The verb that starts it for real (`approval::Verb::for_job`), the one its sign line names too.
+    rows.push(("starts", match approval::Verb::for_job(job) {
+        approval::Verb::Serve(n) => format!("when Bobby signs: praxis serve-starts on {n} starts it, with nobody at a terminal"),
+        approval::Verb::Resume => format!("after Bobby does the hands step, by Bobby at a terminal ({})", approval::Verb::Resume.command(&job.id)),
+        v => format!("by Bobby at a terminal ({})", v.command(&job.id)),
     }));
     let w = crate::widening::widenings(job);
     rows.push(("widens", if w.is_empty() { "nothing: it may share one signature with other safe jobs (praxis queue-batch)".into() } else { format!("{}; signed alone", crate::widening::reasons(&w)) }));
@@ -358,7 +360,11 @@ pub fn start_lock(j: &Journal) -> Result<std::fs::File> {
 /// once, by this start, only when the signature passes for it now (`approval::foreground_start_ticket`).
 pub fn detached_start_ticket(j: &Journal, job: &Job, inputs: &BTreeMap<String, String>, run_id: &str, ctx: &RunCtx) -> Result<String> {
     let intents = approval::find_intents(&ctx.chitin_jobs_dir, &job.id);
-    let t = approval::foreground_start_ticket(job, inputs, run_id, &intents, j, &ctx.starter, clock::now_secs()).map_err(|e| anyhow!("{e}"))?;
+    let snap = Snapshot::from_events(&j.load()?);
+    let now = clock::now_secs();
+    // Picked as every start picks: `start_plan` for this verb, `praxis run --apply`, by this start.
+    let i = approval::first_admitted(&intents, &mut |i: &approval::Intent| start_plan(j, &snap, ctx, job, &approval::Verb::RunApply, &ctx.starter, i, now).admitted).map_err(|e| anyhow!("{e}"))?;
+    let t = approval::issue_start_ticket(job, inputs, run_id, &i, j, &ctx.starter).map_err(|e| anyhow!("{e}"))?;
     Ok(serde_json::to_string(&t)?)
 }
 
@@ -798,10 +804,9 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
     if let Some(live) = crate::place::heavy_running(snap, &job, &ctx.node_id) {
         bail!("waits: heavy job {} is running on {}, which runs one heavy job at a time", live.id, ctx.node_id);
     }
-    if job.hands.is_some() != want_hands {
-        let how = if want_hands { "has a script: use run, not resume" } else { "is a hands step: use resume, not run" };
-        bail!("job {id} {how}");
-    }
+    // The verb this start is, and whether it ever starts this job (a hands step is only resumed, a script only run).
+    let verb = approval::Verb::of_start(want_hands, &ctx.starter, mode);
+    approval::verb_takes(&job, &verb).map_err(|e| anyhow!("{e}"))?;
     if let Some(r) = &job.sitting {
         // Retiring a sitting withdraws all of it: the fact is on the sitting's id, not on each step.
         if snap.state_of(&r.id) == State::Retired {
@@ -814,9 +819,18 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
     }
     let intents = approval::find_intents(&ctx.chitin_jobs_dir, id);
     let now = clock::now_secs();
-    let seats = class_seats(ctx, snap, &job, now);
-    let intent = approval::pick_as(&job, &intents, j, &ctx.starter, now, mode, seats.as_deref()).map_err(|e: Refusal| anyhow!("{e}"))?;
+    let intent = approval::first_admitted(&intents, &mut |i: &approval::Intent| start_plan(j, snap, ctx, &job, &verb, &ctx.starter, i, now).admitted).map_err(|e: Refusal| anyhow!("{e}"))?;
     Ok((job, intent))
+}
+
+/// One start of `job` on one sign: the verb and start, what the record says of the sign's use (`sign_use`), and the
+/// gate's answer (`approval::verb_takes`, then `approval::admit` with this verb's seats and mode). Every real start
+/// decides through this (`gate`, for `praxis run`, `run --apply` and its detached run, `resume` and `serve-starts`;
+/// `detached_start_ticket`), and `praxis show` reads the same result for the start each sign names (`sign_state`).
+/// It reads the sign's use and the job's class seats here and decides in `approval::plan` (where `praxis run --apply`
+/// counts no class seats, as its ticket counts none today).
+pub fn start_plan(j: &Journal, snap: &Snapshot, ctx: &RunCtx, job: &Job, verb: &approval::Verb, starter: &Starter, intent: &approval::Intent, now: u64) -> approval::Plan {
+    approval::plan(job, intent, verb, starter, sign_use(j, snap, job, intent), class_seats(ctx, snap, job, now).as_deref(), now)
 }
 
 /// The class covering `job` now, by its policy (`ctx.policy`) and its imported script's recorded path
@@ -867,29 +881,42 @@ pub fn signature(j: &Journal, job: &Job, chitin_jobs_dir: &std::path::Path, star
 /// when a use recorded on another node has synced here (`sign_used`).
 pub fn sign_state(j: &Journal, snap: &Snapshot, job: &Job, ctx: &RunCtx) -> approval::SignState {
     let now = clock::now_secs();
-    let seats = class_seats(ctx, snap, job, now);
-    approval::sign_state(job, &approval::find_intents(&ctx.chitin_jobs_dir, &job.id), &|i: &approval::Intent| sign_used(j, snap, job, i), seats.as_deref(), now)
+    approval::sign_state(&approval::find_intents(&ctx.chitin_jobs_dir, &job.id), &|i: &approval::Intent| {
+        let (verb, starter) = approval::named_start(job, i);
+        start_plan(j, snap, ctx, job, &verb, &starter, i, now)
+    })
 }
 
-/// Did any run use `intent` for `job`? This node's single-use ledger, or the `ApprovalConsumed` facts and runs the
-/// journal holds from every node (a run on another node uses the sign in that node's ledger; only its facts sync
-/// here). A use under a class is recorded as `class:<name>/<signer>`, not the intent id, so it counts for an intent
-/// by that signer when a run of this job under that record started inside the intent's window.
-pub fn sign_used(j: &Journal, snap: &Snapshot, job: &Job, intent: &approval::Intent) -> bool {
+/// Did a run use `intent` for `job`? Read from uses only, never from runs: this node's single-use ledger, and the
+/// `ApprovalConsumed` facts the record holds from every node (a run elsewhere uses the sign in that node's ledger; its
+/// fact syncs here). Only a run or resume that used a sign writes that fact, so a dry run never counts.
+/// - A fact that names this sign (its `intent`, or as its record the intent id or ledger key): `Used`.
+/// - A fact with no `intent` (written before facts named their sign), recorded under a class as this signer's, made
+///   inside this sign's window: `Unknown`. It may have used this sign or another of the same signer's, and the record
+///   cannot say which, so the gate refuses the sign rather than guess.
+/// - Else `Unused`.
+pub fn sign_use(j: &Journal, snap: &Snapshot, job: &Job, intent: &approval::Intent) -> approval::Use {
     let key = intent.use_key(&job.id);
-    if j.is_consumed(&key) || snap.consumed.iter().any(|(a, jb)| jb == &job.id && (a == &key || a == &intent.id)) {
-        return true;
+    if j.is_consumed(&key) {
+        return approval::Use::Used;
     }
-    let class_record = |a: &str| a.starts_with("class:") && a.rsplit_once('/').map_or(false, |(_, signer)| signer == intent.signer);
-    let in_window = |r: &Run| clock::parse_iso(&r.started_at).map_or(false, |t| t + approval::SKEW_SECS >= intent.signed_at && t <= intent.signed_at + approval::TTL_SECS);
-    snap.runs.iter().any(|r| {
-        r.job == job.id
-            && match r.approval.as_deref() {
-                Some(a) if a == intent.id || a == key => true,
-                Some(a) if class_record(a) => in_window(r),
-                _ => false,
-            }
-    })
+    let by_signer = |a: &str| a.starts_with("class:") && a.rsplit_once('/').map_or(false, |(_, signer)| signer == intent.signer);
+    let in_window = |at: &str| clock::parse_iso(at).map_or(true, |t| t + approval::SKEW_SECS >= intent.signed_at && t <= intent.signed_at + approval::TTL_SECS);
+    let mut unknown = false;
+    for u in snap.consumed.iter().filter(|u| u.job == job.id) {
+        match &u.intent {
+            Some(i) if *i == intent.id => return approval::Use::Used,
+            Some(_) => {}
+            None if u.approval == key || u.approval == intent.id => return approval::Use::Used,
+            None if by_signer(&u.approval) && in_window(&u.at) => unknown = true,
+            None => {}
+        }
+    }
+    if unknown {
+        approval::Use::Unknown
+    } else {
+        approval::Use::Unused
+    }
 }
 
 fn record_refusal(j: &Journal, job: &Job, ctx: &RunCtx, e: anyhow::Error) -> anyhow::Error {
@@ -925,8 +952,10 @@ fn check(j: &Journal, id: &str, ctx: &RunCtx) -> Result<(Job, Vec<u8>, PathBuf)>
     run::preflight(&RunRequest { job: &job, script: &script, caller_env: &ctx.caller_env, inputs: &ctx.inputs, work_dir: &work, interpreter: &ctx.interpreter, approval: None, dry, run_id: None, secrets: &placeholders })?;
     // Dry by default: a script that has not declared it honors PRAXIS_MODE=dry is not run dry at all, because
     // nothing then says it would change nothing.
-    if dry && !job.manifest.dry_mode {
-        bail!("job {id} declares no dry mode (queue --dry-mode), so a dry run would not be safe and its script was not run. Read it (praxis show {id}), then apply:\n{}", apply_line(&snap, &job, &ctx.inputs));
+    if dry {
+        if let Err(why) = approval::verb_takes(&job, &approval::Verb::RunDry) {
+            bail!("{why}. Read it (praxis show {id}), then apply:\n{}", apply_line(&snap, &job, &ctx.inputs));
+        }
     }
     // A dry run needs a signature that covers it too (the script still runs), but never uses one up, moves the
     // job's state or advances its sitting: the apply that follows is the run.
@@ -969,7 +998,7 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
         if !j.consume(&intent.use_key(id))? {
             return refuse(anyhow!("{}", Refusal::Replay));
         }
-        j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: recorded.clone(), job: id.into() })?;
+        j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: recorded.clone(), job: id.into(), intent: Some(intent.id.clone()) })?;
     }
     // Registered as it starts, before the job is set Running: what, who, where, and the process and log to look at.
     // A crash after this leaves an open start that `mark_stale` ends (and frees the job); a crash before the job is
@@ -1064,7 +1093,9 @@ pub fn serve_starts(j: &Journal, ctx: &RunCtx, on_line: &mut dyn FnMut(&str, &st
     }
     let mut look = Look { at: clock::now_iso(), ..Default::default() };
     let snap = Snapshot::from_events(&j.load()?);
-    let mut mine: Vec<Job> = snap.jobs.iter().filter(|x| x.manifest.start_on_sign.as_deref() == Some(ctx.node_id.as_str()) && x.hands.is_none() && matches!(snap.state_of(&x.id), State::Waiting | State::Failed)).cloned().collect();
+    // The jobs this node's serve pass starts: the same rule `start_plan` puts to every sign (`approval::verb_takes`).
+    let serve = approval::Verb::Serve(ctx.node_id.clone());
+    let mut mine: Vec<Job> = snap.jobs.iter().filter(|x| approval::verb_takes(x, &serve).is_ok() && matches!(snap.state_of(&x.id), State::Waiting | State::Failed)).cloned().collect();
     mine.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     for job in mine {
         // Looked at again for each job: an earlier start in this look may have changed what is runnable.
@@ -1090,7 +1121,7 @@ pub fn resume(j: &Journal, id: &str, ctx: &RunCtx) -> Result<()> {
         bail!("{}", Refusal::Replay);
     }
     let recorded = recorded_approval(ctx, &snap, &job, &intent, clock::now_secs());
-    j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: recorded, job: id.into() })?;
+    j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: recorded, job: id.into(), intent: Some(intent.id.clone()) })?;
     set(j, id, State::Done, "bobby", "hands done")?;
     advance_sitting(j, &job)
 }
@@ -1123,32 +1154,123 @@ mod tests {
         World { bin: bin.to_string_lossy().into(), _t: t, j, ctx, chitin }
     }
 
-    /// Codex on e512fcb (ops.rs:867): a sign a run used on another node read as unused once that run synced home.
+    /// A sign's use is read from use facts only (Codex on 1b7c899, ops.rs:879-890). A fact that names its sign is that
+    /// sign's use, from any node and any verb (a resume too: finding 4); a dry run writes none, so it never counts
+    /// (finding 5); two signs of one signer under a class are told apart by the sign the fact names (finding 6); and an
+    /// old class fact, which names none, leaves that signer's signs in its window unknown, never unused.
     #[test]
-    fn a_sign_used_on_another_node_reads_used_once_its_facts_sync_here() {
+    fn a_signs_use_is_read_from_use_facts_only() {
+        use approval::Use;
         let job = crate::fold::tests::job("0123456789ab", "t", None, false);
-        let intent = |id: &str, signer: &str| approval::Intent { id: id.into(), text: approval::intent_text(&job), signed_at: 1000, signer: signer.into(), verifier: "external-signer".into(), closed: false };
-        let snap = |w: &World| Snapshot::from_events(&w.j.load().unwrap());
-        let ran = |approval: &str, at: u64| Run { id: format!("r-{approval}-{at}"), job: job.id.clone(), name: String::new(), started_at: clock::iso(at), ended_at: clock::iso(at + 1), exit: Some(0), signal: None, spawn_error: None, boundary_used: Boundary::None, env_digest: String::new(), output_digest: String::new(), output_bytes: 0, approval: Some(approval.into()), summary: String::new(), dry: false, started_by: None };
-        // Nothing in this node's ledger, nothing synced: unused.
+        let intent = |id: &str, signer: &str, at: u64| approval::Intent { id: id.into(), text: approval::intent_text(&job), signed_at: at, signer: signer.into(), verifier: "external-signer".into(), closed: false };
+        let fact = |w: &World, approval: &str, named: Option<&str>| w.j.append(&Event::ApprovalConsumed { at: clock::iso(1100), approval: approval.into(), job: job.id.clone(), intent: named.map(String::from) }).unwrap();
+        let use_of = |w: &World, i: &approval::Intent| sign_use(&w.j, &Snapshot::from_events(&w.j.load().unwrap()), &job, i);
         let w = world();
-        assert!(!sign_used(&w.j, &snap(&w), &job, &intent("i1", "bobby")));
-        // The other node's ApprovalConsumed fact synced here.
-        w.j.append(&Event::ApprovalConsumed { at: clock::iso(1100), approval: "i1".into(), job: job.id.clone() }).unwrap();
-        assert!(sign_used(&w.j, &snap(&w), &job, &intent("i1", "bobby")));
-        assert!(!sign_used(&w.j, &snap(&w), &job, &intent("i2", "bobby")), "another intent stays unused");
-        // Only its run synced here.
+        assert_eq!(use_of(&w, &intent("i1", "bobby", 1000)), Use::Unused);
+        // A run on the record under the class, with no use fact (a dry run's record): no sign was used.
+        let ran = Run { id: "a1a1a1a1a1a1".into(), job: job.id.clone(), name: String::new(), started_at: clock::iso(1100), ended_at: clock::iso(1101), exit: Some(0), signal: None, spawn_error: None, boundary_used: Boundary::None, env_digest: String::new(), output_digest: String::new(), output_bytes: 0, approval: Some("class:fleet/work-desktop".into()), summary: String::new(), dry: true, started_by: None };
+        w.j.append(&Event::RunRecorded { at: clock::iso(1101), run: ran }).unwrap();
+        assert_eq!(use_of(&w, &intent("i1", "work-desktop", 1000)), Use::Unused, "a dry run uses no sign");
+        // A use made on another node, synced here: the old form names the intent as its record.
+        fact(&w, "i1", None);
+        assert_eq!(use_of(&w, &intent("i1", "bobby", 1000)), Use::Used);
+        assert_eq!(use_of(&w, &intent("i2", "bobby", 1000)), Use::Unused, "another intent stays unused");
+        // A class use that names its sign (a run's or a resume's, from any node).
         let w = world();
-        w.j.append(&Event::RunRecorded { at: clock::iso(1101), run: ran("i1", 1100) }).unwrap();
-        assert!(sign_used(&w.j, &snap(&w), &job, &intent("i1", "bobby")));
-        // A class use is recorded as class:<name>/<signer>: it counts for that signer's intent inside its window only.
+        fact(&w, "class:fleet/work-desktop", Some("i1"));
+        assert_eq!(use_of(&w, &intent("i1", "work-desktop", 1000)), Use::Used);
+        assert_eq!(use_of(&w, &intent("i2", "work-desktop", 1000)), Use::Unused, "the same seat's other sign in the same window was not used");
+        // An old class use naming no sign: that seat's signs in its window are unknown; another seat's are not.
         let w = world();
-        w.j.append(&Event::RunRecorded { at: clock::iso(1101), run: ran("class:fleet/work-desktop", 1100) }).unwrap();
-        assert!(sign_used(&w.j, &snap(&w), &job, &intent("i1", "work-desktop")));
-        assert!(!sign_used(&w.j, &snap(&w), &job, &intent("i1", "other-seat")));
-        let mut late = intent("i3", "work-desktop");
-        late.signed_at = 5000;
-        assert!(!sign_used(&w.j, &snap(&w), &job, &late), "a class run before this sign was signed did not use it");
+        fact(&w, "class:fleet/work-desktop", None);
+        assert_eq!(use_of(&w, &intent("i1", "work-desktop", 1000)), Use::Unknown);
+        assert_eq!(use_of(&w, &intent("i2", "work-desktop", 1000)), Use::Unknown);
+        assert_eq!(use_of(&w, &intent("i1", "other-seat", 1000)), Use::Unused);
+        assert_eq!(use_of(&w, &intent("i3", "work-desktop", 1100 + approval::SKEW_SECS + 60)), Use::Unused, "a use before this sign was signed is not its use");
+    }
+
+    /// Show and the real entry points decide through one plan (`start_plan`). Codex on 1b7c899, class 7: the old test fed
+    /// show's own named start to both sides. Here each case runs the real verb, and reads show's sign state for the
+    /// same sign (`sign_state`, which `praxis show` prints; its binary is run in tests/run_cli.rs).
+    #[test]
+    fn show_says_signed_not_started_only_for_a_start_a_real_entry_point_takes() {
+        let state = |w: &World, job: &Job| sign_state(&w.j, &Snapshot::from_events(&w.j.load().unwrap()), job, &w.ctx);
+
+        // An apply signed for this account at a terminal: show and the review name `praxis run --apply`; that start's
+        // check passes and its ticket is issued; the run uses the sign, and show then says used.
+        let w = world();
+        let job = queue(&w.j, spec(&w, "apply", "echo hi")).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        let s = state(&w, &job);
+        let apply_cmd = format!("`praxis run {} --apply`", job.id);
+        assert_eq!(s.as_str(), "signed-not-started", "{}", s.line(&job.id));
+        assert!(s.line(&job.id).contains(&apply_cmd) && review(&job).contains(&apply_cmd), "{}\n{}", s.line(&job.id), review(&job));
+        check_start(&w.j, &job.id, &w.ctx).unwrap();
+        detached_start_ticket(&w.j, &job, &BTreeMap::new(), "a1b2c3d4e5f6", &w.ctx).unwrap();
+        run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap();
+        assert_eq!(state(&w, &job).as_str(), "used");
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert_eq!(snap.consumed.last().and_then(|u| u.intent.as_deref()), Some("aabbccddeeff"), "the use fact names its sign");
+
+        // A dry sign on a job with no dry mode: `praxis run` refuses it, so show never names it (finding 2, approval.rs:640).
+        let mut w = world();
+        let job = queue(&w.j, spec(&w, "no dry mode", "echo hi")).unwrap();
+        sign_for(&w, &job, "aabbccddeef1", Mode::Dry);
+        let s = state(&w, &job);
+        assert_eq!(s.as_str(), "does-not-hold", "{}", s.line(&job.id));
+        assert!(s.line(&job.id).contains("declares no dry mode") && !s.line(&job.id).contains("praxis run"), "{}", s.line(&job.id));
+        w.ctx.apply = false;
+        assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("declares no dry mode"));
+        assert!(!w.j.is_consumed("aabbccddeef1"));
+
+        // A hands step: show and the review name `praxis resume`, never `praxis run` (finding 8, ops.rs:244); resume
+        // takes the sign, and its use fact names it, so show then says used (finding 4).
+        let w = world();
+        let mut q = spec(&w, "press the key", "");
+        q.script = None;
+        q.hands = Some("Press the key".into());
+        let step = queue(&w.j, q).unwrap();
+        sign(&w, &step, "d00000000001");
+        let s = state(&w, &step);
+        let resume_cmd = format!("`praxis resume {}`", step.id);
+        assert_eq!(s.as_str(), "signed-not-started", "{}", s.line(&step.id));
+        assert!(s.line(&step.id).contains(&resume_cmd) && !s.line(&step.id).contains("praxis run"), "{}", s.line(&step.id));
+        assert!(review(&step).contains(&resume_cmd), "{}", review(&step));
+        resume(&w.j, &step.id, &w.ctx).unwrap();
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert_eq!(snap.consumed.last().and_then(|u| u.intent.as_deref()), Some("d00000000001"));
+        assert_eq!(state(&w, &step).as_str(), "used");
+
+        // A serve line naming a node the job is not queued to start on: that node's serve pass never looks at it, so show
+        // says no such start (finding 1, approval.rs:638). The pass on its own node takes a sign for it.
+        let mut w = world();
+        let mut q = spec(&w, "from the phone", "echo phone");
+        q.start_on_sign = Some("test-node".into());
+        let phone = queue(&w.j, q).unwrap();
+        let text = approval::intent_text(&phone).replace("serve-starts on test-node", "serve-starts on other-node");
+        assert!(text.contains("serve-starts on other-node"), "{text}");
+        let v = serde_json::json!({"id": "112233445566", "as": "bobby", "to": phone.asker, "text": text, "signed": {"at": clock::iso(clock::now_secs()), "verifier": "external-signer"}, "delivery": {"outcome": "written"}, "closed": null});
+        fs::write(w.chitin.join("112233445566.json"), v.to_string()).unwrap();
+        let s = state(&w, &phone);
+        assert_eq!(s.as_str(), "does-not-hold", "{}", s.line(&phone.id));
+        assert!(s.line(&phone.id).contains("never starts job"), "{}", s.line(&phone.id));
+        w.ctx.node_id = "other-node".into();
+        w.ctx.starter = Starter { uid: approval::own_uid(), terminal: None, serve: Some("other-node".into()) };
+        let look = serve_starts(&w.j, &w.ctx, &mut |_, _| {}).unwrap();
+        assert!(look.started.is_empty() && look.left.is_empty(), "the pass on other-node never looks at it: {:?}", look.left);
+        assert!(!w.j.is_consumed("112233445566"));
+        w.ctx.node_id = "test-node".into();
+        w.ctx.starter = Starter { uid: approval::own_uid(), terminal: None, serve: Some("test-node".into()) };
+        // On its own node the pass refuses the same sign too (it names another node's pass), using nothing up.
+        let look = serve_starts(&w.j, &w.ctx, &mut |_, _| {}).unwrap();
+        assert!(look.started.is_empty() && look.left.len() == 1 && look.left[0].1.starts_with("START"), "{:?}", look.left);
+        sign(&w, &phone, "112233445567");
+        let s = state(&w, &phone);
+        assert_eq!(s.as_str(), "signed-not-started", "{}", s.line(&phone.id));
+        assert!(s.line(&phone.id).contains("serve-starts pass on test-node"), "{}", s.line(&phone.id));
+        let look = serve_starts(&w.j, &w.ctx, &mut |_, _| {}).unwrap();
+        assert_eq!(look.started.len(), 1, "{:?}", look.left);
+        assert!(w.j.is_consumed("112233445567") && !w.j.is_consumed("112233445566"));
     }
 
     /// Tests queue against a spec they write (crate::name::tests), never the shared file.
@@ -2089,11 +2211,59 @@ mod tests {
         );
         w.ctx.policy = Some(crate::policy::Policy::parse(policy.as_bytes(), now).unwrap());
 
-        // The seat its class names may sign for the covered job, and the run is recorded under the class.
+        // `praxis run --apply` counts no class seats today: its foreground ticket counts none (Codex on 1b7c899,
+        // ops.rs:361; the fix is its own PR). So show says the seat's sign does not hold for that start, and the start's
+        // check and its ticket both refuse it, using nothing up.
         sign_as(&w, &covered, "aabbccddeeff", "work-desktop");
-        let r = run_job(&w.j, &covered.id, &w.ctx, &mut |_, _| {}).unwrap();
+        let shown = sign_state(&w.j, &Snapshot::from_events(&w.j.load().unwrap()), &covered, &w.ctx);
+        assert_eq!(shown.as_str(), "does-not-hold", "{}", shown.line(&covered.id));
+        assert!(shown.line(&covered.id).contains("NOT-THE-PERSON"), "{}", shown.line(&covered.id));
+        let refused = check_start(&w.j, &covered.id, &w.ctx).unwrap_err().to_string();
+        assert!(refused.starts_with("NOT-THE-PERSON"), "{refused}");
+        let refused = detached_start_ticket(&w.j, &covered, &BTreeMap::new(), "a1b2c3d4e5f6", &w.ctx).unwrap_err().to_string();
+        assert!(refused.starts_with("NOT-THE-PERSON"), "{refused}");
+        assert!(!w.j.is_consumed("aabbccddeeff"));
+
+        // A covered job its class's seat signs for the serve pass: show says signed, not started, and names the pass; the
+        // pass starts it; the run is recorded under the class, and its use fact names the sign.
+        fn covered_job(w: &World, name: &str, from: &std::path::Path) -> Job {
+            let mut s = spec(w, "land it from the phone", "echo landed");
+            s.name = name.into();
+            s.start_on_sign = Some("test-node".into());
+            let job = queue(&w.j, s).unwrap();
+            w.j.append(&Event::ScriptImported { at: clock::now_iso(), import: crate::model::ScriptImport { job: job.id.clone(), from: from.to_str().unwrap().into(), script_sha256: job.script_sha256.clone().unwrap() } }).unwrap();
+            job
+        }
+        let phone = covered_job(&w, "land/y", &script_path);
+        sign_as(&w, &phone, "bbccddeeff00", "work-desktop");
+        let shown = sign_state(&w.j, &Snapshot::from_events(&w.j.load().unwrap()), &phone, &w.ctx);
+        assert_eq!(shown.as_str(), "signed-not-started", "{}", shown.line(&phone.id));
+        assert!(shown.line(&phone.id).contains("serve-starts pass on test-node"), "{}", shown.line(&phone.id));
+        let bobby = w.ctx.starter.clone();
+        w.ctx.starter = Starter { uid: approval::own_uid(), terminal: None, serve: Some("test-node".into()) };
+        let look = serve_starts(&w.j, &w.ctx, &mut |_, _| {}).unwrap();
+        assert_eq!(look.started.len(), 1, "{:?}", look.left);
+        let r = look.started[0].1.as_ref().unwrap();
         assert!(r.run.succeeded(), "{}", r.run.summary);
         assert_eq!(r.run.approval.as_deref(), Some("class:land/work-desktop"));
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert_eq!(snap.consumed.last().map(|u| (u.approval.as_str(), u.intent.as_deref())), Some(("class:land/work-desktop", Some("bbccddeeff00"))));
+        assert_eq!(sign_state(&w.j, &snap, &phone, &w.ctx).as_str(), "used");
+
+        // The Consolidator's direction on 1b7c899: an old class use fact names no sign, so a sign of that seat in its
+        // window may be the one it used. Show and the real start give the same answer from the same plan: show says it
+        // does not hold (USE-UNKNOWN), and the serve pass refuses it with the same words, using nothing up.
+        let old = covered_job(&w, "land/z", &script_path);
+        w.j.append(&Event::ApprovalConsumed { at: clock::now_iso(), approval: "class:land/work-desktop".into(), job: old.id.clone(), intent: None }).unwrap();
+        sign_as(&w, &old, "ccddeeff0011", "work-desktop");
+        let shown = sign_state(&w.j, &Snapshot::from_events(&w.j.load().unwrap()), &old, &w.ctx);
+        assert_eq!(shown.as_str(), "does-not-hold", "{}", shown.line(&old.id));
+        assert!(shown.line(&old.id).contains("USE-UNKNOWN"), "{}", shown.line(&old.id));
+        let look = serve_starts(&w.j, &w.ctx, &mut |_, _| {}).unwrap();
+        assert!(look.started.is_empty(), "{:?}", look.started.iter().map(|s| &s.0).collect::<Vec<_>>());
+        assert!(look.left.iter().any(|(id, why)| *id == old.id && why.starts_with("USE-UNKNOWN")), "{:?}", look.left);
+        assert!(!w.j.is_consumed("ccddeeff0011"));
+        w.ctx.starter = bobby;
 
         // The same seat's key, on a job no class covers, is refused: naming a seat in one class never
         // widens who may sign for an unrelated, bobby-class job.
