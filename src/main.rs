@@ -142,7 +142,7 @@ fn ctx(inputs: BTreeMap<String, String>, report: bool, apply: bool) -> Result<Ru
         secret_source,
         starter: praxis::approval::this_start(),
         node_id: std::env::var("PRAXIS_NODE").unwrap_or_else(|_| "unannounced".into()),
-        chitin_jobs_dir: std::env::var("PRAXIS_CHITIN_JOBS").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(&home).join(".local/state/chitin/jobs")),
+        chitin_jobs_dir: chitin_jobs_dir(&home),
         runs_dir: praxis::live::runs_dir(&home),
         home,
         caller_env: caller_env(),
@@ -162,6 +162,11 @@ fn kv(s: &str) -> Result<(String, String)> {
 /// The https sign link for a job, or why there is none (shown, never a failure: the job is queued either way).
 fn sign_link(job: &praxis::model::Job) -> Result<String, String> {
     praxis::approval::sign_url_here(job).unwrap_or_else(|| Err(format!("no sign link: {} is not set", praxis::approval::SIGN_URL_BASE_ENV)))
+}
+
+/// Where chitin keeps signed intents: `PRAXIS_CHITIN_JOBS`, else `~/.local/state/chitin/jobs`.
+fn chitin_jobs_dir(home: &str) -> PathBuf {
+    std::env::var("PRAXIS_CHITIN_JOBS").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(home).join(".local/state/chitin/jobs"))
 }
 
 fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
@@ -274,11 +279,18 @@ fn show(j: &Journal, arg: &str, json: bool) -> Result<()> {
         }
         bail!("nothing to show");
     };
+    // Gap 1: after a sign, say "signed, not started" and what starts it, never "waiting" alone.
+    let sign = ops::sign_state(j, job, &chitin_jobs_dir(&home()?));
     if json {
-        return print_json(&serde_json::json!({ "job": job, "state": snap.state_of(&id), "note": snap.state_note(&id), "digest": job.digest(), "link": praxis::fold::job_link(&id), "sign_url": sign_link(job).ok(), "runs": snap.q_job_runs(&id, Page::first()) }));
+        return print_json(&serde_json::json!({ "job": job, "state": snap.state_of(&id), "note": snap.state_note(&id), "sign_state": sign.as_str(), "sign_line": sign.line(&id), "digest": job.digest(), "link": praxis::fold::job_link(&id), "sign_url": sign_link(job).ok(), "runs": snap.q_job_runs(&id, Page::first()) }));
     }
     println!("{}", ops::visible(&ops::describe(&snap, &id)));
-    println!("{}\n", ops::visible(&match sign_link(job) { Ok(u) => format!("sign: {u}"), Err(e) => e }));
+    println!("{}", ops::visible(&sign.line(&id)));
+    println!("{}\n", ops::visible(&match sign_link(job) {
+        Ok(u) if sign.is_signed() => format!("sign page: {u} (it was signed; see the line above)"),
+        Ok(u) => format!("sign: {u}"),
+        Err(e) => e,
+    }));
     println!("{}", ops::visible(&class_line(job, &snap)?));
     println!("{}", ops::review(job));
     let listing = |sha: &str| -> Result<()> {

@@ -517,6 +517,79 @@ pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
     v
 }
 
+/// Where a job's sign stands, read from chitin's signed intents and praxis's own single-use ledger. A sign says
+/// "may run"; it starts nothing. This is what `praxis show` says after a sign (PRAXIS-GAPS gap 1), so a signed job
+/// never reads as one still waiting for its sign.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SignState {
+    /// No signed intent names this job.
+    Unsigned,
+    /// Signed, still inside its window, and no run has used it. `start` is the signed praxis-start line.
+    SignedNotStarted { intent: String, signed_at: u64, until: u64, mode: String, start: Option<StartRule> },
+    /// A run used this sign (the ledger has it).
+    Used { intent: String, signed_at: u64 },
+    /// Signed, never used, and its window closed.
+    Lapsed { intent: String, signed_at: u64, until: u64 },
+    /// Signed, but it can never start this job: the reason is the run's own refusal.
+    DoesNotHold { intent: String, signed_at: u64, why: String },
+}
+
+/// The sign state of `job` at `now`: a usable sign first, else the newest one's. `consumed` is the ledger.
+pub fn sign_state(job: &Job, intents: &[Intent], consumed: &dyn Fn(&str) -> bool, now: u64) -> SignState {
+    let of = |i: &Intent| {
+        let used = consumed(&i.use_key(&job.id));
+        let until = i.signed_at + TTL_SECS;
+        match verify(job, i, now, used) {
+            Ok(()) => SignState::SignedNotStarted { intent: i.id.clone(), signed_at: i.signed_at, until, mode: field(&i.text, "praxis-mode").unwrap_or("no mode").to_string(), start: field(&i.text, "praxis-start").and_then(StartRule::parse) },
+            Err(Refusal::Replay) => SignState::Used { intent: i.id.clone(), signed_at: i.signed_at },
+            Err(Refusal::Expired { .. }) if used => SignState::Used { intent: i.id.clone(), signed_at: i.signed_at },
+            Err(Refusal::Expired { .. }) => SignState::Lapsed { intent: i.id.clone(), signed_at: i.signed_at, until },
+            Err(e) => SignState::DoesNotHold { intent: i.id.clone(), signed_at: i.signed_at, why: e.to_string() },
+        }
+    };
+    let states: Vec<SignState> = intents.iter().map(of).collect();
+    states.iter().find(|s| matches!(s, SignState::SignedNotStarted { .. })).or(states.first()).cloned().unwrap_or(SignState::Unsigned)
+}
+
+impl SignState {
+    /// One plain line: what was signed, whether anything started, and what starts it.
+    pub fn line(&self, job_id: &str) -> String {
+        use crate::clock::iso;
+        match self {
+            SignState::Unsigned => "sign: not signed yet".into(),
+            SignState::SignedNotStarted { intent, signed_at, until, mode, start } => format!(
+                "sign: signed at {} (intent {intent}, {mode}), not started. The sign says may run; it starts nothing. {}. It holds until {}; after that it must be signed again",
+                iso(*signed_at),
+                match start {
+                    Some(StartRule::Uid { uid, terminal: true }) => format!("What starts it: uid {uid} at a terminal runs `praxis run {job_id} --apply`"),
+                    Some(StartRule::Uid { uid, terminal: false }) => format!("What starts it: uid {uid} runs `praxis run {job_id} --apply`"),
+                    Some(StartRule::Serve { node, uid }) => format!("What starts it: the serve-starts pass on {node} as uid {uid}, at its next look"),
+                    None => "Nothing can start it: the signed text names no praxis-start; queue it again".into(),
+                },
+                iso(*until)
+            ),
+            SignState::Used { intent, signed_at } => format!("sign: signed at {} (intent {intent}); a run used it (praxis runs)", iso(*signed_at)),
+            SignState::Lapsed { intent, signed_at, until } => format!("sign: signed at {} (intent {intent}), never started; the sign lapsed at {}. Sign again, then start it inside the window", iso(*signed_at), iso(*until)),
+            SignState::DoesNotHold { intent, signed_at, why } => format!("sign: signed at {} (intent {intent}), but it cannot start this job: {why}", iso(*signed_at)),
+        }
+    }
+
+    /// The state as one word, for JSON readers such as the approval page.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SignState::Unsigned => "unsigned",
+            SignState::SignedNotStarted { .. } => "signed-not-started",
+            SignState::Used { .. } => "used",
+            SignState::Lapsed { .. } => "lapsed",
+            SignState::DoesNotHold { .. } => "does-not-hold",
+        }
+    }
+
+    pub fn is_signed(&self) -> bool {
+        !matches!(self, SignState::Unsigned)
+    }
+}
+
 /// The approval a run would use, without using it up, as a bobby-class job. `pick_as(..., None)` at its own
 /// name and signature, so its existing call sites need no change.
 pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
@@ -642,6 +715,42 @@ mod tests {
 
     fn signed(j: &Job, id: &str, at: u64) -> Intent {
         Intent { id: id.into(), text: intent_text(j), signed_at: at, signer: APPROVER.into(), verifier: "external-signer".into(), closed: false }
+    }
+
+    #[test]
+    fn a_signed_job_reads_signed_not_started_never_waiting_for_its_sign() {
+        let j = job("0123456789ab", "t", None, false);
+        let never = |_: &str| false;
+        assert_eq!(sign_state(&j, &[], &never, 1100), SignState::Unsigned);
+        assert_eq!(sign_state(&j, &[], &never, 1100).line(&j.id), "sign: not signed yet");
+        let s = sign_state(&j, &[signed(&j, "i1", 1000)], &never, 1100);
+        assert_eq!(s.as_str(), "signed-not-started");
+        let line = s.line(&j.id);
+        assert!(line.contains("signed at 1970-01-01T00:16:40Z (intent i1, apply), not started"), "{line}");
+        assert!(line.contains("it starts nothing") && line.contains("at a terminal runs `praxis run 0123456789ab --apply`"), "says what starts it: {line}");
+        assert!(line.contains(&format!("holds until {}", crate::clock::iso(1000 + TTL_SECS))), "{line}");
+        // Used by a run: the ledger has it, inside or after the window.
+        let used = |k: &str| k == "i1";
+        for now in [1100, 1000 + TTL_SECS + 5] {
+            assert_eq!(sign_state(&j, &[signed(&j, "i1", 1000)], &used, now).as_str(), "used", "at {now}");
+        }
+        // Never used and the window closed: lapsed, and it says to sign again.
+        let lapsed = sign_state(&j, &[signed(&j, "i1", 1000)], &never, 1000 + TTL_SECS + 5);
+        assert_eq!(lapsed.as_str(), "lapsed");
+        assert!(lapsed.line(&j.id).contains("never started") && lapsed.line(&j.id).contains("Sign again"));
+        // A sign for an older digest is signed, but cannot start this job: the run's own refusal says why.
+        let mut stale = signed(&j, "i0", 1050);
+        stale.text = stale.text.replace(&j.digest(), &"0".repeat(64));
+        let s = sign_state(&j, &[stale.clone()], &never, 1100);
+        assert_eq!(s.as_str(), "does-not-hold");
+        assert!(s.line(&j.id).contains("BIND-DIGEST"), "{}", s.line(&j.id));
+        // A usable sign wins over a newer one that does not hold.
+        assert_eq!(sign_state(&j, &[stale, signed(&j, "i1", 1000)], &never, 1100).as_str(), "signed-not-started");
+        // A serve start names the pass that starts it, not a terminal.
+        let mut phone = j.clone();
+        phone.manifest.start_on_sign = Some("phobos".into());
+        let line = sign_state(&phone, &[signed(&phone, "i2", 1000)], &never, 1100).line(&phone.id);
+        assert!(line.contains("the serve-starts pass on phobos as uid") && !line.contains("terminal"), "{line}");
     }
 
     #[test]

@@ -75,10 +75,19 @@ fn asker_env(asker: &str) -> Vec<(String, String)> {
     vec![("CHITIN_TITLE".into(), asker.to_string())]
 }
 
-/// The report back to the asker, built from fields.
+/// The report back to the asker, built from fields. It says only what happened: how the run ended and its exit,
+/// never the job's title as a thing now true ("done: stop the runner" read as "the runner is stopped" when only
+/// the script had exited 0). The title is quoted as the job's name for what it meant to do.
 pub fn report_text(job: &Job, run: &Run) -> String {
-    let verdict = if run.succeeded() { "done" } else { "failed" };
-    flat(&format!("{verdict}: {} [job {}] {}", job.title, job.id, run.summary), REPORT_MAX)
+    use crate::model::RunState;
+    let ended = match (run.end_state(), run.succeeded()) {
+        (RunState::Done, true) => "ran, exit 0 (the script's own word; praxis checked the exit, not the effect)".to_string(),
+        (RunState::Done, false) if run.spawn_error.is_some() => "did not start".to_string(),
+        (RunState::Done, false) => format!("failed, exit {}", run.exit.map_or("none".to_string(), |c| c.to_string())),
+        (s, _) => s.as_str().to_string(),
+    };
+    // The title goes last, so a long one is what is cut, never how the run ended.
+    flat(&format!("{ended}: run {} [job {}] {}; the job meant to: {}", run.id, job.id, run.summary, job.title), REPORT_MAX)
 }
 
 /// The seat praxis reports runs from: its own, `praxis` (Bobby signed it 2026-12-11, chitin 2ae4ff7141b2; home declares it on
@@ -205,7 +214,7 @@ mod tests {
             let argv = report_argv("praxis", &j, &run(true));
             assert_eq!(argv.len(), 5, "{t:?}");
             assert_eq!(&argv[..4], ["say", "--as", "praxis", "seat-a"]);
-            assert!(argv[4].starts_with("done: "), "{t:?} -> {:?}", argv[4]);
+            assert!(argv[4].starts_with("ran, exit 0 (the script's own word; praxis checked the exit, not the effect): "), "{t:?} -> {:?}", argv[4]);
             assert!(!argv[4].contains('\n') && !argv[4].contains('\r'), "one line: {t:?}");
             assert!(argv[4].contains("[job 0123456789ab]") && argv[4].contains("exit 0; 3 lines of output"), "the parts after the title survive: {:?}", argv[4]);
             let q = queue_argv(&j, Mode::Apply);
@@ -227,7 +236,29 @@ mod tests {
         let mut j = job("0123456789ab", "t", None, false);
         j.title = "t".repeat(5000);
         let r = report_text(&j, &run(false));
-        assert!(r.starts_with("failed: ") && r.chars().count() <= REPORT_MAX);
+        assert!(r.starts_with("failed, exit 2: ") && r.chars().count() <= REPORT_MAX, "{r}");
+        assert!(r.contains("[job 0123456789ab] exit 0; 3 lines of output; the job meant to: ttt"), "a long title is cut, never how the run ended: {r}");
+    }
+
+    #[test]
+    fn a_report_says_only_what_happened_never_the_title_as_done() {
+        let mut j = job("0123456789ab", "t", None, false);
+        j.title = "stop the machines-pr runner".into();
+        let ok = report_text(&j, &run(true));
+        assert!(!ok.starts_with("done") && !ok.contains("done:"), "exit 0 is not the effect: {ok}");
+        assert!(ok.starts_with("ran, exit 0") && ok.contains("not the effect") && ok.ends_with("the job meant to: stop the machines-pr runner"), "{ok}");
+        let mut killed = run(false);
+        killed.exit = None;
+        killed.signal = Some(9);
+        killed.summary = "timed out after 300s".into();
+        assert!(report_text(&j, &killed).starts_with("killed: run r [job 0123456789ab] timed out after 300s;"), "{}", report_text(&j, &killed));
+        let mut stopped = run(true);
+        stopped.summary = "interrupted: praxis got SIGTERM".into();
+        assert!(report_text(&j, &stopped).starts_with("stopped: "), "exit 0 after an interrupt is not a clean run: {}", report_text(&j, &stopped));
+        let mut unstarted = run(false);
+        unstarted.exit = None;
+        unstarted.spawn_error = Some("no such file".into());
+        assert!(report_text(&j, &unstarted).starts_with("did not start: "));
     }
 
     #[test]

@@ -862,6 +862,11 @@ pub fn signature(j: &Journal, job: &Job, chitin_jobs_dir: &std::path::Path, star
     approval::pick(job, &approval::find_intents(chitin_jobs_dir, &job.id), j, starter, clock::now_secs(), mode)
 }
 
+/// Where `job`'s sign stands now (`approval::SignState`): read-only, nothing is used up.
+pub fn sign_state(j: &Journal, job: &Job, chitin_jobs_dir: &std::path::Path) -> approval::SignState {
+    approval::sign_state(job, &approval::find_intents(chitin_jobs_dir, &job.id), &|k: &str| j.is_consumed(k), clock::now_secs())
+}
+
 fn record_refusal(j: &Journal, job: &Job, ctx: &RunCtx, e: anyhow::Error) -> anyhow::Error {
     match j.append(&Event::RunRecorded { at: clock::now_iso(), run: refused_run(job, &e.to_string(), ctx.run_id.as_deref(), &ctx.starter) }) {
         Ok(()) => e,
