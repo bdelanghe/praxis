@@ -46,9 +46,9 @@ fn hidden(c: char) -> bool {
     c.is_control() || u == 0x2028 || u == 0x2029 || FORMAT_CHARS.iter().any(|&(lo, hi)| (lo..=hi).contains(&u))
 }
 
-/// A title as a reader can see it: every hidden character (`hidden`) becomes the visible `\u{XXXX}`, so none can move
-/// the quotes around the title, reorder it, or end its line.
-fn shown(s: &str) -> String {
+/// Text as a reader can see it: every hidden character (`hidden`) becomes the visible `\u{XXXX}`, so none can move
+/// the quotes around a title, reorder it, or end its line. The reports and the signed text's sign link both use it.
+pub(crate) fn shown(s: &str) -> String {
     s.chars().map(|c| if hidden(c) { format!("\\u{{{:04X}}}", c as u32) } else { c.to_string() }).collect()
 }
 

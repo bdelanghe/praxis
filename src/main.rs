@@ -395,7 +395,7 @@ fn start_script(a: Vec<String>) -> Result<Vec<String>> {
     } else {
         eprintln!("job {} for {}, already queued for this script{}; review: praxis show {}", job.id, job.name, if args.is_empty() { "" } else { " and these arguments" }, job.id);
     }
-    let signing = match ops::signature(&j, job, &c.chitin_jobs_dir, &c.starter, Mode::Apply) {
+    let signing = match ops::signature(&j, job, &c)? {
         Ok(_) => "signed: an apply starts it".to_string(),
         Err(Refusal::NoApproval) if !s.queued => "awaiting Bobby's signature (asked for when it was queued); once signed, start it again with --apply".into(),
         Err(Refusal::NoApproval) => ask_signature(job, "it needs Bobby's signature", no_chitin),
@@ -435,7 +435,7 @@ fn fleet_run(a: Vec<String>) -> Result<(String, Vec<String>)> {
                 let c = ctx(BTreeMap::new(), false, false)?;
                 eprintln!(
                     "{}",
-                    match ops::signature(&j, &job, &c.chitin_jobs_dir, &c.starter, Mode::Apply) {
+                    match ops::signature(&j, &job, &c)? {
                         Ok(_) => format!("signed: fleet-run {id} --yes starts it"),
                         Err(Refusal::NoApproval) => ask_signature(&job, "it needs Bobby's signature", false),
                         Err(e) => ask_signature(&job, &format!("its signature does not hold ({e})"), false),

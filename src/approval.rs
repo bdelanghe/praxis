@@ -179,8 +179,9 @@ pub fn intent_text_for(job: &Job, mode: Mode) -> String {
 
 pub fn intent_text_with(job: &Job, mode: Mode, sign_url: Option<&str>) -> String {
     let name = if job.name.is_empty() { String::new() } else { format!("\npraxis-name: {}", job.name) };
-    // Not cut to a length like the title: a cut link is a broken one. A control character still cannot add a line.
-    let sign = sign_url.map(|u| format!("\npraxis-sign: {}", u.chars().filter(|c| !c.is_control()).collect::<String>())).unwrap_or_default();
+    // Not cut to a length like the title: a cut link is a broken one. Every hidden char (Cc, Cf, U+2028/2029) shows as
+    // `\u{XXXX}`, the same escape the reports use (`chitin::shown`), so none can add a line or reorder what Bobby reads.
+    let sign = sign_url.map(|u| format!("\npraxis-sign: {}", crate::chitin::shown(u))).unwrap_or_default();
     let start = StartRule::for_job(job).line();
     format!("praxis-job: {}\npraxis-digest: sha256:{}\npraxis-mode: {}\npraxis-boundary: {}\npraxis-start: {start}{name}{sign}\npraxis: {}", job.id, job.digest(), mode.as_str(), job.manifest.boundary.as_str(), one_line(&job.title))
 }
@@ -211,7 +212,7 @@ pub const SEAT_VERIFIER: &str = "chitin-seat-key";
 
 /// Is `intent` signed by someone who may approve this job? `seats`: the job's class's named seats, when its
 /// class says `approver: {"seats": [...]}`; None for a bobby-class job (no class, or `approver: "bobby"`) and
-/// for every caller that has not been taught about classes (`verify`, `pick`, `foreground_start_ticket`, unchanged).
+/// for every caller that has not been taught about classes (`verify`, unchanged).
 fn signer_ok(intent: &Intent, seats: Option<&[String]>) -> bool {
     if intent.signer == APPROVER {
         return VERIFIERS.contains(&intent.verifier.as_str());
@@ -643,8 +644,8 @@ pub struct Plan {
 
 /// The decision `ops::start_plan` makes, given what it read from the record: may `verb`, started by `starter`, start
 /// `job` on `intent` now? First whether the verb ever starts the job (`verb_takes`), then the gate (`admit`) in the
-/// verb's mode. `class_seats` is the job's class's approver seats; `praxis run --apply` counts none, because its
-/// foreground ticket counts none today (`foreground_start_ticket`), so a class seat's sign never starts it there.
+/// verb's mode. `class_seats` is the job's class's approver seats; `praxis run --apply` counts none: that is how its
+/// start behaves today, kept so show and the start agree; letting a class seat's sign start it is its own change.
 pub fn plan(job: &Job, intent: &Intent, verb: &Verb, starter: &Starter, used: Use, class_seats: Option<&[String]>, now: u64) -> Plan {
     let seats = if *verb == Verb::RunApply { None } else { class_seats };
     let admitted = verb_takes(job, verb).map_err(Refusal::NoSuchStart).and_then(|()| admit(job, intent, now, used, seats, verb.mode(), starter));
@@ -726,8 +727,8 @@ fn what_starts(job_id: &str, verb: &Verb, start: &StartRule) -> String {
     }
 }
 
-/// The run gate's decision for one intent: may this start, in this mode, use this sign now? `pick_as`, `authorize` and
-/// `ops::start_plan` all decide through this one function. `used`: what the record says of this sign's use; a use the
+/// The run gate's decision for one intent: may this start, in this mode, use this sign now? `ops::start_plan` (through
+/// `plan`) is its caller for every real start and for show. `used`: what the record says of this sign's use; a use the
 /// record cannot place is refused, never taken as unused.
 pub fn admit(job: &Job, intent: &Intent, now: u64, used: Use, seats: Option<&[String]>, mode: Mode, starter: &Starter) -> Result<(), Refusal> {
     verify_as(job, intent, now, used == Use::Used, seats)?;
@@ -774,37 +775,6 @@ pub fn first_admitted(intents: &[Intent], admit: &mut dyn FnMut(&Intent) -> Resu
     Err(first_err.unwrap_or(Refusal::NoApproval))
 }
 
-/// The approval a run would use, without using it up, as a bobby-class job. `pick_as(..., None)` at its own
-/// name and signature, so its existing call sites need no change.
-pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
-    pick_as(job, intents, journal, starter, now, mode, None)
-}
-
-/// As `pick`, but a signer in `seats` counts too (see `verify_as`). Err is the newest intent's refusal.
-pub fn pick_as(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode, seats: Option<&[String]>) -> Result<Intent, Refusal> {
-    first_admitted(intents, &mut |i: &Intent| admit(job, i, now, Use::of_ledger(journal.is_consumed(&i.use_key(&job.id))), seats, mode, starter))
-}
-
-/// Picks the approval a run will use and consumes it. Err is the newest intent's refusal, so the message
-/// says why the most recent signing did not work.
-pub fn authorize(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
-    let mut first_err = None;
-    for i in intents {
-        match admit(job, i, now, Use::of_ledger(journal.is_consumed(&i.use_key(&job.id))), None, mode, starter) {
-            Ok(()) => match journal.consume(&i.use_key(&job.id)) {
-                Ok(true) => return Ok(i.clone()),
-                _ => {
-                    first_err.get_or_insert(Refusal::Replay);
-                }
-            },
-            Err(e) => {
-                first_err.get_or_insert(e);
-            }
-        }
-    }
-    Err(first_err.unwrap_or(Refusal::NoApproval))
-}
-
 /// What a foreground `praxis run --apply` hands the run it detaches (the review's rule for #31 against #28): the
 /// signature is checked at the terminal, before the run detaches, and the detached run, which has no terminal, starts
 /// on this instead of opening /dev/tty. It binds the run id, the job, its digest (script, manifest, arguments), its
@@ -821,11 +791,12 @@ pub struct StartTicket {
 }
 
 impl StartTicket {
-    /// The journal key a terminal start writes when it issues the ticket: only `foreground_start_ticket` writes it, so a
+    /// The journal key a terminal start writes when it issues the ticket: only `issue_start_ticket` writes it, so a
     /// ticket made by hand (by a process with no terminal) names no issued key and is refused.
-    fn issued_key(&self) -> String {
-        let canon = serde_json::to_string(self).unwrap_or_default();
-        format!("start-ticket_{}_{}", self.run, &crate::digest::sha256_hex(canon.as_bytes())[..32])
+    /// Fails closed: a ticket that cannot be written out has no key, so it is neither issued nor redeemed.
+    fn issued_key(&self) -> Result<String, Refusal> {
+        let canon = serde_json::to_string(self).map_err(|e| Refusal::Ticket(format!("run {}: the start ticket could not be written out: {e}", self.run)))?;
+        Ok(format!("start-ticket_{}_{}", self.run, &crate::digest::sha256_hex(canon.as_bytes())[..32]))
     }
     fn redeemed_key(&self) -> String {
         format!("start-ticket-run_{}", self.run)
@@ -833,39 +804,30 @@ impl StartTicket {
 }
 
 /// sha256 of the inputs as the start was given them.
-pub fn inputs_digest(inputs: &std::collections::BTreeMap<String, String>) -> String {
-    crate::digest::sha256_hex(serde_json::to_string(inputs).unwrap_or_default().as_bytes())
+/// Fails closed: inputs that cannot be written out have no digest, never the digest of an empty string.
+pub fn inputs_digest(inputs: &std::collections::BTreeMap<String, String>) -> Result<String, Refusal> {
+    let canon = serde_json::to_string(inputs).map_err(|e| Refusal::Ticket(format!("the start's inputs could not be written out: {e}")))?;
+    Ok(crate::digest::sha256_hex(canon.as_bytes()))
 }
 
-/// In the foreground, before the run detaches: the approval must pass now for this start, which must be the one it
-/// names (a terminal, for a hands-on start). Uses the approval up only in the detached run (`authorize` there); here it
-/// records that a terminal start issued this ticket, once. Err is the refusal; the run must not detach.
-/// Only an apply runs detached (`praxis run --apply`), so the approval must cover an apply.
-pub fn foreground_start_ticket(job: &Job, inputs: &std::collections::BTreeMap<String, String>, run_id: &str, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64) -> Result<StartTicket, Refusal> {
-    foreground_start_ticket_as(job, inputs, run_id, intents, journal, starter, now, None)
-}
-
-/// As `foreground_start_ticket`, but a signer in `seats` counts too (see `verify_as`).
-pub fn foreground_start_ticket_as(job: &Job, inputs: &std::collections::BTreeMap<String, String>, run_id: &str, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, seats: Option<&[String]>) -> Result<StartTicket, Refusal> {
-    let i = pick_as(job, intents, journal, starter, now, Mode::Apply, seats)?;
-    issue_start_ticket(job, inputs, run_id, &i, journal, starter)
-}
-
-/// Records that this terminal start issued the ticket for `intent`, which the caller's gate already admitted for this
-/// start (`ops::detached_start_ticket` picks it through `ops::start_plan`, as every start does).
+/// In the foreground, before the run detaches (`praxis run --apply`): records that this terminal start issued the
+/// ticket for `intent`, once. The caller's gate already admitted `intent` for this start: `ops::detached_start_ticket`
+/// picks it through `ops::start_plan`, as every start does, so this decides nothing about the sign. The sign is used up
+/// only in the detached run, through the same gate. Err is the refusal, naming its cause; the run must not detach.
 pub fn issue_start_ticket(job: &Job, inputs: &std::collections::BTreeMap<String, String>, run_id: &str, i: &Intent, journal: &Journal, starter: &Starter) -> Result<StartTicket, Refusal> {
-    let i = i.clone();
-    let t = StartTicket { run: run_id.into(), job: job.id.clone(), digest: job.digest(), boundary: job.manifest.boundary.as_str().into(), inputs: inputs_digest(inputs), intent: i.id, starter: starter.clone() };
-    match journal.consume(&t.issued_key()) {
+    let t = StartTicket { run: run_id.into(), job: job.id.clone(), digest: job.digest(), boundary: job.manifest.boundary.as_str().into(), inputs: inputs_digest(inputs)?, intent: i.id.clone(), starter: starter.clone() };
+    match journal.consume(&t.issued_key()?) {
         Ok(true) => Ok(t),
-        _ => Err(Refusal::Ticket(format!("run {run_id} already has a start ticket"))),
+        Ok(false) => Err(Refusal::Ticket(format!("run {run_id} already has a start ticket"))),
+        Err(e) => Err(Refusal::Ticket(format!("run {run_id}: the start ticket could not be recorded: {e:#}"))),
     }
 }
 
 /// In the detached run: the start to check the signature with, in place of `this_start()`. The ticket must have been
-/// issued by a terminal start (`foreground_start_ticket`), for this run, this job as it is now (digest and boundary)
-/// and these inputs, by this account, and not used before. The approval is then checked again as usual (`authorize`
-/// with the returned start), so an expired, replayed or changed signature is still refused.
+/// issued by a terminal start (`issue_start_ticket`), for this run, this job as it is now (digest and boundary)
+/// and these inputs, by this account, and not used before. The sign is then checked again by the run's own gate
+/// (`ops::start_plan` with the returned start), so an expired, replayed or changed signature is still refused.
+/// Every failure names its cause; one that is not the ticket's (the record could not be read or written) refuses too.
 pub fn starter_for_detached_run(ticket: &StartTicket, job: &Job, inputs: &std::collections::BTreeMap<String, String>, run_id: &str, journal: &Journal) -> Result<Starter, Refusal> {
     let bad = |why: &str| Err(Refusal::Ticket(format!("run {run_id}: {why}")));
     if ticket.run != run_id || ticket.job != job.id {
@@ -874,18 +836,19 @@ pub fn starter_for_detached_run(ticket: &StartTicket, job: &Job, inputs: &std::c
     if ticket.digest != job.digest() || ticket.boundary != job.manifest.boundary.as_str() {
         return bad("the job changed since its start was checked");
     }
-    if ticket.inputs != inputs_digest(inputs) {
+    if ticket.inputs != inputs_digest(inputs)? {
         return bad("the start ticket is for other inputs");
     }
     if ticket.starter.uid != own_uid() || ticket.starter.serve.is_some() {
         return bad("the start ticket is for another account or start");
     }
-    if !journal.is_consumed(&ticket.issued_key()) {
+    if !journal.is_consumed(&ticket.issued_key()?) {
         return bad("no terminal start issued this start ticket");
     }
     match journal.consume(&ticket.redeemed_key()) {
         Ok(true) => Ok(ticket.starter.clone()),
-        _ => bad("this run's start ticket was already used"),
+        Ok(false) => bad("this run's start ticket was already used"),
+        Err(e) => bad(&format!("the start ticket's use could not be recorded: {e:#}")),
     }
 }
 
@@ -897,6 +860,33 @@ mod tests {
 
     fn signed(j: &Job, id: &str, at: u64) -> Intent {
         Intent { id: id.into(), text: intent_text(j), signed_at: at, signer: APPROVER.into(), verifier: "external-signer".into(), closed: false }
+    }
+
+    // Test helpers. Production decides every start through `ops::start_plan`; these drive the same `admit`, with the
+    // use read by the real `ops::sign_use` from this journal (its ledger and its use facts), to test the gate's
+    // refusals one at a time.
+    fn use_of(journal: &Journal, job: &Job, i: &Intent) -> Use {
+        let snap = crate::fold::Snapshot::from_events(&journal.load().unwrap());
+        crate::ops::sign_use(journal, &snap, job, i)
+    }
+    fn pick_as(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode, seats: Option<&[String]>) -> Result<Intent, Refusal> {
+        first_admitted(intents, &mut |i: &Intent| admit(job, i, now, use_of(journal, job, i), seats, mode, starter))
+    }
+    fn pick(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
+        pick_as(job, intents, journal, starter, now, mode, None)
+    }
+    /// As a run uses a sign: pick it, then record the use; a sign already recorded is a replay.
+    fn authorize(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
+        let i = pick(job, intents, journal, starter, now, mode)?;
+        match journal.consume(&i.use_key(&job.id)) {
+            Ok(true) => Ok(i),
+            Ok(false) => Err(Refusal::Replay),
+            Err(e) => panic!("the test journal could not record a use: {e:#}"),
+        }
+    }
+    fn foreground_start_ticket(job: &Job, inputs: &std::collections::BTreeMap<String, String>, run_id: &str, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64) -> Result<StartTicket, Refusal> {
+        let i = pick(job, intents, journal, starter, now, Mode::Apply)?;
+        issue_start_ticket(job, inputs, run_id, &i, journal, starter)
     }
 
     /// Show's read of a job as `ops::sign_state` builds it (each sign's named start, through `plan`), with the use given:

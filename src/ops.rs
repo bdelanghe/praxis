@@ -357,7 +357,7 @@ pub fn start_lock(j: &Journal) -> Result<std::fs::File> {
 /// refuses to run without the ticket that matches (`check_detached_start_ticket`). This is how the foreground
 /// start's checks reach the detached run, which has no terminal of its own.
 /// The ticket is `approval::StartTicket`: it also names the approval and the start that checked it, and is issued
-/// once, by this start, only when the signature passes for it now (`approval::foreground_start_ticket`).
+/// once, by this start, only when the signature passes for it now (`start_plan`, then `approval::issue_start_ticket`).
 pub fn detached_start_ticket(j: &Journal, job: &Job, inputs: &BTreeMap<String, String>, run_id: &str, ctx: &RunCtx) -> Result<String> {
     let intents = approval::find_intents(&ctx.chitin_jobs_dir, &job.id);
     let snap = Snapshot::from_events(&j.load()?);
@@ -369,8 +369,10 @@ pub fn detached_start_ticket(j: &Journal, job: &Job, inputs: &BTreeMap<String, S
 }
 
 /// What a start ticket must say about the run it starts: the run, the job as it is now, its boundary and the inputs.
-fn start_ticket_fields(job: &Job, inputs: &BTreeMap<String, String>, run_id: &str) -> serde_json::Value {
-    serde_json::json!({ "run": run_id, "job": job.id, "digest": job.digest(), "boundary": job.manifest.boundary.as_str(), "inputs": approval::inputs_digest(inputs) })
+/// Fails closed when the inputs cannot be digested (`approval::inputs_digest`).
+fn start_ticket_fields(job: &Job, inputs: &BTreeMap<String, String>, run_id: &str) -> Result<serde_json::Value> {
+    let inputs = approval::inputs_digest(inputs).map_err(|e| anyhow!("{e}"))?;
+    Ok(serde_json::json!({ "run": run_id, "job": job.id, "digest": job.digest(), "boundary": job.manifest.boundary.as_str(), "inputs": inputs }))
 }
 
 /// The detached run's side of `detached_start_ticket`: the ticket it was handed must name this run, this job as it
@@ -380,7 +382,7 @@ fn start_ticket_fields(job: &Job, inputs: &BTreeMap<String, String>, run_id: &st
 pub fn check_detached_start_ticket(j: &Journal, id: &str, inputs: &BTreeMap<String, String>, run_id: &str, ticket: &str) -> Result<Starter> {
     let snap = Snapshot::from_events(&j.load()?);
     let job = snap.job(id).ok_or_else(|| anyhow!("no job {id}"))?;
-    let want = start_ticket_fields(job, inputs, run_id);
+    let want = start_ticket_fields(job, inputs, run_id)?;
     let got = match serde_json::from_str::<serde_json::Value>(ticket.trim()) {
         Ok(got) if want.as_object().is_some_and(|w| w.iter().all(|(k, v)| got.get(k) == Some(v))) => got,
         Ok(_) => bail!("START: run {run_id} was handed a start ticket for another run, job, digest, boundary or inputs; nothing was run"),
@@ -871,9 +873,14 @@ pub fn check_placement(job: &Job, node_id: &str) -> Result<()> {
 }
 
 /// A refusal is a fact too, so "why did nothing happen" has an answer in the record.
-/// The signature an apply of `job` would use, if one is waiting among chitin's signed intents; nothing is used up.
-pub fn signature(j: &Journal, job: &Job, chitin_jobs_dir: &std::path::Path, starter: &Starter, mode: Mode) -> std::result::Result<approval::Intent, Refusal> {
-    approval::pick(job, &approval::find_intents(chitin_jobs_dir, &job.id), j, starter, clock::now_secs(), mode)
+/// Whether `praxis run <id> --apply` would find a sign for `job` now, and which: the same decision that start makes
+/// (`start_plan` for `Verb::RunApply` by this start), so this never says "signed" where the apply would refuse.
+/// Nothing is used up. The outer Err is the record not being readable; the inner one is the gate's refusal.
+pub fn signature(j: &Journal, job: &Job, ctx: &RunCtx) -> Result<std::result::Result<approval::Intent, Refusal>> {
+    let snap = Snapshot::from_events(&j.load()?);
+    let now = clock::now_secs();
+    let intents = approval::find_intents(&ctx.chitin_jobs_dir, &job.id);
+    Ok(approval::first_admitted(&intents, &mut |i: &approval::Intent| start_plan(j, &snap, ctx, job, &approval::Verb::RunApply, &ctx.starter, i, now).admitted))
 }
 
 /// Where `job`'s sign stands now (`approval::SignState`): read-only, nothing is used up. It reads the sign as the run
