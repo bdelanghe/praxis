@@ -327,7 +327,7 @@ fn ask_signature(job: &praxis::model::Job, why: &str, skip: bool) -> String {
         return format!("{why}; not asked for one (--no-chitin)");
     }
     match chitin::queue_intent(&home().unwrap_or_default(), job, Mode::Apply) {
-        Ok(_) => format!("{why}; asked for over chitin: sign it (Touch ID on the sign page), then start it again with --apply"),
+        Ok(i) => format!("{why}; queued intent {i} for Bobby over chitin: sign it on the sign page, then start it again with --apply"),
         Err(e) => format!("{why}; chitin did not take the request: {e}"),
     }
 }
@@ -362,12 +362,13 @@ fn start_script(a: Vec<String>) -> Result<Vec<String>> {
     args.extend(it);
     let script = script.ok_or_else(|| anyhow!("start-script <script> [--apply] [args...]"))?;
     let no_chitin = flags.iter().any(|f| f == "--no-chitin");
+    // Before anything is journaled: a job with no asking seat could never be queued for Bobby's signature.
+    let asker = chitin::resolve_seat(asker, std::env::var("CHITIN_TITLE").ok(), "--asker")?;
     let j = journal()?;
     let c = ctx(BTreeMap::new(), false, false)?;
     // A run that died without recording its end would hold its name for good.
     ops::mark_stale(&j, &c.node_id)?;
     let names = praxis::name::load(&praxis::name::spec_path(&home()?)).map_err(|e| anyhow!(e))?;
-    let asker = asker.or_else(|| std::env::var("CHITIN_TITLE").ok()).unwrap_or_else(|| "bobby".into());
     let s = import::job_for_script(&j, &names, std::path::Path::new(&script), &args, &asker)?;
     let job = &s.job;
     if s.queued {
@@ -713,7 +714,7 @@ fn real_main() -> Result<()> {
             let job = ops::queue(&j, s, &names)?;
             // The job is journaled first; asking chitin for Bobby's signature may fail without losing it.
             let signing = if no_chitin { "not asked for a signature (--no-chitin)".to_string() } else {
-                match chitin::queue_intent(&home()?, &job, sign) { Ok(o) => format!("signature requested over chitin ({o})"), Err(e) => format!("queued, but chitin did not take the signature request: {e}") }
+                match chitin::queue_intent(&home()?, &job, sign) { Ok(i) => format!("queued intent {i} for Bobby's signature over chitin"), Err(e) => format!("queued, but chitin did not take the signature request: {e}") }
             };
             if json {
                 return print_json(&serde_json::json!({ "id": job.id, "link": praxis::fold::job_link(&job.id), "sign_url": sign_link(&job).ok(), "digest": job.digest(), "signing": signing }));
@@ -745,7 +746,7 @@ fn real_main() -> Result<()> {
             let b = ops::queue_batch(&j, &ids)?;
             // The same request queue makes, for the batch: one intent over chitin, and the https sign link.
             let signing = if no_chitin { "not asked for a signature (--no-chitin)".to_string() } else {
-                match chitin::queue_batch_intent(&home()?, &b) { Ok(o) => format!("one signature requested over chitin ({o})"), Err(e) => format!("chitin did not take the signature request: {e}") }
+                match chitin::queue_batch_intent(&home()?, &b) { Ok(i) => format!("queued intent {i} for one signature over chitin"), Err(e) => format!("chitin did not take the signature request: {e}") }
             };
             let link = praxis::approval::batch_sign_url_here(&b).unwrap_or_else(|| Err(format!("no sign link: {} is not set", praxis::approval::SIGN_URL_BASE_ENV)));
             let left: Vec<(String, String, String)> = b.left_out.iter().map(|(x, w)| (x.id.clone(), x.name.clone(), praxis::widening::reasons(w))).collect();
@@ -953,7 +954,7 @@ fn real_main() -> Result<()> {
                 return Ok(());
             }
             let reason = reason.ok_or_else(|| anyhow!("--reason is required"))?;
-            let by = opt(&mut a, "--by")?.unwrap_or_else(|| std::env::var("CHITIN_TITLE").unwrap_or_else(|_| "bobby".into()));
+            let by = chitin::resolve_seat(opt(&mut a, "--by")?, std::env::var("CHITIN_TITLE").ok(), "--by")?;
             let j = journal()?;
             let id = &job_id(&j, a.first().ok_or_else(|| anyhow!("retire <id|name> --reason R"))?)?;
             ops::retire(&j, id, &by, &reason)?;

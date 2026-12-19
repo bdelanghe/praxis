@@ -157,12 +157,34 @@ pub fn node_answer(home: &str, msg_id: &str) -> Result<Vec<u8>> {
     Ok(run_chitin(home, &["blob".into(), "show".into(), r], &[])?.into_bytes())
 }
 
+/// Queue the job's sign for Bobby; Ok is the waiting intent's id, and only that (`queued_intent`).
 pub fn queue_intent(home: &str, job: &Job, mode: Mode) -> Result<String> {
-    run_chitin(home, &queue_argv(job, mode), &queue_env(job))
+    queued_intent(&run_chitin(home, &queue_argv(job, mode), &queue_env(job))?)
 }
 
 pub fn queue_batch_intent(home: &str, b: &Batch) -> Result<String> {
-    run_chitin(home, &queue_batch_argv(b), &asker_env(&b.asker))
+    queued_intent(&run_chitin(home, &queue_batch_argv(b), &asker_env(&b.asker))?)
+}
+
+/// The id of the intent chitin queued for Bobby's signature, from `chitin say --queue`'s output
+/// (`queued <12 hex>: waits for bobby's signature ...`). Anything else is an error, never a success: chitin also prints
+/// `queued <msg_id>` when it spools a plain say, and a plain say is not a sign request (PRAXIS-GAPS 2, 2026-12-19).
+pub fn queued_intent(out: &str) -> Result<String> {
+    out.lines()
+        .find_map(|l| {
+            let (id, rest) = l.strip_prefix("queued ")?.split_once(": ")?;
+            let hex = id.len() == 12 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+            (hex && rest.starts_with("waits for bobby's signature")).then(|| id.to_string())
+        })
+        .ok_or_else(|| anyhow!("chitin queued no waiting intent for bobby (it said: {})", if out.is_empty() { "nothing" } else { out }))
+}
+
+/// The seat that asks: the flag, else CHITIN_TITLE. There is no default. Falling back to "bobby" made chitin refuse the
+/// queue (bobby signs through an external signer, so a queue as him has no verified origin) after the job was already
+/// journaled (PRAXIS-GAPS 3 and 4, 2026-12-19), so an unnamed asker refuses before anything is written.
+pub fn resolve_seat(flag: Option<String>, env_title: Option<String>, flag_name: &str) -> Result<String> {
+    let named = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+    named(flag).or_else(|| named(env_title)).ok_or_else(|| anyhow!("no asking seat: pass {flag_name} SEAT or set CHITIN_TITLE to the seat that asks (praxis never falls back to bobby, who signs)"))
 }
 
 pub fn report(home: &str, job: &Job, run: &Run) -> Result<String> {
@@ -180,6 +202,25 @@ mod tests {
 
     fn run(ok: bool) -> Run {
         Run { id: "r".into(), job: "0123456789ab".into(), name: String::new(), started_at: "a".into(), ended_at: "b".into(), exit: Some(if ok { 0 } else { 2 }), signal: None, spawn_error: None, boundary_used: Boundary::None, env_digest: "e".into(), output_digest: "o".into(), output_bytes: 0, approval: None, summary: "exit 0; 3 lines of output".into(), dry: false, started_by: None }
+    }
+
+    #[test]
+    fn only_a_waiting_intent_for_bobby_counts_as_queued() {
+        let ok = "queued 0123456789ab: waits for bobby's signature (Touch ID); see: chitin pending --as bobby";
+        assert_eq!(queued_intent(ok).unwrap(), "0123456789ab");
+        for bad in ["queued 0123456789ab", "queued msg-abc: spooled", "written 0123456789ab", "queued 0123456789AB: waits for bobby's signature", "queued 0123456789ab: waits for seat-a's signature", ""] {
+            assert!(queued_intent(bad).is_err(), "{bad:?} is not a waiting intent");
+        }
+    }
+
+    #[test]
+    fn an_asker_is_named_or_refused_never_bobby_by_default() {
+        assert_eq!(resolve_seat(Some("seat-a".into()), Some("seat-b".into()), "--asker").unwrap(), "seat-a");
+        assert_eq!(resolve_seat(None, Some("seat-b".into()), "--asker").unwrap(), "seat-b");
+        for env in [None, Some(String::new()), Some("  ".into())] {
+            let e = resolve_seat(None, env, "--asker").unwrap_err().to_string();
+            assert!(e.contains("--asker SEAT") && e.contains("never falls back to bobby"), "{e}");
+        }
     }
 
     #[test]
