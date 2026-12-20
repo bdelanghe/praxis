@@ -742,7 +742,7 @@ mod tests {
         let mut typed = on.clone();
         typed.inputs = vec![InputSpec { name: "CODE".into(), kind: InputKind::Digits }];
         assert!(typed.validate("claim").unwrap_err().contains("no inputs"), "nobody is there to type an input");
-        for bad in ["-oProxyCommand=x", "a b", "", "x;y", "$(x)", "bobby@phobos", "phobos as uid 0"] {
+        for bad in ["-oProxyCommand=x", "a b", "", "x;y", "$(x)", "me@phobos", "phobos as uid 0"] {
             let mut m = manifest();
             m.start_on_sign = Some(bad.into());
             assert!(m.validate("claim").is_err(), "{bad:?}");
@@ -791,7 +791,7 @@ mod tests {
         m.target = Some("praxis-sandbox".into());
         assert!(m.validate("untrusted").is_ok());
         m.boundary = Boundary::Remote;
-        m.target = Some("bobby@exe-host.exe.xyz".into());
+        m.target = Some("me@exe-host.example".into());
         assert!(m.validate("untrusted").is_ok());
         let mut local = manifest();
         local.target = Some("somewhere".into());

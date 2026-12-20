@@ -909,7 +909,7 @@ mod tests {
         // the line round-trips, and nothing looser parses
         let rule = StartRule::Serve { node: "phobos".into(), uid: 501 };
         assert_eq!(StartRule::parse(&rule.line()), Some(rule));
-        for bad in ["serve-starts on phobos", "serve-starts on  as uid 501", "serve-starts on a b as uid 501", "serve-starts on bobby@phobos as uid 501", "serve-starts on phobos as uid x", "serve-starts on -x as uid 501", "node-serve on phobos as uid 501"] {
+        for bad in ["serve-starts on phobos", "serve-starts on  as uid 501", "serve-starts on a b as uid 501", "serve-starts on me@phobos as uid 501", "serve-starts on phobos as uid x", "serve-starts on -x as uid 501", "node-serve on phobos as uid 501"] {
             assert_eq!(StartRule::parse(bad), None, "{bad:?}");
         }
     }
