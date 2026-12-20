@@ -598,9 +598,10 @@ fn no_verb_takes_bobby_as_the_seat_that_asks_or_acts() {
     refused(praxis_as(t.path(), "bobby", &["retire", "some/job", "--reason", "done"]));
     refused(praxis(t.path(), &["sitting", "new", "--title", "t", "--asker", "bobby"]));
     refused(praxis(t.path(), &["sync-node", "n", "--say", "push", "--to", "seat-b", "--as", "bobby"]));
-    refused(praxis(t.path(), &["queue", "--name", "land/x", "--title", "t", "--why", "w", "--asker", "bobby", "--kind", "legacy-script", "--boundary", "session", "--reason", "r", "--effect", "e", "--undo", "u", "--no-chitin", "/bin/echo"]));
+    // queue reads its script before it checks the asker, and a nix build has no /bin/echo: the script is this test's own file.
     let script = t.path().join("thing.sh");
     fs::write(&script, "#!/bin/sh\n# job: land/thing\necho x\n").unwrap();
+    refused(praxis(t.path(), &["queue", "--name", "land/x", "--title", "t", "--why", "w", "--asker", "bobby", "--kind", "legacy-script", "--boundary", "session", "--reason", "r", "--effect", "e", "--undo", "u", "--no-chitin", &script.to_string_lossy()]));
     refused(praxis_with_chitin(t.path(), &["start-script", "--asker", "bobby", &script.to_string_lossy()]));
     assert!(!t.path().join("chitin-asked").exists(), "chitin was asked");
 }
