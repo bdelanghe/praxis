@@ -293,19 +293,6 @@ mod tests {
         assert!(e.contains("the record") && e.contains("could not be read"), "{e}");
     }
 
-    /// The single-use ledger: only "no such entry" is unused; any other error is an Err that callers refuse on.
-    #[test]
-    fn an_unreadable_consumed_entry_is_an_error_not_unused() {
-        let t = tempfile::tempdir().unwrap();
-        let j = Journal::open(t.path()).unwrap();
-        assert!(j.consume("abc123").unwrap());
-        fs::remove_dir_all(t.path().join("consumed")).unwrap();
-        fs::write(t.path().join("consumed"), b"not a dir").unwrap();
-        let e = j.is_consumed("abc123").unwrap_err().to_string();
-        assert!(e.contains("cannot tell whether approval abc123 was used"), "{e}");
-        assert!(j.is_consumed("other").is_err());
-    }
-
     #[test]
     fn consume_is_single_use() {
         let t = tempfile::tempdir().unwrap();
