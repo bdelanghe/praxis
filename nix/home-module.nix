@@ -75,7 +75,7 @@ in
     node = setting { var = "PRAXIS_NODE"; builtin = "\"unannounced\" for run, and node-serve refuses to start"; example = "phobos"; };
     opVault = setting { var = "PRAXIS_OP_VAULT"; builtin = "the 1Password vault \"Praxis\""; example = "Praxis"; };
     interpreter = setting { var = "PRAXIS_INTERPRETER"; builtin = "/bin/bash"; example = "/bin/bash"; };
-    signUrlBase = setting { var = "PRAXIS_SIGN_URL_BASE"; builtin = "no sign link (there is no default host)"; example = "https://phobos.example.ts.net/approve"; };
+    signUrlBase = setting { var = "PRAXIS_SIGN_URL_BASE"; builtin = "no sign link (there is no default host)"; example = "https://sign.example.net/approve"; };
     factoUrl = setting { var = "FACTO_URL"; builtin = "http://127.0.0.1:8877 for praxis sync (its --facto flag still wins)"; example = "http://127.0.0.1:8877"; };
 
     noSecrets = mkOption {

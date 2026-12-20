@@ -10,7 +10,7 @@
 //!
 //! ```json
 //! {
-//!   "classes": [ { "name": "land", "job_names": ["land/*"], "source_dir": "/Users/me/.local/state/fleet-decisions",
+//!   "classes": [ { "name": "land", "job_names": ["land/*"], "source_dir": "/Users/example/.local/state/fleet-decisions",
 //!       "approver": {"seats": ["work-desktop", "consultant"]}, "allow": ["uncontained", "agent"],
 //!       "max_timeout_secs": 1800, "expires": "2026-12-27T00:00:00Z" } ]
 //! }

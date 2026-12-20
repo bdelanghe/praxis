@@ -3,7 +3,7 @@
     {
       "name": "land",
       "job_names": ["land/*"],
-      "source_dir": "/Users/me/.local/state/fleet-decisions",
+      "source_dir": "/Users/example/.local/state/fleet-decisions",
       "approver": {"seats": ["work-desktop", "consultant"]},
       "allow": ["uncontained", "agent"],
       "max_timeout_secs": 1800,
@@ -12,7 +12,7 @@
     {
       "name": "publish",
       "job_names": ["publish/*"],
-      "source_dir": "/Users/me/.local/state/fleet-decisions",
+      "source_dir": "/Users/example/.local/state/fleet-decisions",
       "approver": "bobby",
       "allow": ["uncontained", "agent"],
       "max_timeout_secs": 1800,
@@ -21,7 +21,7 @@
     {
       "name": "post",
       "job_names": ["post/*"],
-      "source_dir": "/Users/me/.local/state/fleet-decisions",
+      "source_dir": "/Users/example/.local/state/fleet-decisions",
       "approver": "bobby",
       "allow": ["uncontained", "agent"],
       "max_timeout_secs": 1800,
