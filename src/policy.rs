@@ -272,7 +272,7 @@ pub mod tests {
             undo: Some("nothing".into()),
             undo_script_sha256: None,
             timeout_secs: 300,
-            target: Some("child-base@planar-jump".into()),
+            target: Some("me@planar-jump".into()),
             requires: None,
             data: None,
             runs_on: None,
