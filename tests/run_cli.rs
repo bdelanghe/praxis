@@ -420,7 +420,7 @@ fn praxis_retire_is_dry_by_default_and_an_imported_script_retires_after_its_firs
 fn fake_chitin(home: &Path) -> String {
     use std::os::unix::fs::PermissionsExt;
     let p = home.join("fake-chitin");
-    fs::write(&p, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\necho queued\n", home.join("chitin-asked").display())).unwrap();
+    fs::write(&p, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\necho \"queued 0123456789ab: waits for bobby's signature (fake); see: chitin pending --as bobby\"\n", home.join("chitin-asked").display())).unwrap();
     fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
     p.to_string_lossy().to_string()
 }
@@ -454,10 +454,10 @@ fn start_script_is_start_run_dry_by_default_signed_and_started_detached_under_it
 
     // Dry by default: queued under its declared name with its arguments (a --json after the script is the script's),
     // Bobby's signature asked for over chitin, and nothing run; the last line applies it.
-    let dry = praxis_with_chitin(t.path(), &["start-script", &s, "--json", "two words"]);
+    let dry = praxis_with_chitin(t.path(), &["start-script", "--asker", "seat-a", &s, "--json", "two words"]);
     let err = String::from_utf8_lossy(&dry.stderr).to_string();
     assert!(!dry.status.success(), "a job without a dry mode is not run dry: {}", text(&dry));
-    assert!(err.contains("queued job ") && err.contains(" for land/thing") && err.contains("asked for over chitin"), "{err}");
+    assert!(err.contains("queued job ") && err.contains(" for land/thing") && err.contains("queued intent 0123456789ab for Bobby"), "{err}");
     assert_eq!(err.trim_end().lines().last(), Some("praxis run land/thing --apply"), "{err}");
     assert!(!marker.exists(), "a dry start ran the script");
     assert!(fs::read_to_string(&asked).unwrap().contains("praxis-job: "), "the signature was asked for");
@@ -468,7 +468,7 @@ fn start_script_is_start_run_dry_by_default_signed_and_started_detached_under_it
 
     // Unsigned, an apply is refused, and the same script and arguments reuse the job without asking again.
     fs::remove_file(&asked).unwrap();
-    let unsigned = praxis_with_chitin(t.path(), &["start-script", &s, "--apply", "--json", "two words"]);
+    let unsigned = praxis_with_chitin(t.path(), &["start-script", "--asker", "seat-a", &s, "--apply", "--json", "two words"]);
     let err = String::from_utf8_lossy(&unsigned.stderr).to_string();
     assert!(!unsigned.status.success() && err.contains(&format!("job {id} for land/thing, already queued")) && err.contains("NOT-APPROVED"), "{err}");
     assert!(!asked.exists() && !marker.exists());
@@ -476,12 +476,12 @@ fn start_script_is_start_run_dry_by_default_signed_and_started_detached_under_it
     // Another script declaring the same name is a duplicate while this one is open.
     let other = t.path().join("other.sh");
     fs::write(&other, "#!/bin/sh\n# job: land/thing\necho other\n").unwrap();
-    let dup = praxis(t.path(), &["start-script", &other.to_string_lossy(), "--no-chitin"]);
+    let dup = praxis(t.path(), &["start-script", "--asker", "seat-a", &other.to_string_lossy(), "--no-chitin"]);
     assert!(!dup.status.success() && text(&dup).contains("refused: land/thing is also held by open job"), "{}", text(&dup));
 
     // Signed, the apply starts it detached: one line with its name and run id, logged, with its arguments.
     sign_apply(t.path(), &id, shown["digest"].as_str().unwrap());
-    let applied = praxis(t.path(), &["start-script", "--no-chitin", &s, "--apply", "--no-report", "--json", "two words"]);
+    let applied = praxis(t.path(), &["start-script", "--asker", "seat-a", "--no-chitin", &s, "--apply", "--no-report", "--json", "two words"]);
     assert!(applied.status.success(), "{}", text(&applied));
     assert!(String::from_utf8_lossy(&applied.stderr).contains("signed: an apply starts it"), "{}", text(&applied));
     let stdout = String::from_utf8_lossy(&applied.stdout).to_string();
@@ -518,7 +518,7 @@ fn fleet_run_through_praxis_imports_pending_lists_shows_asks_and_applies_once_si
     let review = fleet(&["tidy-up"]);
     let err = String::from_utf8_lossy(&review.stderr).to_string();
     assert!(String::from_utf8_lossy(&review.stdout).contains("echo x >"), "the review first: {}", text(&review));
-    assert!(err.contains("asked for over chitin") && err.trim_end().ends_with("--apply"), "{err}");
+    assert!(err.contains("queued intent 0123456789ab for Bobby") && err.trim_end().ends_with("--apply"), "{err}");
     assert!(!marker.exists(), "fleet-run <id> runs nothing until it is signed and applied");
 
     let shown: serde_json::Value = serde_json::from_slice(&praxis(t.path(), &["show", "tidy-up", "--json"]).stdout).unwrap();
@@ -537,11 +537,11 @@ fn starting_a_running_name_again_is_refused_with_the_live_runs_status_line() {
     let script = t.path().join("busy.sh");
     fs::write(&script, format!("#!/bin/sh\n# job: land/busy\necho 'step one: waiting on CI'\n'{}' 3\necho finished\n", real_sleep())).unwrap();
     let s = script.to_string_lossy().to_string();
-    assert!(praxis(t.path(), &["start-script", &s, "--no-chitin"]).stdout.is_empty(), "the dry start queues it");
+    assert!(praxis(t.path(), &["start-script", "--asker", "seat-a", &s, "--no-chitin"]).stdout.is_empty(), "the dry start queues it");
     let shown: serde_json::Value = serde_json::from_slice(&praxis(t.path(), &["show", "land/busy", "--json"]).stdout).unwrap();
     let id = shown["job"]["id"].as_str().unwrap().to_string();
     sign_apply(t.path(), &id, shown["digest"].as_str().unwrap());
-    let started = praxis(t.path(), &["start-script", &s, "--apply", "--no-report"]);
+    let started = praxis(t.path(), &["start-script", "--asker", "seat-a", &s, "--apply", "--no-report"]);
     assert!(started.status.success(), "{}", text(&started));
     let stdout = String::from_utf8_lossy(&started.stdout).to_string();
     let rid = stdout.split("run ").nth(1).unwrap().split(',').next().unwrap().to_string();
@@ -553,7 +553,7 @@ fn starting_a_running_name_again_is_refused_with_the_live_runs_status_line() {
     let now = format!("\n  now: land/busy: running, apply, on unannounced (session), run {rid}; last line: step one: waiting on CI");
 
     // The same start again (Bobby re-ran his --apply line): refused, and the refusal says where the run is.
-    let again = praxis(t.path(), &["start-script", &s, "--apply", "--no-report"]);
+    let again = praxis(t.path(), &["start-script", "--asker", "seat-a", &s, "--apply", "--no-report"]);
     let err = String::from_utf8_lossy(&again.stderr).to_string();
     assert!(!again.status.success() && err.contains("refused: land/busy is already running") && err.contains(&now), "{err}");
     // So does the run gate, asked directly.
@@ -561,4 +561,62 @@ fn starting_a_running_name_again_is_refused_with_the_live_runs_status_line() {
     let err = String::from_utf8_lossy(&gate.stderr).to_string();
     assert!(!gate.status.success() && err.contains(&format!("job {id} is already running")) && err.contains(&now), "{err}");
     assert_eq!(wait_for_end(t.path(), &id), "done");
+}
+
+#[test]
+fn start_script_with_no_asking_seat_refuses_before_anything_is_journaled() {
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    let script = t.path().join("thing.sh");
+    fs::write(&script, "#!/bin/sh\n# job: land/thing\necho x\n").unwrap();
+    // No --asker and no CHITIN_TITLE (cmd clears the environment): refused, nothing queued, chitin never asked.
+    let out = praxis_with_chitin(t.path(), &["start-script", &script.to_string_lossy()]);
+    assert!(!out.status.success() && text(&out).contains("no asking seat") && text(&out).contains("never falls back to bobby"), "{}", text(&out));
+    assert!(!t.path().join("chitin-asked").exists(), "chitin was asked");
+    assert!(!praxis(t.path(), &["show", "land/thing"]).status.success(), "a job was journaled");
+    // With CHITIN_TITLE set, the seat asks.
+    let out = cmd(t.path()).args(["start-script", &script.to_string_lossy()]).env("PRAXIS_CHITIN", fake_chitin(t.path())).env("CHITIN_TITLE", "seat-a").output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("queued intent 0123456789ab"), "{}", text(&out));
+}
+
+#[test]
+fn retire_with_no_seat_refuses_and_never_records_bobby() {
+    let t = tempfile::tempdir().unwrap();
+    // No --by and no CHITIN_TITLE (cmd clears the environment): refused before the journal is read.
+    let out = praxis(t.path(), &["retire", "some/job", "--reason", "done"]);
+    assert!(!out.status.success() && text(&out).contains("no asking seat: pass --by SEAT"), "{}", text(&out));
+}
+
+#[test]
+fn no_verb_takes_bobby_as_the_seat_that_asks_or_acts() {
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    let refused = |out: Output| {
+        assert!(!out.status.success() && text(&out).contains("bobby is the signer"), "{}", text(&out));
+    };
+    refused(praxis_as(t.path(), "seat-a", &["retire", "some/job", "--reason", "done", "--by", "bobby"]));
+    refused(praxis_as(t.path(), "bobby", &["retire", "some/job", "--reason", "done"]));
+    refused(praxis(t.path(), &["sitting", "new", "--title", "t", "--asker", "bobby"]));
+    refused(praxis(t.path(), &["sync-node", "n", "--say", "push", "--to", "seat-b", "--as", "bobby"]));
+    // queue reads its script before it checks the asker, and a nix build has no /bin/echo: the script is this test's own file.
+    let script = t.path().join("thing.sh");
+    fs::write(&script, "#!/bin/sh\n# job: land/thing\necho x\n").unwrap();
+    refused(praxis(t.path(), &["queue", "--name", "land/x", "--title", "t", "--why", "w", "--asker", "bobby", "--kind", "legacy-script", "--boundary", "session", "--reason", "r", "--effect", "e", "--undo", "u", "--no-chitin", &script.to_string_lossy()]));
+    refused(praxis_with_chitin(t.path(), &["start-script", "--asker", "bobby", &script.to_string_lossy()]));
+    assert!(!t.path().join("chitin-asked").exists(), "chitin was asked");
+}
+
+#[test]
+fn a_spooled_say_is_not_reported_as_a_queued_sign() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    let script = t.path().join("thing.sh");
+    fs::write(&script, "#!/bin/sh\n# job: land/thing\necho x\n").unwrap();
+    let spool = t.path().join("spooling-chitin");
+    fs::write(&spool, "#!/bin/sh\necho 'queued msg-3f2a'\n").unwrap();
+    fs::set_permissions(&spool, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = cmd(t.path()).args(["start-script", "--asker", "seat-a", &script.to_string_lossy()]).env("PRAXIS_CHITIN", &spool).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(err.contains("chitin did not take the request") && err.contains("queued no waiting intent for bobby") && !err.contains("queued intent"), "{err}");
 }

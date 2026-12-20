@@ -61,13 +61,15 @@ pub fn new_sitting(j: &Journal, title: &str, asker: &str) -> Result<Sitting> {
     if title.trim().is_empty() || asker.trim().is_empty() {
         bail!("a sitting has a title and an asker");
     }
-    let s = Sitting { id: new_id(&format!("sitting|{title}")), title: title.into(), asker: asker.into(), created_at: clock::now_iso() };
+    let asker = chitin::acting_seat(asker, "--asker")?;
+    let s = Sitting { id: new_id(&format!("sitting|{title}")), title: title.into(), asker, created_at: clock::now_iso() };
     j.append(&Event::SittingQueued { at: clock::now_iso(), sitting: s.clone() })?;
     Ok(s)
 }
 
 /// Validates, stores the script, and records the job as waiting. Nothing is signed or run.
 pub fn queue(j: &Journal, spec: QueueSpec, names: &crate::name::Spec) -> Result<Job> {
+    chitin::acting_seat(&spec.asker, "--asker")?;
     let boundary = match spec.boundary {
         Some(b) => b,
         None => default_boundary(&spec.kind).ok_or_else(|| anyhow!("unknown kind {:?}", spec.kind))?,
@@ -180,6 +182,7 @@ pub fn retire(j: &Journal, id: &str, by: &str, reason: &str) -> Result<()> {
     if reason.trim().is_empty() {
         bail!("retiring says why");
     }
+    chitin::acting_seat(by, "--by")?;
     let snap = Snapshot::from_events(&j.load()?);
     if snap.job(id).is_none() && snap.sitting(id).is_none() {
         bail!("no job or sitting {id}");
@@ -331,9 +334,15 @@ fn run_line<'a>(snap: &Snapshot, job: &Job, apply: bool, inputs: impl Iterator<I
     line
 }
 
-/// Who started a run: the seat (CHITIN_TITLE), else the login user.
-pub fn owner_of(env: &BTreeMap<String, String>) -> String {
-    ["CHITIN_TITLE", "USER", "LOGNAME"].iter().find_map(|k| env.get(*k).filter(|v| !v.is_empty()).cloned()).unwrap_or_else(|| "unknown".into())
+/// Who started a run: the seat (CHITIN_TITLE), else `user:<login>`. A login name is never taken for a seat: on
+/// Bobby's machine USER is "bobby", so an agent with no CHITIN_TITLE was recorded (and could stop runs) as bobby.
+/// CHITIN_TITLE=bobby is refused like any caller-supplied "bobby" (`chitin::acting_seat`).
+pub fn owner_of(env: &BTreeMap<String, String>) -> Result<String> {
+    let get = |k: &str| env.get(k).filter(|v| !v.trim().is_empty()).cloned();
+    if let Some(seat) = get("CHITIN_TITLE") {
+        return chitin::acting_seat(&seat, "CHITIN_TITLE");
+    }
+    Ok(get("USER").or_else(|| get("LOGNAME")).map(|u| format!("user:{u}")).unwrap_or_else(|| "unknown".into()))
 }
 
 /// The start lock, `<state>/start.lock`: an exclusive flock held from a run's last gate until it is registered
@@ -491,7 +500,7 @@ pub fn stop(j: &Journal, key: &str, node: &str, caller_env: &BTreeMap<String, St
             None => return stop_legacy(key, caller_env, runs_dir),
         },
     };
-    let me = owner_of(caller_env);
+    let me = owner_of(caller_env)?;
     if me != s.owner {
         bail!("only its owner may stop run {}: {} started it, and you are {me}", s.id, s.owner);
     }
@@ -573,7 +582,7 @@ fn stop_legacy(key: &str, caller_env: &BTreeMap<String, String>, runs_dir: &std:
     if row.state != crate::model::RunState::Running {
         bail!("run {} has already ended: {}", row.id, run_list_line(row));
     }
-    let me = owner_of(caller_env);
+    let me = owner_of(caller_env)?;
     if !row.owner.is_empty() && me != row.owner {
         bail!("only its owner may stop run {}: {} started it, and you are {me}", row.id, row.owner);
     }
@@ -896,7 +905,7 @@ fn check(j: &Journal, id: &str, ctx: &RunCtx) -> Result<(Job, Vec<u8>, PathBuf)>
     // Dry by default: a script that has not declared it honors PRAXIS_MODE=dry is not run dry at all, because
     // nothing then says it would change nothing.
     if dry && !job.manifest.dry_mode {
-        bail!("job {id} declares no dry mode (queue --dry-mode), so a dry run would not be safe and its script was not run. Read it (praxis show {id}), then apply:\n{}", apply_line(&snap, &job, &ctx.inputs));
+        bail!("job {id} declares no dry mode (queue --dry-mode, or a `# praxis-dry-mode: yes` line near the top of the script for start-script and imports), so a dry run would not be safe and its script was not run. Read it (praxis show {id}), then apply:\n{}", apply_line(&snap, &job, &ctx.inputs));
     }
     // A dry run needs a signature that covers it too (the script still runs), but never uses one up, moves the
     // job's state or advances its sitting: the apply that follows is the run.
@@ -947,7 +956,7 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     let rid = ctx.run_id.clone().unwrap_or_else(|| new_id(&format!("run|{id}")));
     let log = run_log_path(j, &rid);
     let log = if log.exists() { log.to_string_lossy().to_string() } else { String::new() };
-    let start = RunStart { id: rid.clone(), job: job.id.clone(), name: job.name.clone(), command: start_command(&snap, &job, !dry, &ctx.inputs), owner: owner_of(&ctx.caller_env), dry, node: ctx.node_id.clone(), boundary: job.manifest.boundary, pid: std::process::id(), log, started_at: clock::now_iso() };
+    let start = RunStart { id: rid.clone(), job: job.id.clone(), name: job.name.clone(), command: start_command(&snap, &job, !dry, &ctx.inputs), owner: owner_of(&ctx.caller_env)?, dry, node: ctx.node_id.clone(), boundary: job.manifest.boundary, pid: std::process::id(), log, started_at: clock::now_iso() };
     j.append(&Event::RunStarted { at: clock::now_iso(), start: start.clone() })?;
     if !dry {
         set(j, id, State::Running, "praxis", "run started")?;
@@ -1374,7 +1383,7 @@ mod tests {
         q1.sitting = Some(SittingRef { id: s.id.clone(), ord: 1 });
         let then = queue(&w.j, q1).unwrap();
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&then.id), State::Waiting);
-        retire(&w.j, &first.id, "bobby", "not needed").unwrap();
+        retire(&w.j, &first.id, "seat-a", "not needed").unwrap();
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&then.id), State::AwaitingHands);
     }
 
@@ -1521,7 +1530,7 @@ mod tests {
     struct RetiredWhileWaiting(Journal, String);
     impl SecretSource for RetiredWhileWaiting {
         fn get(&self, _item: &str) -> Result<String> {
-            retire(&self.0, &self.1, "bobby", "changed my mind").unwrap();
+            retire(&self.0, &self.1, "seat-a", "changed my mind").unwrap();
             Ok("s3cret-value".into())
         }
     }
@@ -1648,7 +1657,9 @@ mod tests {
         assert!(!st.started_at.is_empty() && st.log.is_empty(), "a foreground run has no log file");
         assert_eq!(snap.run_end(&st.id).map(|x| x.end_state()), Some(crate::model::RunState::Done));
         assert!(snap.open_starts().is_empty());
-        assert_eq!(owner_of(&[("USER".to_string(), "u".to_string())].into()), "u", "without a seat, the login user");
+        assert_eq!(owner_of(&[("USER".to_string(), "u".to_string())].into()).unwrap(), "user:u", "without a seat, the login user, never read as a seat");
+        assert_eq!(owner_of(&[("USER".to_string(), "bobby".to_string())].into()).unwrap(), "user:bobby", "USER=bobby is not the seat bobby");
+        assert!(owner_of(&[("CHITIN_TITLE".to_string(), "bobby".to_string())].into()).is_err(), "CHITIN_TITLE=bobby is refused");
     }
 
     #[test]
@@ -1998,6 +2009,9 @@ mod tests {
         let mut s = spec(&w, "x", "echo");
         s.asker = "seat a (x)".into();
         assert!(queue(&w.j, s).is_err(), "an asker is a seat name, not free text");
+        let mut s = spec(&w, "as bobby", "echo x");
+        s.asker = "bobby".into();
+        assert!(queue(&w.j, s).unwrap_err().to_string().contains("bobby is the signer"), "no job is queued with bobby as its asker");
         assert!(Snapshot::from_events(&w.j.load().unwrap()).jobs.is_empty());
     }
 

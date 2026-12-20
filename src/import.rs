@@ -26,7 +26,8 @@ fn header<'a>(script: &'a str, key: &str) -> Option<&'a str> {
 /// A seat name from the front of a `# from:` value, which may carry free text like "(from x)".
 pub fn asker_of(from: Option<&str>) -> String {
     let word: String = from.unwrap_or("").trim().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
-    if word.is_empty() { FALLBACK_ASKER.into() } else { word }
+    // "bobby" signs and never asks (`chitin::acting_seat`): a `# from: bobby` line is no seat, like an empty one.
+    if word.is_empty() || word == crate::approval::APPROVER { FALLBACK_ASKER.into() } else { word }
 }
 
 pub fn spec_of(names: &crate::name::Spec, name: &str, script: &str) -> QueueSpec {
@@ -427,6 +428,7 @@ mod tests {
         assert_eq!((s.title.as_str(), s.asker.as_str()), ("fleet-node-start", FALLBACK_ASKER));
         assert!(s.undo.unwrap().contains("not declared"));
         assert_eq!(asker_of(Some("$(rm -rf ~)")), FALLBACK_ASKER);
+        assert_eq!(asker_of(Some("bobby (by hand)")), FALLBACK_ASKER, "a script's `# from: bobby` never makes bobby the asker");
         assert_eq!(asker_of(Some("seat_a b")), "seat_a");
     }
 
