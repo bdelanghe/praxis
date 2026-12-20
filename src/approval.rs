@@ -179,7 +179,7 @@ pub fn intent_text_for(job: &Job, mode: Mode) -> String {
 
 pub fn intent_text_with(job: &Job, mode: Mode, sign_url: Option<&str>) -> String {
     let name = if job.name.is_empty() { String::new() } else { format!("\npraxis-name: {}", crate::chitin::Shown::new(&job.name)) };
-    // Not cut to a length like the title: a cut link is a broken one. Every hidden char (Cc, Cf, U+2028/2029) shows as
+    // Not cut to a length like the title: a cut link is a broken one. Every hidden char (`chitin::hidden`) shows as
     // `\u{XXXX}`, the same escape the reports use (`chitin::shown`), so none can add a line or reorder what Bobby reads.
     let sign = sign_url.map(|u| format!("\npraxis-sign: {}", crate::chitin::Shown::new(u))).unwrap_or_default();
     let start = StartRule::for_job(job).line();
@@ -196,10 +196,11 @@ pub fn mode_ok(intent: &Intent, want: Mode) -> Result<(), Refusal> {
     }
 }
 
-/// A title as Bobby reads it in the signed text: every hidden char (Cc, Cf, U+2028/2029) shows as `\u{XXXX}`, the same
-/// escape the reports use (`chitin::shown`), so none can add a line or reorder the line; then cut to 120 chars.
+/// A title as Bobby reads it in the signed text: every hidden char (`chitin::hidden`) shows as `\u{XXXX}`, the same
+/// escape the reports use, so none can add a line or reorder the line; cut to 120 chars with each escape kept or
+/// dropped whole (`Shown::cut`), so a cut never leaves half an escape.
 fn one_line(s: &str) -> String {
-    crate::chitin::Shown::new(s).as_str().chars().take(120).collect()
+    crate::chitin::Shown::cut(s, 120).into_string()
 }
 
 /// The only title whose approval runs a job: praxis queues every intent as this title (src/chitin.rs).

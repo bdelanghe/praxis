@@ -689,12 +689,8 @@ fn last_line(j: &Journal, snap: &Snapshot, row: &crate::fold::RunRow) -> String 
                 .unwrap_or_else(|| run.summary.clone())
         }
     };
-    let line = Shown::new(&line).to_string().replace('\t', " ");
-    if line.chars().count() > 160 {
-        format!("{}...", line.chars().take(160).collect::<String>())
-    } else {
-        line
-    }
+    // Escaped and cut with each escape kept or dropped whole, so a cut never leaves half a `\u{XXXX}`.
+    Shown::cut(&line, 160).into_string()
 }
 
 /// The last 64 KiB of a file, if it can be read.
@@ -1782,6 +1778,30 @@ mod tests {
         assert_eq!(lines, vec!["mode=apply"]);
         assert!(w.j.used("aabbccddeeff"));
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&job.id), State::Done);
+    }
+
+    /// An unreadable sign ledger refuses the start as USE-UNKNOWN, end to end (Consolidator's re-check of a8c0918): the
+    /// revert proof found that `sign_use`'s Err arm (ops.rs:902) turned into "unused" was caught by no test. The
+    /// mapping: `sign_use` gives `Use::Unknown`, `admit` refuses it first (approval.rs:750-751), `gate` carries the
+    /// refusal; the script never runs and nothing is used up.
+    #[test]
+    fn an_unreadable_sign_ledger_refuses_the_start_as_use_unknown() {
+        let w = world();
+        let job = queue(&w.j, spec(&w, "plain", "echo ran")).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        // the ledger directory becomes a file: every lookup under it fails with ENOTDIR, which is not "not found"
+        fs::remove_dir_all(w.j.dir().join("consumed")).unwrap();
+        fs::write(w.j.dir().join("consumed"), b"x").unwrap();
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        let intents = approval::find_intents(&w.chitin, &job.id);
+        assert_eq!(intents.len(), 1);
+        assert!(w.j.is_consumed(&intents[0].use_key(&job.id)).is_err(), "the ledger lookup errs");
+        assert_eq!(sign_use(&w.j, &snap, &job, &intents[0]), approval::Use::Unknown);
+        let mut lines = vec![];
+        let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap_err().to_string();
+        assert!(e.starts_with("USE-UNKNOWN"), "{e}");
+        assert!(lines.is_empty(), "the script ran: {lines:?}");
+        assert!(matches!(signature(&w.j, &job, &w.ctx).unwrap(), Err(Refusal::UseUnknown)), "show reads the same refusal");
     }
 
     #[test]

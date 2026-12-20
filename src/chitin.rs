@@ -39,11 +39,37 @@ const FORMAT_CHARS: &[(u32, u32)] = &[
     (0xE0020, 0xE007F),
 ];
 
+/// Default_Ignorable_Code_Point (Unicode 17.0.0 DerivedCoreProperties.txt), whole: code points a renderer may draw as
+/// nothing even when they are not Cf, such as the Hangul fillers U+115F, U+1160, U+3164 and U+FFA0, the combining
+/// grapheme joiner U+034F, the Khmer inherent vowels U+17B4/5, the Mongolian and standard variation selectors and the
+/// reserved ignorables. Its Cf members are in `FORMAT_CHARS` too; listing them again changes nothing.
+const DEFAULT_IGNORABLE: &[(u32, u32)] = &[
+    (0xAD, 0xAD),
+    (0x34F, 0x34F),
+    (0x61C, 0x61C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+];
+
 /// Does `c` change how text around it is shown rather than show itself? By category: Cc (`char::is_control`), Cf
-/// (`FORMAT_CHARS`), and the line and paragraph separators U+2028 and U+2029 (Zl, Zp).
+/// (`FORMAT_CHARS`), the line and paragraph separators U+2028 and U+2029 (Zl, Zp), and every Default_Ignorable_Code_Point
+/// (`DEFAULT_IGNORABLE`), which a renderer may draw as nothing.
 fn hidden(c: char) -> bool {
     let u = c as u32;
-    c.is_control() || u == 0x2028 || u == 0x2029 || FORMAT_CHARS.iter().any(|&(lo, hi)| (lo..=hi).contains(&u))
+    let any = |t: &[(u32, u32)]| t.iter().any(|&(lo, hi)| (lo..=hi).contains(&u));
+    c.is_control() || u == 0x2028 || u == 0x2029 || any(FORMAT_CHARS) || any(DEFAULT_IGNORABLE)
 }
 
 /// Text as a reader can see it: every hidden character (`hidden`) becomes the visible `\u{XXXX}`, so none can move
@@ -53,12 +79,36 @@ fn shown(s: &str) -> String {
 }
 
 fn escape(s: &str, keep: impl Fn(char) -> bool) -> String {
-    s.chars().map(|c| if hidden(c) && !keep(c) { format!("\\u{{{:04X}}}", c as u32) } else { c.to_string() }).collect()
+    s.chars().map(|c| escape_char(c, &keep)).collect()
+}
+
+fn escape_char(c: char, keep: impl Fn(char) -> bool) -> String {
+    if hidden(c) && !keep(c) { format!("\\u{{{:04X}}}", c as u32) } else { c.to_string() }
+}
+
+/// `s` escaped and cut to at most `max` characters, an ellipsis marking a cut. Each character is escaped on its own and
+/// kept or dropped whole, so a cut never falls inside a `\u{XXXX}` and never leaves a half escape that reads as text.
+fn cut_escaped(s: &str, max: usize) -> String {
+    let units: Vec<String> = s.chars().map(|c| escape_char(c, |_| false)).collect();
+    if units.iter().map(|u| u.chars().count()).sum::<usize>() <= max {
+        return units.concat();
+    }
+    let (mut out, mut n) = (String::new(), 0);
+    for u in units {
+        let w = u.chars().count();
+        if n + w > max.saturating_sub(1) {
+            break;
+        }
+        out.push_str(&u);
+        n += w;
+    }
+    out.push('…');
+    out
 }
 
 /// Outside text (a job's title, why, effect or undo, a run id or name, a reason, an error, a URL) as a person reads it:
 /// on a terminal, in an error, in a refusal, in chitin's `--ask`/`--why`/`--effect`/`--undo-how`, on the sign page.
-/// Every hidden character (`hidden`: Cc, Cf, U+2028/2029) is escaped as `\u{XXXX}`. There is no constructor that
+/// Every hidden character (`hidden`: Cc, Cf, U+2028/2029, Default_Ignorable) is escaped as `\u{XXXX}`. There is no constructor that
 /// skips the escape, so a format site that takes a `Shown` cannot be handed raw outside text; escaping is idempotent,
 /// so a `Shown` made from text that already went through one reads the same.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -70,11 +120,17 @@ impl Shown {
         Shown(shown(s))
     }
 
-    /// One line, escaped first, then runs of spaces made one and cut to `max` characters (an ellipsis marks a cut).
-    /// The cut comes after the escape, so it cannot uncover a hidden character.
+    /// One line, runs of visible spaces made one, escaped and cut to `max` characters (an ellipsis marks a cut). Only
+    /// whitespace that is not hidden is joined (a newline or U+2028 is escaped, as before); the cut keeps or drops each
+    /// escape whole (`cut_escaped`), so it cannot uncover a hidden character or leave half an escape.
     pub fn line(s: &str, max: usize) -> Shown {
-        let t = shown(s).split_whitespace().collect::<Vec<_>>().join(" ");
-        Shown(if t.chars().count() <= max { t } else { format!("{}…", t.chars().take(max.saturating_sub(1)).collect::<String>()) })
+        let t = s.split(|c: char| c.is_whitespace() && !hidden(c)).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+        Shown(cut_escaped(&t, max))
+    }
+
+    /// One line, escaped and cut to `max` characters without joining spaces: each escape kept or dropped whole.
+    pub fn cut(s: &str, max: usize) -> Shown {
+        Shown(cut_escaped(s, max))
     }
 
     /// Several lines meant as lines (a whole error chain, a page of output): every hidden character escaped except
@@ -560,6 +616,34 @@ mod tests {
         assert_eq!(Shown::lines("a\u{202E}b\nc\r").as_str(), "a\\u{202E}b\nc\\u{000D}");
         assert_eq!(Shown::new(Shown::new("x\u{2029}").as_str()), Shown::new("x\u{2029}"), "escaping twice reads the same");
         assert_eq!(Shown::line("a  b\u{2028}c", 4).as_str(), "a b…");
+        assert_eq!(Shown::line("a \u{3000} b\nc", 20).as_str(), "a b\\u{000A}c", "visible spaces join; a newline is escaped");
+    }
+
+    /// A cut never falls inside an escape (Consolidator's re-check of a8c0918, approval.rs:201): with the 120th
+    /// character inside a `\u{202E}`, the escape is dropped whole and the line still ends in a visible mark.
+    #[test]
+    fn a_cut_keeps_or_drops_each_escape_whole() {
+        let s = format!("{}\u{202E}tail", "x".repeat(116));
+        let t = Shown::cut(&s, 120).into_string();
+        assert_eq!(t, format!("{}…", "x".repeat(116)), "{t:?}");
+        let l = Shown::line(&s, 120).into_string();
+        assert_eq!(l, t, "{l:?}");
+        assert_eq!(Shown::cut("ab\u{202E}", 20).as_str(), "ab\\u{202E}", "no cut when it fits");
+        let ok = format!("{}\u{202E}", "x".repeat(111));
+        assert_eq!(Shown::cut(&ok, 120).as_str(), format!("{}\\u{{202E}}", "x".repeat(111)), "an escape that fits is whole");
+        // the same title in the text Bobby signs (`approval::one_line`, approval.rs:201)
+        let mut j = job("0123456789ab", "t", None, false);
+        j.title = s.clone();
+        let signed = crate::approval::intent_text_with(&j, crate::model::Mode::Apply, None);
+        assert!(signed.ends_with(&format!("\npraxis: {}…", "x".repeat(116))), "{signed:?}");
+    }
+
+    /// Hidden is wider than Cc and Cf (Consolidator's re-check of a8c0918): every Default_Ignorable_Code_Point, such as
+    /// the Hangul filler U+3164 and the combining grapheme joiner U+034F, is escaped too.
+    #[test]
+    fn default_ignorable_chars_are_escaped_too() {
+        assert_eq!(Shown::new("a\u{3164}b\u{034F}c\u{115F}d\u{FE0F}e\u{E0100}f\u{FFA0}g").as_str(), "a\\u{3164}b\\u{034F}c\\u{115F}d\\u{FE0F}e\\u{E0100}f\\u{FFA0}g");
+        assert_eq!(Shown::new("plain ünïcode 🦉").as_str(), "plain ünïcode 🦉");
         assert_eq!(Shown::from("plain").to_string(), "plain");
     }
 
