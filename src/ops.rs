@@ -2100,7 +2100,7 @@ mod tests {
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap_err().to_string();
         assert!(e.contains("declares no dry mode"), "{e}");
         let want = format!(
-            "job {id} declares no dry mode (queue --dry-mode), so a dry run would not be safe and its script was not run. Read it (praxis show {id}), then apply with: praxis run {} --apply --input 'WHO=it'\\''s me'",
+            "job {id} declares no dry mode (queue --dry-mode), so a dry run would not be safe and its script was not run. Read it (praxis show {id}), then apply with: praxis run {} --apply --input $'WHO=it\\'s me'",
             job.name,
             id = job.id
         );
