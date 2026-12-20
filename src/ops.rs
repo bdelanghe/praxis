@@ -568,13 +568,13 @@ fn follow_legacy(key: &str, runs_dir: &std::path::Path, out: &mut dyn FnMut(&str
         let rows = crate::live::legacy_rows(runs_dir)?;
         Ok(rows.iter().find(|r| r.id == key).or_else(|| rows.iter().find(|r| r.name == key)).cloned())
     };
-    let row = find().ok_or_else(|| anyhow!("no run has the id or name \"{}\"; see praxis runs", Shown::line(key, 80)))?;
+    let row = find()?.ok_or_else(|| anyhow!("no run has the id or name \"{}\"; see praxis runs", Shown::line(key, 80)))?;
     if row.log.is_empty() {
         out("this run has no log file (start-run.sh did not record one); praxis log shows nothing for it");
     }
     let (mut at, mut partial) = (0u64, String::new());
     loop {
-        let row = find().ok_or_else(|| anyhow!("run \"{}\"'s record is gone", Shown::line(key, 80)))?;
+        let row = find()?.ok_or_else(|| anyhow!("run \"{}\"'s record is gone", Shown::line(key, 80)))?;
         let ended = row.state != crate::model::RunState::Running;
         if !row.log.is_empty() {
             // A log not written yet is waited for; a log that is there and cannot be read ends the follow with why,
