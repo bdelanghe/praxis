@@ -318,8 +318,11 @@ fn read_line_capped(r: &mut impl BufRead, cap: usize) -> Option<(Vec<u8>, bool)>
     }
 }
 
+/// One NDJSON log line, through the one JSON writer (`out::json_bytes`): a hidden character in the job's output is a
+/// `\uXXXX` escape in the log's bytes (a `tail` of the log on a terminal cannot be reordered by it) and the same character
+/// once parsed, so `praxis log` and `follow` read back exactly what the job wrote.
 fn log_line(stream: &str, text: &str) -> Vec<u8> {
-    let mut l = serde_json::to_vec(&serde_json::json!({ "stream": stream, "line": text })).expect("json");
+    let mut l = crate::out::json_bytes(&serde_json::json!({ "stream": stream, "line": text })).expect("json");
     l.push(b'\n');
     l
 }

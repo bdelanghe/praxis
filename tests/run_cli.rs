@@ -74,6 +74,20 @@ fn sign_apply(home: &Path, id: &str, digest: &str) {
     fs::write(home.join("chitin-jobs/aabbccddeeff.json"), approval.to_string()).unwrap();
 }
 
+/// Every error praxis prints is one line: a newline, U+2028 or a bidi char inside it (here, from the command line) is
+/// escaped at the printer, so outside text in an error cannot forge a second line or reorder it.
+#[test]
+fn an_error_is_one_escaped_line_whatever_text_it_carries() {
+    let t = tempfile::tempdir().unwrap();
+    let o = praxis(t.path(), &["no-such\npraxis: forged\u{2028}x\u{202E}y"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    let line = err.lines().find(|l| l.starts_with("praxis: ")).expect("the error line");
+    assert_eq!(line, "praxis: unknown command no-such\\u{000A}praxis: forged\\u{2028}x\\u{202E}y", "{err}");
+    assert_eq!(err.lines().filter(|l| l.starts_with("praxis: ")).count(), 1, "{err}");
+    assert!(!err.chars().any(|c| c == '\u{2028}' || c == '\u{202E}'), "{err:?}");
+}
+
 #[test]
 fn run_is_dry_by_default_and_its_last_line_applies_it() {
     let t = tempfile::tempdir().unwrap();
@@ -233,7 +247,11 @@ fn a_dry_run_of_a_job_without_a_dry_mode_runs_nothing_and_still_prints_the_apply
     assert!(!dry.status.success(), "{}", text(&dry));
     let err = String::from_utf8_lossy(&dry.stderr).to_string();
     assert!(err.contains("declares no dry mode"), "{err}");
-    assert_eq!(err.trim_end().lines().last(), Some("praxis run tidy/plain --apply"), "{err}");
+    // One error line, which ends with the apply command (every printed error is one line: main.rs:455).
+    let lines: Vec<&str> = err.lines().filter(|l| l.starts_with("praxis: ")).collect();
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(lines[0].starts_with(&format!("praxis: job {id} declares no dry mode (queue --dry-mode)")), "{err}");
+    assert!(lines[0].ends_with(", then apply with: praxis run tidy/plain --apply"), "{err}");
     assert!(!marker.exists(), "the script ran on a dry run");
     assert_eq!(state(t.path(), &id), "waiting");
 }
@@ -308,6 +326,26 @@ fn follow_prints_a_runs_log_as_it_grows_and_ends_with_its_line() {
     let again = praxis(t.path(), &["follow", "tidy/follow"]);
     let again = String::from_utf8_lossy(&again.stdout).to_string();
     assert!(again.lines().any(|l| l == "two") && again.lines().last() == Some(*last), "{again}");
+}
+
+#[test]
+fn follow_refuses_a_log_that_is_there_and_cannot_be_read() {
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    queue_signed(t.path(), "tidy/unreadable", "echo one\n", &[]);
+    let started = praxis(t.path(), &["run", "tidy/unreadable", "--apply", "--no-report"]);
+    assert!(started.status.success(), "{}", text(&started));
+    let rid = String::from_utf8_lossy(&started.stdout).split("run ").nth(1).unwrap().split(',').next().unwrap().to_string();
+    assert!(praxis(t.path(), &["follow", &rid]).status.success(), "the run ends and its log reads first");
+    let json = praxis(t.path(), &["runs", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let log = std::path::PathBuf::from(v[0]["log"].as_str().filter(|l| !l.is_empty()).unwrap_or_else(|| panic!("{v}")));
+    // The log is still there but cannot be read (a symlink to itself: ELOOP, not NotFound).
+    std::fs::remove_file(&log).unwrap();
+    std::os::unix::fs::symlink(&log, &log).unwrap();
+    let followed = praxis(t.path(), &["follow", &rid]);
+    let all = text(&followed);
+    assert!(!followed.status.success() && all.contains("could not be read") && !all.lines().any(|l| l == "one"), "{all}");
 }
 
 #[test]
@@ -458,7 +496,9 @@ fn start_script_is_start_run_dry_by_default_signed_and_started_detached_under_it
     let err = String::from_utf8_lossy(&dry.stderr).to_string();
     assert!(!dry.status.success(), "a job without a dry mode is not run dry: {}", text(&dry));
     assert!(err.contains("queued job ") && err.contains(" for land/thing") && err.contains("asked for over chitin"), "{err}");
-    assert_eq!(err.trim_end().lines().last(), Some("praxis run land/thing --apply"), "{err}");
+    // Every printed error is one line (main.rs:455), so the apply line ends the last line rather than being it.
+    let last = err.trim_end().lines().last().unwrap_or_default();
+    assert!(last.starts_with("praxis: ") && last.ends_with(", then apply with: praxis run land/thing --apply"), "{err}");
     assert!(!marker.exists(), "a dry start ran the script");
     assert!(fs::read_to_string(&asked).unwrap().contains("praxis-job: "), "the signature was asked for");
     let shown: serde_json::Value = serde_json::from_slice(&praxis(t.path(), &["show", "land/thing", "--json"]).stdout).unwrap();
@@ -550,7 +590,7 @@ fn starting_a_running_name_again_is_refused_with_the_live_runs_status_line() {
     while !fs::read_to_string(&log).unwrap_or_default().contains("step one") && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let now = format!("\n  now: land/busy: running, apply, on unannounced (session), run {rid}; last line: step one: waiting on CI");
+    let now = format!("; now: land/busy: running, apply, on unannounced (session), run {rid}; last line: step one: waiting on CI");
 
     // The same start again (Bobby re-ran his --apply line): refused, and the refusal says where the run is.
     let again = praxis(t.path(), &["start-script", &s, "--apply", "--no-report"]);
@@ -561,4 +601,57 @@ fn starting_a_running_name_again_is_refused_with_the_live_runs_status_line() {
     let err = String::from_utf8_lossy(&gate.stderr).to_string();
     assert!(!gate.status.success() && err.contains(&format!("job {id} is already running")) && err.contains(&now), "{err}");
     assert_eq!(wait_for_end(t.path(), &id), "done");
+}
+
+/// `praxis show`, the real binary (Codex on 1b7c899, main.rs:1046, class 7: the old test never ran `show`). A signed job
+/// reads signed, not started; every start verb it prints is the one that starts it; nothing says it waits for its sign.
+/// A dry sign on a job with no dry mode reads as not holding and names no run; once applied, the sign reads used.
+#[test]
+fn show_prints_a_signed_job_as_signed_not_started_naming_the_start_that_takes_it() {
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    let id = queue_signed(t.path(), "show/signed", "echo shown\n", &[]);
+    let id = id.as_str();
+    let json = |args: &[&str]| -> serde_json::Value {
+        let o = praxis(t.path(), args);
+        assert!(o.status.success(), "{}", text(&o));
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+    let shown = praxis(t.path(), &["show", id]);
+    assert!(shown.status.success(), "{}", text(&shown));
+    let out = String::from_utf8_lossy(&shown.stdout).to_string();
+    let apply = format!("`praxis run {id} --apply`");
+    let sign_line = out.lines().find(|l| l.starts_with("sign: signed at")).unwrap_or_else(|| panic!("no sign line: {out}"));
+    assert!(sign_line.contains("not started") && sign_line.contains(&apply), "{sign_line}");
+    assert!(out.lines().any(|l| l.contains("starts") && l.contains(&apply)), "the review's starts row names the same start: {out}");
+    assert!(!out.contains("praxis resume") && !out.contains("serve-starts") && !out.contains(&format!("`praxis run {id}` (dry)")), "no other start is named: {out}");
+    for l in out.lines() {
+        let low = l.to_lowercase();
+        assert!(!low.contains("waiting for") && !low.contains("waits for") && !low.contains("awaiting") && !l.starts_with("sign: http"), "{l}");
+    }
+    assert_eq!(json(&["show", id, "--json"])["sign_state"], "signed-not-started");
+
+    // A dry sign on a job with no dry mode: `praxis run` refuses it, so show says it does not hold and names no run.
+    let dry_id = {
+        let file = t.path().join("dry.sh");
+        fs::write(&file, "echo dry\n").unwrap();
+        let q = json(&["queue", "--json", "--name", "show/dry", "--title", "t", "--why", "because", "--asker", "seat-a", "--kind", "legacy-script", "--boundary", "session", "--reason", "test", "--effect", "prints", "--undo", "nothing to undo", "--no-chitin", file.to_str().unwrap()]);
+        let id = q["id"].as_str().unwrap().to_string();
+        let sign = serde_json::json!({ "id": "bbccddeeff00", "as": "bobby", "to": "seat-a", "text": format!("praxis-job: {id}\npraxis-digest: sha256:{}\npraxis-mode: dry\npraxis-start: uid {}\n", q["digest"].as_str().unwrap(), praxis::approval::own_uid()), "signed": { "at": praxis::clock::iso(praxis::clock::now_secs()), "verifier": "webauthn" }, "delivery": { "outcome": "written" }, "closed": null });
+        fs::write(t.path().join("chitin-jobs/bbccddeeff00.json"), sign.to_string()).unwrap();
+        id
+    };
+    let dry_id = dry_id.as_str();
+    let dry = json(&["show", dry_id, "--json"]);
+    assert_eq!(dry["sign_state"], "does-not-hold", "{dry}");
+    let line = dry["sign_line"].as_str().unwrap();
+    assert!(line.contains("declares no dry mode") && !line.contains("praxis run"), "{line}");
+    let ran = praxis(t.path(), &["run", dry_id, "--no-report"]);
+    assert!(!ran.status.success() && text(&ran).contains("declares no dry mode"), "{}", text(&ran));
+
+    // Applied: the sign reads used.
+    let applied = praxis(t.path(), &["run", id, "--apply", "--no-report"]);
+    assert!(applied.status.success(), "{}", text(&applied));
+    assert_eq!(wait_for_end(t.path(), &id), "done");
+    assert_eq!(json(&["show", id, "--json"])["sign_state"], "used");
 }

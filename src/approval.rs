@@ -49,7 +49,7 @@ impl StartRule {
     pub fn line(&self) -> String {
         match self {
             StartRule::Uid { uid, terminal } => format!("uid {uid}{}", if *terminal { " at a terminal" } else { "" }),
-            StartRule::Serve { node, uid } => format!("{SERVE_STARTS} on {node} as uid {uid}"),
+            StartRule::Serve { node, uid } => format!("{SERVE_STARTS} on {} as uid {uid}", crate::chitin::Shown::new(node)),
         }
     }
     pub fn parse(s: &str) -> Option<StartRule> {
@@ -90,7 +90,7 @@ pub fn batch_sign_url(base: &str, b: &Batch) -> Result<String, String> {
 }
 
 fn sign_link(base: &str, query: &str) -> Result<String, String> {
-    let bad = |why: &str| Err(format!("{SIGN_URL_BASE_ENV} {base:?} {why}"));
+    let bad = |why: &str| Err(format!("{SIGN_URL_BASE_ENV} {:?} {why}", crate::chitin::Shown::new(base).as_str()));
     let Some(rest) = base.strip_prefix("https://") else { return bad("is not an https address") };
     let host = rest.split(&['/', '?'][..]).next().unwrap_or("");
     if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')) {
@@ -178,9 +178,10 @@ pub fn intent_text_for(job: &Job, mode: Mode) -> String {
 }
 
 pub fn intent_text_with(job: &Job, mode: Mode, sign_url: Option<&str>) -> String {
-    let name = if job.name.is_empty() { String::new() } else { format!("\npraxis-name: {}", job.name) };
-    // Not cut to a length like the title: a cut link is a broken one. A control character still cannot add a line.
-    let sign = sign_url.map(|u| format!("\npraxis-sign: {}", u.chars().filter(|c| !c.is_control()).collect::<String>())).unwrap_or_default();
+    let name = if job.name.is_empty() { String::new() } else { format!("\npraxis-name: {}", crate::chitin::Shown::new(&job.name)) };
+    // Not cut to a length like the title: a cut link is a broken one. Every hidden char (`chitin::hidden`) shows as
+    // `\u{XXXX}`, the same escape the reports use (`chitin::shown`), so none can add a line or reorder what Bobby reads.
+    let sign = sign_url.map(|u| format!("\npraxis-sign: {}", crate::chitin::Shown::new(u))).unwrap_or_default();
     let start = StartRule::for_job(job).line();
     format!("praxis-job: {}\npraxis-digest: sha256:{}\npraxis-mode: {}\npraxis-boundary: {}\npraxis-start: {start}{name}{sign}\npraxis: {}", job.id, job.digest(), mode.as_str(), job.manifest.boundary.as_str(), one_line(&job.title))
 }
@@ -195,8 +196,11 @@ pub fn mode_ok(intent: &Intent, want: Mode) -> Result<(), Refusal> {
     }
 }
 
+/// A title as Bobby reads it in the signed text: every hidden char (`chitin::hidden`) shows as `\u{XXXX}`, the same
+/// escape the reports use, so none can add a line or reorder the line; cut to 120 chars with each escape kept or
+/// dropped whole (`Shown::cut`), so a cut never leaves half an escape.
 fn one_line(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(120).collect()
+    crate::chitin::Shown::cut(s, 120).into_string()
 }
 
 /// The only title whose approval runs a job: praxis queues every intent as this title (src/chitin.rs).
@@ -211,7 +215,7 @@ pub const SEAT_VERIFIER: &str = "chitin-seat-key";
 
 /// Is `intent` signed by someone who may approve this job? `seats`: the job's class's named seats, when its
 /// class says `approver: {"seats": [...]}`; None for a bobby-class job (no class, or `approver: "bobby"`) and
-/// for every caller that has not been taught about classes (`verify`, `pick`, `foreground_start_ticket`, unchanged).
+/// for every caller that has not been taught about classes (`verify`, unchanged).
 fn signer_ok(intent: &Intent, seats: Option<&[String]>) -> bool {
     if intent.signer == APPROVER {
         return VERIFIERS.contains(&intent.verifier.as_str());
@@ -261,16 +265,16 @@ impl Batch {
             }
         }
         if safe.is_empty() {
-            let named = left_out.iter().map(|(j, w)| format!("{} {}: {}", j.id, j.name, reasons(w))).collect::<Vec<_>>().join(" | ");
+            let named = left_out.iter().map(|(j, w)| format!("{} {}: {}", j.id, crate::chitin::Shown::new(&j.name), crate::chitin::Shown::new(&reasons(w)))).collect::<Vec<_>>().join(" | ");
             return Err(format!("nothing to batch: each job widens what it may do, and a widening is signed alone; queue it alone (praxis queue, without --no-chitin) [{named}]"));
         }
         let asker = safe[0].asker.clone();
         if let Some(o) = safe.iter().find(|j| j.asker != asker) {
-            return Err(format!("a batch is asked for by one seat: {} is from {asker}, {} is from {}", safe[0].id, o.id, o.asker));
+            return Err(format!("a batch is asked for by one seat: {} is from {}, {} is from {}", safe[0].id, crate::chitin::Shown::new(&asker), o.id, crate::chitin::Shown::new(&o.asker)));
         }
         let start = StartRule::for_job(&safe[0]);
         if let Some(o) = safe.iter().find(|j| StartRule::for_job(j) != start) {
-            return Err(format!("a batch is started one way: {} starts by {}, {} by {}", safe[0].id, start.line(), o.id, StartRule::for_job(o).line()));
+            return Err(format!("a batch is started one way: {} starts by {}, {} by {}", safe[0].id, crate::chitin::Shown::new(&start.line()), o.id, crate::chitin::Shown::new(&StartRule::for_job(o).line())));
         }
         let digest = crate::digest::sha256_hex(batch_lines(&safe).as_bytes());
         Ok(Batch { id: digest[..12].to_string(), digest, asker, start, jobs: safe, left_out })
@@ -278,7 +282,7 @@ impl Batch {
 }
 
 fn batch_lines(jobs: &[Job]) -> String {
-    jobs.iter().map(|j| format!("{BATCH_JOB}{} sha256:{} {}", j.id, j.digest(), j.name)).collect::<Vec<_>>().join("\n")
+    jobs.iter().map(|j| format!("{BATCH_JOB}{} sha256:{} {}", j.id, j.digest(), crate::chitin::Shown::new(&j.name))).collect::<Vec<_>>().join("\n")
 }
 
 /// The text of a batch intent: what Bobby reads on the sign page. One line per job (id, digest, name), the start
@@ -289,7 +293,7 @@ pub fn batch_text(b: &Batch) -> String {
 }
 
 pub fn batch_text_with(b: &Batch, sign_url: Option<&str>) -> String {
-    let flat = |s: &str| s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>();
+    let flat = |s: &str| crate::chitin::Shown::new(s);
     // praxis-batch-id and praxis-batch-digest are what the sign page matches a `?batch=<id>&digest=sha256:<hex>` link
     // against (chitin#211), as it matches praxis-job and praxis-digest for one job's link.
     // A batch is asked for to start its jobs, so it is signed for apply, which covers a dry run of each too
@@ -313,7 +317,7 @@ pub fn batch_text_with(b: &Batch, sign_url: Option<&str>) -> String {
         t.push_str(&format!("\npraxis-sign: {}", flat(u)));
     }
     let titles = b.jobs.iter().map(|j| j.title.as_str()).collect::<Vec<_>>().join("; ");
-    t.push_str(&format!("\npraxis: {} jobs from {}: {}", b.jobs.len(), b.asker, one_line(&titles)));
+    t.push_str(&format!("\npraxis: {} jobs from {}: {}", b.jobs.len(), flat(&b.asker), one_line(&titles)));
     t
 }
 
@@ -406,11 +410,32 @@ pub enum Refusal {
     /// A batch signature names a job that widens; a widening is signed alone.
     Widening { reasons: String },
     /// A detached run's start ticket does not hold (`starter_for_detached_run`).
-    Ticket(String),
+    Ticket(crate::chitin::Shown),
+    /// A use the record cannot place: written under a class record, before uses named their sign, so it may have been
+    /// this one (`ops::sign_use`). Refused, never taken as unused.
+    UseUnknown,
+    /// The verb this sign names never starts this job (`verb_takes`): the reason, in that entry point's words.
+    NoSuchStart(String),
+    /// The job's own state refuses every start now (`ops::job_startable`: retired, done, running, its sitting retired,
+    /// or an earlier step open): the reason, in the run gate's words. Show reads it so it names no start the gate refuses.
+    JobState(String),
+    /// A record the decision needs (the signed intents, the used-sign ledger) could not be read. A read error is never
+    /// read as "nothing signed" or "not used": the start is refused and says which record and why.
+    Unreadable(String),
 }
 
 impl fmt::Display for Refusal {
+    /// The whole text is escaped on the way out (`chitin::Shown`), so no field (signer, verifier, signed text, names,
+    /// reasons, a ticket's cause) can reach a person with a hidden char intact.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut raw = String::new();
+        self.write_raw(&mut raw)?;
+        f.write_str(crate::chitin::Shown::new(&raw).as_str())
+    }
+}
+
+impl Refusal {
+    fn write_raw(&self, f: &mut impl fmt::Write) -> fmt::Result {
         match self {
             Refusal::NoApproval => write!(f, "NOT-APPROVED: nothing signed for this job; approve it first"),
             Refusal::WrongJob => write!(f, "BIND-JOB: the signed text names a different job"),
@@ -421,11 +446,15 @@ impl fmt::Display for Refusal {
             Refusal::Replay => write!(f, "REPLAY: this approval was already used"),
             Refusal::Closed => write!(f, "CLOSED: the approval was closed"),
             Refusal::WrongMode { signed, want } => write!(f, "MODE: the signature covers {signed}, and this is {} run; sign it for apply", if *want == Mode::Apply { "an apply" } else { "a dry" }),
-            Refusal::NotThePerson { signer, verifier } => write!(f, "NOT-THE-PERSON: signed as {signer:?} by {verifier:?}; only {APPROVER} signing with {} counts", VERIFIERS.join(" or ")),
+            Refusal::NotThePerson { signer, verifier } => write!(f, "NOT-THE-PERSON: signed as \"{signer}\" by \"{verifier}\"; only {APPROVER} signing with {} counts", VERIFIERS.join(" or ")),
             Refusal::Unbound => write!(f, "START: the signed text does not say who may start the run (no praxis-start line); queue it again and sign the new text"),
             Refusal::WrongStarter { named, got } => write!(f, "START: the approval is for a start by {named}; this start is {got}, so it is not used"),
             Refusal::Widening { reasons } => write!(f, "WIDENING: this job widens what it may do ({reasons}); a batch signature never covers it, it is signed alone"),
             Refusal::Ticket(why) => write!(f, "START: {why}; a detached run starts only on the ticket its foreground start, at a terminal, issued"),
+            Refusal::UseUnknown => write!(f, "USE-UNKNOWN: the record cannot tell whether this sign was used (the used-sign ledger could not be read for it, or a use recorded under this signer's class does not name which sign it took); it is not taken as unused, so it starts nothing; sign again"),
+            Refusal::NoSuchStart(why) => write!(f, "START: {why}"),
+            Refusal::JobState(why) => write!(f, "STATE: {why}; no start is named while it is so"),
+            Refusal::Unreadable(why) => write!(f, "UNREADABLE: {why}; nothing was used or started"),
         }
     }
 }
@@ -492,14 +521,32 @@ pub fn verify_start(intent: &Intent, starter: &Starter) -> Result<(), Refusal> {
 }
 
 /// Reads chitin's signed intents (`$STATE/chitin/jobs/<id>.json`, src/pending.ts `JobRecord`) that name this job,
-/// newest first. A file that does not parse is skipped, never trusted.
-pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
-    let Ok(rd) = std::fs::read_dir(chitin_jobs_dir) else { return vec![] };
-    let mut v: Vec<Intent> = rd
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".json") && e.file_type().map_or(false, |t| t.is_file()))
-        .filter_map(|e| {
-            let j: Value = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
+/// newest first. A file that does not parse is skipped, never trusted. No intents folder yet reads as nothing signed;
+/// any other error reading the folder, an entry or a file is a refusal (`Refusal::Unreadable`), never "nothing signed",
+/// so a signing record that could not be read is never reported as absent.
+pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Result<Vec<Intent>, Refusal> {
+    let unreadable = |what: String, e: std::io::Error| Refusal::Unreadable(format!("chitin's signed intents ({what}) could not be read: {e}"));
+    let rd = match std::fs::read_dir(chitin_jobs_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(unreadable(chitin_jobs_dir.display().to_string(), e)),
+    };
+    let mut files = vec![];
+    for e in rd {
+        let e = e.map_err(|err| unreadable(chitin_jobs_dir.display().to_string(), err))?;
+        if !e.file_name().to_string_lossy().ends_with(".json") {
+            continue;
+        }
+        let t = e.file_type().map_err(|err| unreadable(e.path().display().to_string(), err))?;
+        if t.is_file() {
+            let bytes = std::fs::read(e.path()).map_err(|err| unreadable(e.path().display().to_string(), err))?;
+            files.push(bytes);
+        }
+    }
+    let mut v: Vec<Intent> = files
+        .into_iter()
+        .filter_map(|bytes| {
+            let j: Value = serde_json::from_slice(&bytes).ok()?;
             let text = j.get("text")?.as_str()?.to_string();
             names_job(&text, job_id).then_some(())?;
             let signed = j.get("signed")?;
@@ -514,41 +561,286 @@ pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
         })
         .collect();
     v.sort_by(|a, b| b.signed_at.cmp(&a.signed_at).then(a.id.cmp(&b.id)));
-    v
+    Ok(v)
 }
 
-/// The approval a run would use, without using it up, as a bobby-class job. `pick_as(..., None)` at its own
-/// name and signature, so its existing call sites need no change.
-pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
-    pick_as(job, intents, journal, starter, now, mode, None)
+/// Where a job's sign stands, read from chitin's signed intents and praxis's own single-use ledger. A sign says
+/// "may run"; it starts nothing. This is what `praxis show` says after a sign (PRAXIS-GAPS gap 1), so a signed job
+/// never reads as one still waiting for its sign.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SignState {
+    /// No signed intent names this job.
+    Unsigned,
+    /// Signed, still inside its window, and no run has used it. `verb` is the start the sign names, as a real entry point
+    /// takes it, and the gate admitted that start (a sign a real start would refuse is `DoesNotHold`, never this).
+    /// `start` is the signed start line, for who starts it.
+    /// `seen`: dry runs on it, which never use a sign up.
+    SignedNotStarted { intent: String, signed_at: u64, until: u64, verb: Verb, start: StartRule, seen: Seen },
+    /// A start took this sign (the ledger or a use fact has it). `seen` says whether a start Activity is recorded for
+    /// it: only then does the line say a run started on it.
+    Used { intent: String, signed_at: u64, seen: Seen },
+    /// Signed, never taken by a start, and its window closed. `seen`: dry runs on it, if any.
+    Lapsed { intent: String, signed_at: u64, until: u64, seen: Seen },
+    /// Signed, but it can never start this job: the reason is the run's own refusal.
+    DoesNotHold { intent: String, signed_at: u64, why: String },
 }
 
-/// As `pick`, but a signer in `seats` counts too (see `verify_as`). Err is the newest intent's refusal.
-pub fn pick_as(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode, seats: Option<&[String]>) -> Result<Intent, Refusal> {
-    let mut first_err = None;
-    for i in intents {
-        match verify_as(job, i, now, journal.is_consumed(&i.use_key(&job.id)), seats).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
-            Ok(()) => return Ok(i.clone()),
-            Err(e) => {
-                first_err.get_or_insert(e);
-            }
+/// What the record holds of a sign's Activities (`ops::sign_seen`), for show's wording only; the gate reads `Use`.
+/// A sign is said to be used by a run only with a recorded start Activity (`started`).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Seen {
+    /// A start Activity recorded on this sign: what it was ("run <id> started on it", or a hands step's resume) and when.
+    pub started: Option<(String, String)>,
+    /// When a start took this sign, from the use fact that names it; None when no fact names it (this node's ledger
+    /// alone has it, or nothing does).
+    pub taken_at: Option<String>,
+    /// Dry runs recorded on this sign. A dry run never uses a sign up, and it is not a start of the apply.
+    pub dry_runs: usize,
+}
+
+/// Whether a run used a sign, as the record can tell (`ops::sign_use`): never, yes, or the record cannot say (a use
+/// written before uses named their sign, by a class record that more than one sign could be).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Use {
+    Unused,
+    Used,
+    Unknown,
+}
+
+impl Use {
+    /// This node's own single-use ledger, which names the sign it used.
+    pub fn of_ledger(consumed: bool) -> Use {
+        if consumed {
+            Use::Used
+        } else {
+            Use::Unused
         }
     }
-    Err(first_err.unwrap_or(Refusal::NoApproval))
 }
 
-/// Picks the approval a run will use and consumes it. Err is the newest intent's refusal, so the message
-/// says why the most recent signing did not work.
-pub fn authorize(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
+/// The verbs that start a job, as the real entry points take them. Each puts the gate a fixed mode and start:
+/// - `RunDry`: `praxis run <id>`, in the foreground (`ops::check`, then `ops::run_job`);
+/// - `RunApply`: `praxis run <id> --apply`, checked and ticketed at the terminal, then detached (`ops::check_start`,
+///   `ops::detached_start_ticket`, `praxis __run`);
+/// - `Resume`: `praxis resume <id>`, after Bobby's hands step (`ops::resume`);
+/// - `Serve(node)`: the `praxis serve-starts` pass on that node (`ops::serve_starts`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Verb {
+    RunDry,
+    RunApply,
+    Resume,
+    Serve(String),
+}
+
+impl Verb {
+    /// The verb a real start is: a hands step's start is a resume; a serve pass's is that node's serve; else a run.
+    pub fn of_start(resume: bool, starter: &Starter, mode: Mode) -> Verb {
+        match (resume, &starter.serve, mode) {
+            (true, _, _) => Verb::Resume,
+            (false, Some(n), _) => Verb::Serve(n.clone()),
+            (false, None, Mode::Apply) => Verb::RunApply,
+            (false, None, Mode::Dry) => Verb::RunDry,
+        }
+    }
+    /// The verb that starts `job` for real, as `praxis queue` signs it: its resume, its serve node, or a run with apply.
+    pub fn for_job(job: &Job) -> Verb {
+        match (&job.hands, &job.manifest.start_on_sign) {
+            (Some(_), _) => Verb::Resume,
+            (None, Some(n)) => Verb::Serve(n.clone()),
+            (None, None) => Verb::RunApply,
+        }
+    }
+    /// Only `praxis run` without `--apply` is dry; every other verb applies.
+    pub fn mode(&self) -> Mode {
+        if *self == Verb::RunDry {
+            Mode::Dry
+        } else {
+            Mode::Apply
+        }
+    }
+    /// The command, as a person reads it.
+    pub fn command(&self, job_id: &str) -> String {
+        match self {
+            Verb::RunDry => format!("`praxis run {job_id}` (dry)"),
+            Verb::RunApply => format!("`praxis run {job_id} --apply`"),
+            Verb::Resume => format!("`praxis resume {job_id}`"),
+            Verb::Serve(n) => format!("`praxis serve-starts` on {}", crate::chitin::Shown::new(n)),
+        }
+    }
+}
+
+/// Can this verb start this job at all, before any sign is read? The rule each entry point applies: a hands step is
+/// only resumed and a script only run; a dry run needs the job's dry mode; the serve pass on a node starts only a job
+/// queued to start on that node (`ops::serve_starts` looks at no other). Err says why, in the entry point's words.
+pub fn verb_takes(job: &Job, verb: &Verb) -> Result<(), String> {
+    match (verb, &job.hands) {
+        (Verb::Resume, None) => Err(format!("job {} has a script: use run, not resume", job.id)),
+        (Verb::RunDry | Verb::RunApply | Verb::Serve(_), Some(_)) => Err(format!("job {} is a hands step: use resume, not run", job.id)),
+        (Verb::RunDry, None) if !job.manifest.dry_mode => Err(format!("job {} declares no dry mode (queue --dry-mode), so a dry run would not be safe and its script was not run", job.id)),
+        (Verb::Serve(n), None) if job.manifest.start_on_sign.as_deref() != Some(n.as_str()) => Err(match &job.manifest.start_on_sign {
+            Some(m) => format!("the serve-starts pass on {} never starts job {}: it was queued to start on {}", crate::chitin::Shown::new(n), job.id, crate::chitin::Shown::new(m)),
+            None => format!("the serve-starts pass on {} never starts job {}: it was not queued to start on a sign (queue --start-on-sign)", crate::chitin::Shown::new(n), job.id),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// One start of a job on one sign, as `ops::start_plan` decides it: the verb and start put to the gate, what the record
+/// says of the sign's use, and the gate's answer. The run gate (`ops::gate`) and `praxis show` (`sign_state`) both
+/// read this one result, so show says "signed, not started" only for a start a real entry point admits.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Plan {
+    pub verb: Verb,
+    pub starter: Starter,
+    pub used: Use,
+    pub admitted: Result<(), Refusal>,
+}
+
+/// The decision `ops::start_plan` makes, given what it read from the record: may `verb`, started by `starter`, start
+/// `job` on `intent` now? First whether the verb ever starts the job (`verb_takes`), then the gate (`admit`) in the
+/// verb's mode. `class_seats` is the job's class's approver seats; `praxis run --apply` counts none: that is how its
+/// start behaves today, kept so show and the start agree; letting a class seat's sign start it is its own change.
+pub fn plan(job: &Job, intent: &Intent, verb: &Verb, starter: &Starter, used: Use, class_seats: Option<&[String]>, now: u64) -> Plan {
+    let seats = if *verb == Verb::RunApply { None } else { class_seats };
+    let admitted = verb_takes(job, verb).map_err(Refusal::NoSuchStart).and_then(|()| admit(job, intent, now, used, seats, verb.mode(), starter));
+    Plan { verb: verb.clone(), starter: starter.clone(), used, admitted }
+}
+
+/// The sign state of `job` at `now`: a usable sign first, else the newest one's. `plan` is `ops::start_plan` for the
+/// start each sign names (`named_start`): the same decision the run gate makes for that start. `seen` is what the
+/// record holds of each sign's Activities (`ops::sign_seen`), for the wording.
+pub fn sign_state(intents: &[Intent], plan: &dyn Fn(&Intent) -> Plan, seen: &dyn Fn(&Intent) -> Seen) -> SignState {
+    let of = |i: &Intent| {
+        let p = plan(i);
+        let seen = seen(i);
+        let until = i.signed_at + TTL_SECS;
+        match p.admitted {
+            // Admitted, so the gate read the start line: the parse cannot fail.
+            Ok(()) => match field(&i.text, "praxis-start").and_then(StartRule::parse) {
+                Some(start) => SignState::SignedNotStarted { intent: i.id.clone(), signed_at: i.signed_at, until, verb: p.verb, start, seen },
+                None => SignState::DoesNotHold { intent: i.id.clone(), signed_at: i.signed_at, why: Refusal::Unbound.to_string() },
+            },
+            Err(Refusal::Replay) => SignState::Used { intent: i.id.clone(), signed_at: i.signed_at, seen },
+            Err(Refusal::Expired { .. }) if p.used == Use::Used => SignState::Used { intent: i.id.clone(), signed_at: i.signed_at, seen },
+            Err(Refusal::Expired { .. }) if p.used == Use::Unknown => SignState::DoesNotHold { intent: i.id.clone(), signed_at: i.signed_at, why: Refusal::UseUnknown.to_string() },
+            Err(Refusal::Expired { .. }) => SignState::Lapsed { intent: i.id.clone(), signed_at: i.signed_at, until, seen },
+            Err(e) => SignState::DoesNotHold { intent: i.id.clone(), signed_at: i.signed_at, why: e.to_string() },
+        }
+    };
+    let states: Vec<SignState> = intents.iter().map(of).collect();
+    states.iter().find(|s| matches!(s, SignState::SignedNotStarted { .. })).or(states.first()).cloned().unwrap_or(SignState::Unsigned)
+}
+
+impl SignState {
+    /// One plain line: what was signed, whether anything started, and what starts it.
+    pub fn line(&self, job_id: &str) -> String {
+        use crate::clock::iso;
+        // The intent id is read from chitin's job file, not checked as a key here: outside text.
+        let shown = |i: &str| crate::chitin::Shown::new(i).to_string();
+        match self {
+            SignState::Unsigned => "sign: not signed yet".into(),
+            SignState::SignedNotStarted { intent, signed_at, until, verb, start, seen } => format!(
+                "sign: signed at {} (intent {intent}, {}), {}. The sign says may run; it starts nothing. {}. It holds until {}; after that it must be signed again",
+                iso(*signed_at),
+                verb.mode().as_str(),
+                not_started(seen),
+                what_starts(job_id, verb, start),
+                iso(*until),
+                intent = shown(intent)
+            ),
+            SignState::Used { intent, signed_at, seen } => match (&seen.started, &seen.taken_at) {
+                (Some((what, at)), _) => format!("sign: signed at {} (intent {intent}); used: {} at {} (praxis runs)", iso(*signed_at), shown(what), shown(at), intent = shown(intent)),
+                (None, Some(at)) => format!("sign: signed at {} (intent {intent}); taken for a start at {}; no start is recorded", iso(*signed_at), shown(at), intent = shown(intent)),
+                (None, None) => format!("sign: signed at {} (intent {intent}); taken for a start (this node's ledger has it; no use fact names when); no start is recorded", iso(*signed_at), intent = shown(intent)),
+            },
+            SignState::Lapsed { intent, signed_at, until, seen } => format!("sign: signed at {} (intent {intent}), {}; the sign lapsed at {}. Sign again, then start it inside the window", iso(*signed_at), if seen.dry_runs > 0 { not_started(seen) } else { "never started".into() }, iso(*until), intent = shown(intent)),
+            SignState::DoesNotHold { intent, signed_at, why } => format!("sign: signed at {} (intent {intent}), but it cannot start this job: {}", iso(*signed_at), crate::chitin::Shown::new(why), intent = shown(intent)),
+        }
+    }
+
+    /// The state as one word, for JSON readers such as the approval page.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SignState::Unsigned => "unsigned",
+            SignState::SignedNotStarted { .. } => "signed-not-started",
+            SignState::Used { seen: Seen { started: Some(_), .. }, .. } => "used",
+            SignState::Used { .. } => "taken-not-started",
+            SignState::Lapsed { .. } => "lapsed",
+            SignState::DoesNotHold { .. } => "does-not-hold",
+        }
+    }
+
+    pub fn is_signed(&self) -> bool {
+        !matches!(self, SignState::Unsigned)
+    }
+}
+
+/// "not started", or, when dry runs ran on the sign, that only they did: a dry run is not the start of the apply.
+fn not_started(seen: &Seen) -> String {
+    match seen.dry_runs {
+        0 => "not started".into(),
+        1 => "dry runs only (1); an apply has not started".into(),
+        n => format!("dry runs only ({n}); an apply has not started"),
+    }
+}
+
+/// What starts a signed job, as the run gate reads the sign: a dry sign never starts an apply, and a hands step is
+/// started by `praxis resume` (at a terminal) after Bobby's step, never by `praxis run` or the serve pass.
+fn what_starts(job_id: &str, verb: &Verb, start: &StartRule) -> String {
+    let who = match start {
+        StartRule::Uid { uid, terminal: true } => format!("uid {uid} at a terminal"),
+        StartRule::Uid { uid, terminal: false } => format!("uid {uid}"),
+        StartRule::Serve { node, uid } => format!("the serve-starts pass on {} as uid {uid}", crate::chitin::Shown::new(node)),
+    };
+    let cmd = verb.command(job_id);
+    match verb {
+        Verb::RunDry => format!("It covers a dry run only, never an apply: what it starts changes nothing, and an apply needs a sign for apply. What starts the dry run: {who} runs {cmd}"),
+        Verb::Serve(_) => format!("What starts it: {who}, at its next look"),
+        Verb::Resume => format!("What starts it: {who}, after Bobby does the hands step, runs {cmd}"),
+        Verb::RunApply => format!("What starts it: {who} runs {cmd}"),
+    }
+}
+
+/// The run gate's decision for one intent: may this start, in this mode, use this sign now? `ops::start_plan` (through
+/// `plan`) is its caller for every real start and for show. `used`: what the record says of this sign's use; a use the
+/// record cannot place is refused, never taken as unused.
+pub fn admit(job: &Job, intent: &Intent, now: u64, used: Use, seats: Option<&[String]>, mode: Mode, starter: &Starter) -> Result<(), Refusal> {
+    verify_as(job, intent, now, used == Use::Used, seats)?;
+    if used == Use::Unknown {
+        return Err(Refusal::UseUnknown);
+    }
+    mode_ok(intent, mode)?;
+    verify_start(intent, starter)
+}
+
+/// The start a sign names, as the verb that would start it puts it to the gate (`Verb::of_start`, the same rule the
+/// real entry points use):
+/// - a hands step: `praxis resume` at a terminal, whatever the start line says, so a serve line fails the gate as it
+///   does at a real resume;
+/// - a serve line: the serve-starts pass on that node;
+/// - a uid line: `praxis run` by that uid (at a terminal if the line says so), with `--apply` if the sign is for apply.
+/// A text with no mode line, or one no run reads, is put as a dry run, which `mode_ok` refuses for it; a text with no
+/// start line no run reads is put as this account at a terminal, which `verify_start` refuses as unbound.
+pub fn named_start(job: &Job, intent: &Intent) -> (Verb, Starter) {
+    let signed = field(&intent.text, "praxis-mode").and_then(Mode::parse).unwrap_or(Mode::Dry);
+    let rule = field(&intent.text, "praxis-start").and_then(StartRule::parse).unwrap_or(StartRule::Uid { uid: own_uid(), terminal: true });
+    let at_terminal = |uid: u32| Starter { uid, terminal: Some("a terminal".into()), serve: None };
+    let starter = match (&rule, job.hands.is_some()) {
+        (StartRule::Uid { uid, .. } | StartRule::Serve { uid, .. }, true) => at_terminal(*uid),
+        (StartRule::Uid { uid, terminal: true }, false) => at_terminal(*uid),
+        (StartRule::Uid { uid, terminal: false }, false) => Starter { uid: *uid, terminal: None, serve: None },
+        (StartRule::Serve { node, uid }, false) => Starter { uid: *uid, terminal: None, serve: Some(node.clone()) },
+    };
+    (Verb::of_start(job.hands.is_some(), &starter, signed), starter)
+}
+
+/// The first intent `admit` lets through, newest first; else the newest one's refusal (so the message says why the
+/// most recent signing did not work), or `NoApproval` when nothing is signed.
+pub fn first_admitted(intents: &[Intent], admit: &mut dyn FnMut(&Intent) -> Result<(), Refusal>) -> Result<Intent, Refusal> {
     let mut first_err = None;
     for i in intents {
-        match verify(job, i, now, journal.is_consumed(&i.use_key(&job.id))).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
-            Ok(()) => match journal.consume(&i.use_key(&job.id)) {
-                Ok(true) => return Ok(i.clone()),
-                _ => {
-                    first_err.get_or_insert(Refusal::Replay);
-                }
-            },
+        match admit(i) {
+            Ok(()) => return Ok(i.clone()),
             Err(e) => {
                 first_err.get_or_insert(e);
             }
@@ -573,11 +865,12 @@ pub struct StartTicket {
 }
 
 impl StartTicket {
-    /// The journal key a terminal start writes when it issues the ticket: only `foreground_start_ticket` writes it, so a
+    /// The journal key a terminal start writes when it issues the ticket: only `issue_start_ticket` writes it, so a
     /// ticket made by hand (by a process with no terminal) names no issued key and is refused.
-    fn issued_key(&self) -> String {
-        let canon = serde_json::to_string(self).unwrap_or_default();
-        format!("start-ticket_{}_{}", self.run, &crate::digest::sha256_hex(canon.as_bytes())[..32])
+    /// Fails closed: a ticket that cannot be written out has no key, so it is neither issued nor redeemed.
+    fn issued_key(&self) -> Result<String, Refusal> {
+        let canon = serde_json::to_string(self).map_err(|e| Refusal::Ticket(format!("run {}: the start ticket could not be written out: {}", crate::chitin::Shown::new(&self.run), crate::chitin::Shown::new(&format!("{e:#}"))).into()))?;
+        Ok(format!("start-ticket_{}_{}", self.run, &crate::digest::sha256_hex(canon.as_bytes())[..32]))
     }
     fn redeemed_key(&self) -> String {
         format!("start-ticket-run_{}", self.run)
@@ -585,52 +878,54 @@ impl StartTicket {
 }
 
 /// sha256 of the inputs as the start was given them.
-pub fn inputs_digest(inputs: &std::collections::BTreeMap<String, String>) -> String {
-    crate::digest::sha256_hex(serde_json::to_string(inputs).unwrap_or_default().as_bytes())
+/// Fails closed: inputs that cannot be written out have no digest, never the digest of an empty string.
+pub fn inputs_digest(inputs: &std::collections::BTreeMap<String, String>) -> Result<String, Refusal> {
+    let canon = serde_json::to_string(inputs).map_err(|e| Refusal::Ticket(format!("the start's inputs could not be written out: {}", crate::chitin::Shown::new(&format!("{e:#}"))).into()))?;
+    Ok(crate::digest::sha256_hex(canon.as_bytes()))
 }
 
-/// In the foreground, before the run detaches: the approval must pass now for this start, which must be the one it
-/// names (a terminal, for a hands-on start). Uses the approval up only in the detached run (`authorize` there); here it
-/// records that a terminal start issued this ticket, once. Err is the refusal; the run must not detach.
-/// Only an apply runs detached (`praxis run --apply`), so the approval must cover an apply.
-pub fn foreground_start_ticket(job: &Job, inputs: &std::collections::BTreeMap<String, String>, run_id: &str, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64) -> Result<StartTicket, Refusal> {
-    foreground_start_ticket_as(job, inputs, run_id, intents, journal, starter, now, None)
-}
-
-/// As `foreground_start_ticket`, but a signer in `seats` counts too (see `verify_as`).
-pub fn foreground_start_ticket_as(job: &Job, inputs: &std::collections::BTreeMap<String, String>, run_id: &str, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, seats: Option<&[String]>) -> Result<StartTicket, Refusal> {
-    let i = pick_as(job, intents, journal, starter, now, Mode::Apply, seats)?;
-    let t = StartTicket { run: run_id.into(), job: job.id.clone(), digest: job.digest(), boundary: job.manifest.boundary.as_str().into(), inputs: inputs_digest(inputs), intent: i.id, starter: starter.clone() };
-    match journal.consume(&t.issued_key()) {
+/// In the foreground, before the run detaches (`praxis run --apply`): records that this terminal start issued the
+/// ticket for `intent`, once. The caller's gate already admitted `intent` for this start: `ops::detached_start_ticket`
+/// picks it through `ops::start_plan`, as every start does, so this decides nothing about the sign. The sign is used up
+/// only in the detached run, through the same gate. Err is the refusal, naming its cause; the run must not detach.
+pub fn issue_start_ticket(job: &Job, inputs: &std::collections::BTreeMap<String, String>, run_id: &str, i: &Intent, journal: &Journal, starter: &Starter) -> Result<StartTicket, Refusal> {
+    let t = StartTicket { run: run_id.into(), job: job.id.clone(), digest: job.digest(), boundary: job.manifest.boundary.as_str().into(), inputs: inputs_digest(inputs)?, intent: i.id.clone(), starter: starter.clone() };
+    match journal.consume(&t.issued_key()?) {
         Ok(true) => Ok(t),
-        _ => Err(Refusal::Ticket(format!("run {run_id} already has a start ticket"))),
+        Ok(false) => Err(Refusal::Ticket(format!("run {} already has a start ticket", crate::chitin::Shown::new(run_id)).into())),
+        Err(e) => Err(Refusal::Ticket(format!("run {}: the start ticket could not be recorded: {}", crate::chitin::Shown::new(run_id), crate::chitin::Shown::new(&format!("{e:#}"))).into())),
     }
 }
 
 /// In the detached run: the start to check the signature with, in place of `this_start()`. The ticket must have been
-/// issued by a terminal start (`foreground_start_ticket`), for this run, this job as it is now (digest and boundary)
-/// and these inputs, by this account, and not used before. The approval is then checked again as usual (`authorize`
-/// with the returned start), so an expired, replayed or changed signature is still refused.
+/// issued by a terminal start (`issue_start_ticket`), for this run, this job as it is now (digest and boundary)
+/// and these inputs, by this account, and not used before. The sign is then checked again by the run's own gate
+/// (`ops::start_plan` with the returned start), so an expired, replayed or changed signature is still refused.
+/// Every failure names its cause; one that is not the ticket's (the record could not be read or written) refuses too.
 pub fn starter_for_detached_run(ticket: &StartTicket, job: &Job, inputs: &std::collections::BTreeMap<String, String>, run_id: &str, journal: &Journal) -> Result<Starter, Refusal> {
-    let bad = |why: &str| Err(Refusal::Ticket(format!("run {run_id}: {why}")));
+    let bad = |why: &str| Err(Refusal::Ticket(format!("run {}: {}", crate::chitin::Shown::new(run_id), crate::chitin::Shown::new(why)).into()));
     if ticket.run != run_id || ticket.job != job.id {
         return bad("the start ticket is for another run or job");
     }
     if ticket.digest != job.digest() || ticket.boundary != job.manifest.boundary.as_str() {
         return bad("the job changed since its start was checked");
     }
-    if ticket.inputs != inputs_digest(inputs) {
+    if ticket.inputs != inputs_digest(inputs)? {
         return bad("the start ticket is for other inputs");
     }
     if ticket.starter.uid != own_uid() || ticket.starter.serve.is_some() {
         return bad("the start ticket is for another account or start");
     }
-    if !journal.is_consumed(&ticket.issued_key()) {
-        return bad("no terminal start issued this start ticket");
+    // An unreadable ticket ledger is a refusal, never "unused" and never "issued".
+    match journal.is_consumed(&ticket.issued_key()?) {
+        Ok(true) => {}
+        Ok(false) => return bad("no terminal start issued this start ticket"),
+        Err(e) => return bad(&format!("the start ticket's issue could not be read: {e:#}")),
     }
     match journal.consume(&ticket.redeemed_key()) {
         Ok(true) => Ok(ticket.starter.clone()),
-        _ => bad("this run's start ticket was already used"),
+        Ok(false) => bad("this run's start ticket was already used"),
+        Err(e) => bad(&format!("the start ticket's use could not be recorded: {e:#}")),
     }
 }
 
@@ -642,6 +937,240 @@ mod tests {
 
     fn signed(j: &Job, id: &str, at: u64) -> Intent {
         Intent { id: id.into(), text: intent_text(j), signed_at: at, signer: APPROVER.into(), verifier: "external-signer".into(), closed: false }
+    }
+
+    // Test helpers. Production decides every start through `ops::start_plan`; these drive the same `admit`, with the
+    // use read by the real `ops::sign_use` from this journal (its ledger and its use facts), to test the gate's
+    // refusals one at a time.
+    fn use_of(journal: &Journal, job: &Job, i: &Intent) -> Use {
+        let snap = crate::fold::Snapshot::from_events(&journal.load().unwrap());
+        crate::ops::sign_use(journal, &snap, job, i)
+    }
+    fn pick_as(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode, seats: Option<&[String]>) -> Result<Intent, Refusal> {
+        first_admitted(intents, &mut |i: &Intent| admit(job, i, now, use_of(journal, job, i), seats, mode, starter))
+    }
+    fn pick(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
+        pick_as(job, intents, journal, starter, now, mode, None)
+    }
+    /// As a run uses a sign: pick it, then record the use; a sign already recorded is a replay.
+    fn authorize(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
+        let i = pick(job, intents, journal, starter, now, mode)?;
+        match journal.consume(&i.use_key(&job.id)) {
+            Ok(true) => Ok(i),
+            Ok(false) => Err(Refusal::Replay),
+            Err(e) => panic!("the test journal could not record a use: {e:#}"),
+        }
+    }
+    fn foreground_start_ticket(job: &Job, inputs: &std::collections::BTreeMap<String, String>, run_id: &str, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64) -> Result<StartTicket, Refusal> {
+        let i = pick(job, intents, journal, starter, now, Mode::Apply)?;
+        issue_start_ticket(job, inputs, run_id, &i, journal, starter)
+    }
+
+    /// Show's read of a job as `ops::sign_state` builds it (each sign's named start, through `plan`), with the use given:
+    /// for the wording of each state. Whether show and the real starts agree is tested in ops, on the entry points.
+    fn sign_state(j: &Job, ins: &[Intent], used: &dyn Fn(&Intent) -> bool, seats: Option<&[String]>, now: u64) -> SignState {
+        // A use in these tests is a run that started on the sign; `ops` tests a use with no recorded start.
+        super::sign_state(
+            ins,
+            &|i: &Intent| {
+                let (verb, starter) = named_start(j, i);
+                plan(j, i, &verb, &starter, Use::of_ledger(used(i)), seats, now)
+            },
+            &|i: &Intent| if used(i) { Seen { started: Some(("run r1 started on it".into(), "t1".into())), taken_at: Some("t1".into()), dry_runs: 0 } } else { Seen::default() },
+        )
+    }
+
+    #[test]
+    fn a_signed_job_reads_signed_not_started_never_waiting_for_its_sign() {
+        let j = job("0123456789ab", "t", None, false);
+        let never = |_: &Intent| false;
+        let st = |j: &Job, ins: &[Intent], used: &dyn Fn(&Intent) -> bool, now: u64| sign_state(j, ins, used, None, now);
+        assert_eq!(st(&j, &[], &never, 1100), SignState::Unsigned);
+        assert_eq!(st(&j, &[], &never, 1100).line(&j.id), "sign: not signed yet");
+        let s = st(&j, &[signed(&j, "i1", 1000)], &never, 1100);
+        assert_eq!(s.as_str(), "signed-not-started");
+        let line = s.line(&j.id);
+        assert!(line.contains("signed at 1970-01-01T00:16:40Z (intent i1, apply), not started"), "{line}");
+        assert!(line.contains("it starts nothing") && line.contains("at a terminal runs `praxis run 0123456789ab --apply`"), "says what starts it: {line}");
+        assert!(line.contains(&format!("holds until {}", crate::clock::iso(1000 + TTL_SECS))), "{line}");
+        // Every state's line: none says the job waits for its sign.
+        for now in [1100, 1000 + TTL_SECS + 5] {
+            for used in [&never as &dyn Fn(&Intent) -> bool, &|i: &Intent| i.id == "i1"] {
+                let l = st(&j, &[signed(&j, "i1", 1000)], used, now).line(&j.id);
+                assert!(!l.to_lowercase().contains("waiting") && !l.to_lowercase().contains("waits"), "{l}");
+            }
+        }
+        // Used by a run (the ledger, or a use synced from another node: `ops::sign_used`), inside or after the window.
+        let used = |i: &Intent| i.id == "i1";
+        for now in [1100, 1000 + TTL_SECS + 5] {
+            assert_eq!(st(&j, &[signed(&j, "i1", 1000)], &used, now).as_str(), "used", "at {now}");
+        }
+        // Never used and the window closed: lapsed, and it says to sign again.
+        let lapsed = st(&j, &[signed(&j, "i1", 1000)], &never, 1000 + TTL_SECS + 5);
+        assert_eq!(lapsed.as_str(), "lapsed");
+        assert!(lapsed.line(&j.id).contains("never started") && lapsed.line(&j.id).contains("Sign again"));
+        // A sign for an older digest is signed, but cannot start this job: the run's own refusal says why.
+        let mut stale = signed(&j, "i0", 1050);
+        stale.text = stale.text.replace(&j.digest(), &"0".repeat(64));
+        let s = st(&j, &[stale.clone()], &never, 1100);
+        assert_eq!(s.as_str(), "does-not-hold");
+        assert!(s.line(&j.id).contains("BIND-DIGEST"), "{}", s.line(&j.id));
+        // A usable sign wins over a newer one that does not hold.
+        assert_eq!(st(&j, &[stale, signed(&j, "i1", 1000)], &never, 1100).as_str(), "signed-not-started");
+        // A serve start names the pass that starts it, not a terminal.
+        let mut phone = j.clone();
+        phone.manifest.start_on_sign = Some("phobos".into());
+        let line = st(&phone, &[signed(&phone, "i2", 1000)], &never, 1100).line(&phone.id);
+        assert!(line.contains("the serve-starts pass on phobos as uid") && !line.contains("terminal"), "{line}");
+    }
+
+    /// Codex on 66c9557 (approval.rs:448, 677–708): each state's words follow the record's Activities. "Used" only with a
+    /// recorded start; a take with none says so; a sign only dry runs ran on says an apply has not started, in its
+    /// window and after it lapsed; USE-UNKNOWN never says a run used it.
+    #[test]
+    fn sign_words_follow_the_recorded_activities() {
+        let j = job("0123456789ab", "t", None, false);
+        let at = |used: bool, seen: Seen, now: u64| {
+            super::sign_state(
+                &[signed(&j, "i1", 1000)],
+                &|i: &Intent| {
+                    let (verb, starter) = named_start(&j, i);
+                    plan(&j, i, &verb, &starter, Use::of_ledger(used), None, now)
+                },
+                &|_: &Intent| seen.clone(),
+            )
+        };
+        let late = 1000 + TTL_SECS + 5;
+        let started = Seen { started: Some(("run r9 started on it".into(), "T2".into())), taken_at: Some("T1".into()), dry_runs: 0 };
+        let s = at(true, started, 1100);
+        assert_eq!(s.as_str(), "used");
+        assert!(s.line(&j.id).contains("used: run r9 started on it at T2"), "{}", s.line(&j.id));
+        let taken = Seen { started: None, taken_at: Some("T1".into()), dry_runs: 0 };
+        for now in [1100, late] {
+            let s = at(true, taken.clone(), now);
+            assert_eq!(s.as_str(), "taken-not-started");
+            assert!(s.line(&j.id).ends_with("; taken for a start at T1; no start is recorded") && !s.line(&j.id).contains("used"), "{}", s.line(&j.id));
+        }
+        let dry = Seen { started: None, taken_at: None, dry_runs: 2 };
+        let s = at(false, dry.clone(), 1100);
+        assert!(s.line(&j.id).contains("(intent i1, apply), dry runs only (2); an apply has not started."), "{}", s.line(&j.id));
+        let s = at(false, dry, late);
+        assert_eq!(s.as_str(), "lapsed");
+        assert!(s.line(&j.id).contains("dry runs only (2); an apply has not started; the sign lapsed at") && !s.line(&j.id).contains("never started"), "{}", s.line(&j.id));
+        let unknown = Refusal::UseUnknown.to_string();
+        assert!(unknown.contains("cannot tell whether this sign was used") && !unknown.contains("a run of this job used"), "{unknown}");
+    }
+
+    /// Codex on e512fcb: a sign whose mode or start a run refuses read as signed-not-started (approval.rs:543).
+    #[test]
+    fn a_sign_a_run_would_refuse_for_its_mode_or_start_never_reads_signed_not_started() {
+        let j = job("0123456789ab", "t", None, false);
+        let never = |_: &Intent| false;
+        for (from, to) in [("praxis-mode: apply", "praxis-mode: wet"), ("praxis-mode: apply\n", ""), ("praxis-start: ", "praxis-start: anyone "), ("praxis-start: ", "praxis-strt: ")] {
+            let mut i = signed(&j, "i1", 1000);
+            assert!(i.text.contains(from), "{from:?} in {}", i.text);
+            i.text = i.text.replacen(from, to, 1);
+            let s = sign_state(&j, &[i.clone()], &never, None, 1100);
+            assert_eq!(s.as_str(), "does-not-hold", "{to:?}: {}", s.line(&j.id));
+            assert!(s.line(&j.id).contains("MODE") || s.line(&j.id).contains("START"), "{}", s.line(&j.id));
+        }
+    }
+
+    /// Codex on e512fcb: a dry sign advertised an apply start, and a hands step advertised `run` (approval.rs:564-566).
+    #[test]
+    fn a_dry_sign_never_names_an_apply_and_a_hands_step_names_resume() {
+        let mut j = job("0123456789ab", "t", None, false);
+        j.manifest.dry_mode = true;
+        let never = |_: &Intent| false;
+        let mut dry = signed(&j, "i1", 1000);
+        dry.text = dry.text.replace("praxis-mode: apply", "praxis-mode: dry");
+        let line = sign_state(&j, &[dry.clone()], &never, None, 1100).line(&j.id);
+        assert!(line.contains("(intent i1, dry)") && line.contains("dry run only") && line.contains("`praxis run 0123456789ab` (dry)") && !line.contains("--apply"), "{line}");
+        // Codex on 1b7c899 (approval.rs:640): a job with no dry mode never runs dry (`ops::check`), so its dry sign starts
+        // nothing and show never names `praxis run` for it.
+        let mut no_dry = j.clone();
+        no_dry.manifest.dry_mode = false;
+        let mut dry2 = signed(&no_dry, "i1", 1000);
+        dry2.text = dry2.text.replace("praxis-mode: apply", "praxis-mode: dry");
+        let s = sign_state(&no_dry, &[dry2], &never, None, 1100);
+        assert_eq!(s.as_str(), "does-not-hold", "{}", s.line(&no_dry.id));
+        assert!(s.line(&no_dry.id).contains("declares no dry mode") && !s.line(&no_dry.id).contains("praxis run"), "{}", s.line(&no_dry.id));
+        let h = job("0123456789ac", "t", None, true);
+        let line = sign_state(&h, &[signed(&h, "i2", 1000)], &never, None, 1100).line(&h.id);
+        assert!(line.contains("`praxis resume 0123456789ac`") && !line.contains("praxis run"), "{line}");
+        let mut hs = h.clone();
+        hs.manifest.start_on_sign = Some("phobos".into());
+        // A hands step signed for the serve pass: resume runs only at a terminal, so the gate refuses it; so does show.
+        let s = sign_state(&hs, &[signed(&hs, "i3", 1000)], &never, None, 1100);
+        assert_eq!(s.as_str(), "does-not-hold", "{}", s.line(&hs.id));
+        assert!(s.line(&hs.id).contains("START") && !s.line(&hs.id).contains("praxis run"), "{}", s.line(&hs.id));
+        // A dry sign on a serve job: the pass only applies, so the gate refuses it; so does show.
+        let mut sv = j.clone();
+        sv.manifest.start_on_sign = Some("phobos".into());
+        let mut dry = signed(&sv, "i4", 1000);
+        dry.text = dry.text.replace("praxis-mode: apply", "praxis-mode: dry");
+        let s = sign_state(&sv, &[dry], &never, None, 1100);
+        assert_eq!(s.as_str(), "does-not-hold", "{}", s.line(&sv.id));
+        assert!(s.line(&sv.id).contains("MODE"), "{}", s.line(&sv.id));
+    }
+
+    /// Codex on e512fcb: a class seat's valid sign read as does-not-hold (approval.rs:542). Codex on 1b7c899 (ops.rs:361):
+    /// a class seat's apply read as signed, yet `praxis run --apply` refuses it (its ticket counts no seats). The plan
+    /// keeps today's behaviour: a seat's sign holds for the serve pass and a dry run, never for `run --apply`.
+    #[test]
+    fn a_class_seat_sign_reads_as_the_start_it_names_takes_it() {
+        let mut j = job("0123456789ab", "t", None, false);
+        j.manifest.dry_mode = true;
+        let never = |_: &Intent| false;
+        let seats = vec!["work-desktop".to_string()];
+        let seat_sign = |j: &Job, mode: &str| {
+            let mut s = signed(j, "i1", 1000);
+            s.signer = "work-desktop".into();
+            s.verifier = SEAT_VERIFIER.into();
+            s.text = s.text.replace("praxis-mode: apply", mode);
+            s
+        };
+        let apply = sign_state(&j, &[seat_sign(&j, "praxis-mode: apply")], &never, Some(&seats), 1100);
+        assert_eq!(apply.as_str(), "does-not-hold", "run --apply counts no seats today: {}", apply.line(&j.id));
+        assert!(apply.line(&j.id).contains("NOT-THE-PERSON") && !apply.line(&j.id).contains("--apply`"), "{}", apply.line(&j.id));
+        assert_eq!(sign_state(&j, &[seat_sign(&j, "praxis-mode: dry")], &never, Some(&seats), 1100).as_str(), "signed-not-started");
+        let mut sv = j.clone();
+        sv.manifest.start_on_sign = Some("phobos".into());
+        assert_eq!(sign_state(&sv, &[seat_sign(&sv, "praxis-mode: apply")], &never, Some(&seats), 1100).as_str(), "signed-not-started");
+        // No class: the same sign holds nothing, as at the gate.
+        assert_eq!(sign_state(&sv, &[seat_sign(&sv, "praxis-mode: apply")], &never, None, 1100).as_str(), "does-not-hold");
+    }
+
+    /// Codex on 1b7c899 (approval.rs:638): a serve line naming a node the job is not queued to start on read as signed,
+    /// yet `serve-starts` there never looks at the job. Now the plan says no such start.
+    #[test]
+    fn a_serve_sign_for_a_node_the_job_does_not_start_on_never_reads_signed_not_started() {
+        let never = |_: &Intent| false;
+        let mut j = job("0123456789ab", "t", None, false);
+        j.manifest.start_on_sign = Some("phobos".into());
+        let mut other = signed(&j, "i1", 1000);
+        other.text = other.text.replace("serve-starts on phobos", "serve-starts on planar");
+        assert!(other.text.contains("serve-starts on planar"), "{}", other.text);
+        let s = sign_state(&j, &[other.clone()], &never, None, 1100);
+        assert_eq!(s.as_str(), "does-not-hold", "{}", s.line(&j.id));
+        assert!(s.line(&j.id).contains("never starts job") && s.line(&j.id).contains("queued to start on phobos"), "{}", s.line(&j.id));
+        // A job not queued to start on a sign at all: no serve pass starts it either.
+        let mut t = j.clone();
+        t.manifest.start_on_sign = None;
+        let mut i = signed(&t, "i2", 1000);
+        i.text = i.text.replacen("praxis-start: ", &format!("praxis-start: serve-starts on phobos as uid {}\npraxis-x: ", own_uid()), 1);
+        assert_eq!(sign_state(&t, &[i], &never, None, 1100).as_str(), "does-not-hold");
+    }
+
+    /// The manifest review's "starts" row names the verb that starts the job, the same one its sign line names
+    /// (Codex on 1b7c899, ops.rs:244: it said `praxis run` for a hands step).
+    #[test]
+    fn the_verb_for_a_job_is_resume_for_a_hands_step_and_serve_for_a_serve_job() {
+        assert_eq!(Verb::for_job(&job("0123456789ab", "t", None, true)), Verb::Resume);
+        let mut sv = job("0123456789ab", "t", None, false);
+        assert_eq!(Verb::for_job(&sv), Verb::RunApply);
+        sv.manifest.start_on_sign = Some("phobos".into());
+        assert_eq!(Verb::for_job(&sv), Verb::Serve("phobos".into()));
     }
 
     #[test]
@@ -790,7 +1319,7 @@ mod tests {
         let e = pick(&j, &dry, &jr, &me, 1100, Mode::Apply).unwrap_err();
         assert!(matches!(e, Refusal::WrongMode { .. }) && e.to_string().starts_with("MODE"), "{e}");
         assert_eq!(authorize(&j, &dry, &jr, &me, 1100, Mode::Apply).unwrap_err(), e, "and nothing is used up trying");
-        assert!(!jr.is_consumed("i1"));
+        assert!(!jr.used("i1"));
         assert_eq!(pick(&j, &dry, &jr, &me, 1100, Mode::Dry).unwrap().id, "i1", "a dry signature covers a dry run");
         let apply = vec![at(intent_text(&j))];
         assert_eq!(field(&apply[0].text, "praxis-mode"), Some("apply"));
@@ -820,7 +1349,7 @@ mod tests {
         // at the terminal: the ticket is issued, nothing is used up yet
         let t = foreground_start_ticket(&j, &inputs, "aaaaaaaaaaaa", &intents, &jr, &at_terminal(), 1100).unwrap();
         assert_eq!((t.intent.as_str(), t.boundary.as_str(), t.digest.clone()), ("i1", "none", j.digest()));
-        assert!(!jr.is_consumed(&intents[0].use_key(&j.id)));
+        assert!(!jr.used(&intents[0].use_key(&j.id)));
         assert!(foreground_start_ticket(&j, &inputs, "aaaaaaaaaaaa", &intents, &jr, &at_terminal(), 1100).is_err(), "one ticket per run");
         // what the detached run may not start on: another run, a changed job or boundary, other inputs, a made-up ticket
         let refused = |t: &StartTicket, job: &Job, inputs: &std::collections::BTreeMap<String, String>, run: &str| matches!(starter_for_detached_run(t, job, inputs, run, &jr), Err(Refusal::Ticket(_)));
@@ -841,6 +1370,42 @@ mod tests {
         assert_eq!(authorize(&j, &intents, &jr, &starter, 1100, Mode::Apply).unwrap().id, "i1");
         assert!(refused(&t, &j, &inputs, "aaaaaaaaaaaa"), "a ticket starts one run once");
         assert!(Refusal::Ticket("x".into()).to_string().starts_with("START"));
+    }
+
+    #[test]
+    fn a_ticket_refusal_escapes_a_hostile_run_id() {
+        let d = tempfile::tempdir().unwrap();
+        let journal = Journal::open(d.path()).unwrap();
+        let j = job("0123456789ab", "t", None, false);
+        let i = signed(&j, "i1", 1000);
+        let starter = Starter { uid: own_uid(), terminal: Some("/dev/ttys009".into()), serve: None };
+        let hostile = "r\u{202E}x\u{2067}y\u{00AD}z\u{2028}w\u{2029}v\nq";
+        let e = issue_start_ticket(&j, &Default::default(), hostile, &i, &journal, &starter).unwrap_err().to_string();
+        let raw = ['\u{202E}', '\u{2067}', '\u{00AD}', '\u{2028}', '\u{2029}', '\n'];
+        assert!(!e.chars().any(|c| raw.contains(&c)), "{e:?}");
+        assert!(e.contains("\\u{202E}") && e.contains("\\u{000A}"), "{e:?}");
+        let np = Refusal::NotThePerson { signer: "a\u{202E}b".into(), verifier: "v".into() }.to_string();
+        assert!(np.contains("\\u{202E}") && !np.contains('\u{202E}'), "{np:?}");
+    }
+
+    #[test]
+    fn an_unreadable_ticket_ledger_refuses_the_detached_start() {
+        let d = tempfile::tempdir().unwrap();
+        let jr = Journal::open(d.path()).unwrap();
+        let j = job("0123456789ab", "t", None, false);
+        let intents = vec![signed(&j, "i1", 1000)];
+        let inputs: std::collections::BTreeMap<String, String> = [("WHO".to_string(), "bobby".to_string())].into();
+        let t = foreground_start_ticket(&j, &inputs, "aaaaaaaaaaaa", &intents, &jr, &at_terminal(), 1100).unwrap();
+        // the ledger directory becomes a file: every lookup under it fails with ENOTDIR, which is not "not found"
+        fs::remove_dir_all(jr.dir().join("consumed")).unwrap();
+        fs::write(jr.dir().join("consumed"), b"x").unwrap();
+        match starter_for_detached_run(&t, &j, &inputs, "aaaaaaaaaaaa", &jr) {
+            Err(Refusal::Ticket(why)) => {
+                let why = why.to_string();
+                assert!(why.contains("could not be read") && !why.contains("no terminal start issued"), "{why}");
+            }
+            other => panic!("an unreadable ledger must refuse, got {other:?}"),
+        }
     }
 
     #[test]
@@ -869,7 +1434,7 @@ mod tests {
         let headless = Starter { uid: own_uid(), terminal: None, serve: None };
         let e = authorize(&j, &[i.clone()], &jr, &headless, 1100, Mode::Apply).unwrap_err();
         assert!(matches!(e, Refusal::WrongStarter { .. }) && e.to_string().starts_with("START"), "{e}");
-        assert!(!jr.is_consumed("i1"), "a refused start uses nothing up");
+        assert!(!jr.used("i1"), "a refused start uses nothing up");
         // another account, even at a terminal, does not either
         let other = Starter { uid: own_uid().wrapping_add(1), terminal: Some("/dev/pts/3".into()), serve: None };
         assert!(matches!(authorize(&j, &[i.clone()], &jr, &other, 1100, Mode::Apply), Err(Refusal::WrongStarter { .. })));
@@ -983,7 +1548,7 @@ mod tests {
         let dir = d.path().join("chitin");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("i1.json"), serde_json::json!({"id":"aabbccddeeff","text":t,"signed":{"at":"2026-11-07T18:08:07Z","verifier":"webauthn"},"closed":null}).to_string()).unwrap();
-        assert_eq!((find_intents(&dir, &a.id).len(), find_intents(&dir, &b.id).len(), find_intents(&dir, &c.id).len()), (1, 1, 0));
+        assert_eq!((find_intents(&dir, &a.id).unwrap().len(), find_intents(&dir, &b.id).unwrap().len(), find_intents(&dir, &c.id).unwrap().len()), (1, 1, 0));
         // the sign link names the batch and the digest of its job lines, nothing else
         let url = batch_sign_url("https://h/sign", &batch).unwrap();
         assert_eq!(url, format!("https://h/sign?batch={}&digest=sha256:{}", batch.id, batch.digest));
@@ -1029,7 +1594,7 @@ mod tests {
         let mut widened = b.clone();
         widened.manifest.network = true;
         assert!(matches!(authorize(&widened, &[i.clone()], &jr, &me, 1100, Mode::Apply), Err(Refusal::Mismatch { .. })), "widened after signing: a new signature, alone");
-        assert!(!jr.is_consumed(&i.use_key(&b.id)), "a refused job uses nothing up");
+        assert!(!jr.used(&i.use_key(&b.id)), "a refused job uses nothing up");
         assert_eq!(authorize(&a, &[i.clone()], &jr, &me, 1100, Mode::Apply).unwrap().id, "i1", "the unchanged job still runs");
         assert_eq!(authorize(&b, &[i.clone()], &jr, &me, 1100, Mode::Apply).unwrap().id, "i1", "and so does the one as it was signed");
     }
@@ -1053,7 +1618,7 @@ mod tests {
         forged.text = format!("{}\n{BATCH_JOB}{} sha256:{} {}", i.text, w.id, w.digest(), w.name);
         let e = authorize(&w, &[forged], &jr, &me, 1100, Mode::Apply).unwrap_err();
         assert!(matches!(e, Refusal::Widening { .. }) && e.to_string().starts_with("WIDENING") && e.to_string().contains("ssh agent"), "{e}");
-        assert!(!jr.is_consumed(&format!("i1_{}", w.id)));
+        assert!(!jr.used(&format!("i1_{}", w.id)));
         // its own signature, alone, starts it; the safe job runs on the batch
         assert_eq!(authorize(&w, &[signed(&w, "i2", 1000)], &jr, &me, 1100, Mode::Apply).unwrap().id, "i2");
         assert_eq!(authorize(&a, &[i.clone()], &jr, &me, 1100, Mode::Apply).unwrap().id, "i1");
@@ -1090,9 +1655,51 @@ mod tests {
         fs::write(d.path().join("aabbccddeeff.json"), good.to_string()).unwrap();
         fs::write(d.path().join("junk.json"), "not json").unwrap();
         fs::write(d.path().join("other.json"), serde_json::json!({"id":"112233445566","text":"praxis-job: ffffffffffff","signed":{"at":"2026-11-07T18:08:07Z"}}).to_string()).unwrap();
-        let v = find_intents(d.path(), "0123456789ab");
+        let v = find_intents(d.path(), "0123456789ab").unwrap();
         assert_eq!(v.len(), 1);
         assert_eq!((v[0].id.as_str(), v[0].signed_at, v[0].signer.as_str(), v[0].verifier.as_str(), v[0].closed), ("aabbccddeeff", 1_794_074_887, "bobby", "webauthn", false));
-        assert!(find_intents(&d.path().join("missing"), "0123456789ab").is_empty());
+        assert!(find_intents(&d.path().join("missing"), "0123456789ab").unwrap().is_empty());
+    }
+
+    /// Codex on praxis#59 66c9557 (approval.rs:517–523): a read error in the intents folder was "nothing signed". Now
+    /// only a missing folder reads as nothing signed; a folder that cannot be read, or an intent file that cannot be
+    /// read, is `Refusal::Unreadable`, and `pick` and `authorize` refuse on it and use nothing up.
+    #[test]
+    fn an_unreadable_intents_folder_or_file_is_a_refusal_not_nothing_signed() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let not_a_dir = d.path().join("jobs");
+        fs::write(&not_a_dir, b"a file where the folder should be").unwrap();
+        let e = find_intents(&not_a_dir, "0123456789ab").unwrap_err();
+        assert!(matches!(e, Refusal::Unreadable(_)) && e.to_string().starts_with("UNREADABLE: chitin's signed intents"), "{e}");
+        let dir = d.path().join("jobs2");
+        fs::create_dir(&dir).unwrap();
+        let locked = dir.join("aabbccddeeff.json");
+        fs::write(&locked, b"{}").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads a mode-000 file; CI's build user does not. The folder case above holds either way.
+        if fs::read(&locked).is_err() {
+            let e = find_intents(&dir, "0123456789ab").unwrap_err();
+            assert!(matches!(e, Refusal::Unreadable(_)) && e.to_string().contains("aabbccddeeff.json"), "{e}");
+        }
+    }
+
+    /// The used-sign ledger: a read error is never "unused", so `pick` and `authorize` refuse (USE-UNKNOWN on this branch)
+    /// a sign whose use cannot be read (before, `exists()` said false and the sign read as unused).
+    #[test]
+    fn an_unreadable_used_sign_ledger_refuses_the_start() {
+        let d = tempfile::tempdir().unwrap();
+        let jr = Journal::open(d.path()).unwrap();
+        let j = job("0123456789ab", "t", None, false);
+        let i = vec![Intent { id: "i1".into(), text: intent_text(&j), signed_at: 1000, signer: APPROVER.into(), verifier: "external-signer".into(), closed: false }];
+        let me = at_terminal();
+        assert!(pick(&j, &i, &jr, &me, 1100, Mode::Apply).is_ok(), "readable: the sign holds");
+        fs::remove_dir_all(d.path().join("consumed")).unwrap();
+        fs::write(d.path().join("consumed"), b"not a dir").unwrap();
+        for e in [pick(&j, &i, &jr, &me, 1100, Mode::Apply).unwrap_err(), authorize(&j, &i, &jr, &me, 1100, Mode::Apply).unwrap_err()] {
+            // On this branch the ledger is read through `ops::sign_use`: an unreadable ledger is `Use::Unknown`, which
+            // the gate refuses as USE-UNKNOWN (never unused), the same refusal a start gets.
+            assert!(matches!(e, Refusal::UseUnknown) && e.to_string().starts_with("USE-UNKNOWN:"), "{e}");
+        }
     }
 }

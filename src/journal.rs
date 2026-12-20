@@ -1,6 +1,7 @@
 //! The local write-ahead record: one append-only events file, content-addressed blobs, a consumed-approvals
 //! ledger. Everything in it is a fact; current state is folded from it (`fold`). Facto is the projection
 //! (`facto`), so a job queued while facto is down is not lost.
+use crate::chitin::Shown;
 use crate::digest::sha256_hex;
 use crate::model::{Job, Run, RunStart, ScriptImport, ScriptRetirement, Sitting, State};
 use crate::report::{ExecutionReport, Node};
@@ -22,7 +23,16 @@ pub enum Event {
     SittingQueued { at: String, sitting: Sitting },
     StateSet { at: String, target: String, state: State, by: String, reason: String },
     RunRecorded { at: String, run: Run },
-    ApprovalConsumed { at: String, approval: String, job: String },
+    /// A run or resume used a sign. `approval` is how the run records it (`class:<name>/<signer>` under a class, else
+    /// the intent id); `intent` names the sign itself. Facts written before `intent` existed have none: their line, and
+    /// so its hash, is unchanged, since a None is never written.
+    ApprovalConsumed {
+        at: String,
+        approval: String,
+        job: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent: Option<String>,
+    },
     /// The chooser's pick for a job signed `runs_on: anywhere`, recorded when sync-node sends it there. The first one
     /// for a job is its claim: the job goes to that node only, and every other node refuses it. Not signed (`place`).
     JobPlaced { at: String, job: String, node: String, why: String },
@@ -107,25 +117,29 @@ impl Journal {
         UnixListener::bind(&p).with_context(|| format!("listen on {}", p.display()))
     }
 
+    /// Every event in the record. No events file yet is the one way to read an empty record: any other error opening
+    /// or reading it is an error, never an empty record that would hide what was recorded.
     pub fn load(&self) -> Result<Vec<Event>> {
         let p = self.events_path();
-        if !p.exists() {
-            return Ok(vec![]);
-        }
+        let f = match File::open(&p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => bail!("the record {} could not be read: {e}", p.display()),
+        };
         let mut out = vec![];
-        for (n, line) in BufReader::new(File::open(&p)?).lines().enumerate() {
+        for (n, line) in BufReader::new(f).lines().enumerate() {
             let line = line?;
             if line.trim().is_empty() {
                 continue;
             }
-            out.push(serde_json::from_str(&line).map_err(|e| anyhow!("{}:{}: {e}", p.display(), n + 1))?);
+            out.push(serde_json::from_str(&line).map_err(|e| anyhow!("{}:{}: {}", Shown::new(&p.display().to_string()), n + 1, Shown::new(&e.to_string())))?);
         }
         Ok(out)
     }
 
     fn blob_path(&self, sha: &str) -> Result<PathBuf> {
         if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-            bail!("not a sha256: {sha:?}");
+            bail!("not a sha256: {}", Shown::new(&format!("{sha:?}")));
         }
         Ok(self.dir.join("blobs").join(sha))
     }
@@ -154,18 +168,36 @@ impl Journal {
 
     /// Single-use ledger: true the first time, false ever after (O_EXCL).
     pub fn consume(&self, approval: &str) -> Result<bool> {
-        if approval.is_empty() || !approval.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-            bail!("bad approval id {approval:?}");
-        }
-        match OpenOptions::new().create_new(true).write(true).mode(0o600).open(self.dir.join("consumed").join(approval)) {
+        match OpenOptions::new().create_new(true).write(true).mode(0o600).open(self.consumed_path(approval)?) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
 
-    pub fn is_consumed(&self, approval: &str) -> bool {
-        self.dir.join("consumed").join(approval).exists()
+    fn consumed_path(&self, approval: &str) -> Result<PathBuf> {
+        if approval.is_empty() || !approval.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            bail!("bad approval id {}", Shown::new(&format!("{approval:?}")));
+        }
+        Ok(self.dir.join("consumed").join(approval))
+    }
+
+    /// Was `approval` used up? Ok(true) when its entry is there, Ok(false) only when the OS says it is not (NotFound).
+    /// Any other answer (unreadable dir, a path part that is not a dir, an id that is not one) is an Err, never
+    /// "unused": a caller refuses on it (`path.exists()` said false on every error, which read as unused).
+    pub fn is_consumed(&self, approval: &str) -> Result<bool> {
+        let p = self.consumed_path(approval)?;
+        match fs::symlink_metadata(&p) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow!("cannot tell whether approval {approval} was used: {}", Shown::new(&e.to_string()))),
+        }
+    }
+
+    /// Tests read the ledger often; an error there fails the test, never reads as unused.
+    #[cfg(test)]
+    pub fn used(&self, approval: &str) -> bool {
+        self.is_consumed(approval).expect("the consumed ledger is readable")
     }
 }
 
@@ -248,13 +280,63 @@ mod tests {
         assert!(a.accept().is_err(), "and nothing is left over");
     }
 
+    /// Codex on praxis#59 66c9557 (journal.rs:120–126): `exists()` said false on any error, so a record that could not
+    /// be read loaded as an empty one. Only a missing events file is an empty record now.
+    #[test]
+    fn an_unreadable_record_is_an_error_not_an_empty_record() {
+        let t = tempfile::tempdir().unwrap();
+        let j = Journal::open(t.path()).unwrap();
+        assert!(j.load().unwrap().is_empty(), "no events file yet: an empty record");
+        // A symlink to itself cannot be opened by anyone, root included (ELOOP).
+        std::os::unix::fs::symlink("events.jsonl", t.path().join("events.jsonl")).unwrap();
+        let e = j.load().unwrap_err().to_string();
+        assert!(e.contains("the record") && e.contains("could not be read"), "{e}");
+    }
+
     #[test]
     fn consume_is_single_use() {
         let t = tempfile::tempdir().unwrap();
         let j = Journal::open(t.path()).unwrap();
         assert!(j.consume("abc123").unwrap());
         assert!(!j.consume("abc123").unwrap());
-        assert!(j.is_consumed("abc123"));
+        assert!(j.used("abc123"));
+        assert!(!j.is_consumed("never").unwrap());
         assert!(j.consume("../x").is_err());
+        assert!(j.is_consumed("../x").is_err(), "an id that is not one is an error, never unused");
+    }
+
+    /// The ledger read fails closed (Codex on ec70c17, journal.rs:177): `exists()` said false on every I/O error, so an
+    /// unreadable entry read as unused. A `consumed` that is a file makes every lookup under it fail with ENOTDIR (as
+    /// root too), and that is an Err, not Ok(false).
+    #[test]
+    fn an_unreadable_consumed_entry_is_an_error_not_unused() {
+        let t = tempfile::tempdir().unwrap();
+        let j = Journal::open(t.path()).unwrap();
+        assert!(j.consume("abc123").unwrap());
+        fs::remove_dir_all(t.path().join("consumed")).unwrap();
+        fs::write(t.path().join("consumed"), b"not a dir").unwrap();
+        let e = j.is_consumed("abc123").unwrap_err().to_string();
+        assert!(e.contains("cannot tell whether approval abc123 was used"), "{e}");
+        assert!(j.is_consumed("other").is_err());
+    }
+
+    /// A use fact written before facts named their sign still parses, with no sign, and writes back byte for byte, so
+    /// its hash (`nodesync::event_hash`, what sync compares) is unchanged; a new fact carries its sign.
+    #[test]
+    fn an_old_use_fact_without_its_sign_parses_and_hashes_as_it_did() {
+        let old = r#"{"type":"approval-consumed","at":"2026-11-07T10:00:00Z","approval":"class:land/work-desktop","job":"0123456789ab"}"#;
+        let e: Event = serde_json::from_str(old).unwrap();
+        assert_eq!(e, Event::ApprovalConsumed { at: "2026-11-07T10:00:00Z".into(), approval: "class:land/work-desktop".into(), job: "0123456789ab".into(), intent: None });
+        assert_eq!(serde_json::to_string(&e).unwrap(), old);
+        assert_eq!(crate::nodesync::event_hash(&e), sha256_hex(old.as_bytes()));
+        // Through the record too: appended and loaded back, it is the same fact.
+        let t = tempfile::tempdir().unwrap();
+        let j = Journal::open(t.path().join("j")).unwrap();
+        std::fs::write(t.path().join("j/events.jsonl"), format!("{old}\n")).unwrap();
+        assert_eq!(j.load().unwrap(), vec![e]);
+        let new = Event::ApprovalConsumed { at: "2026-12-19T10:00:00Z".into(), approval: "class:land/work-desktop".into(), job: "0123456789ab".into(), intent: Some("aabbccddeeff".into()) };
+        let line = serde_json::to_string(&new).unwrap();
+        assert!(line.ends_with(r#","intent":"aabbccddeeff"}"#), "{line}");
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), new);
     }
 }

@@ -378,20 +378,21 @@ pub fn serve(j: &Journal, cfg: &ServeCfg, input: &mut dyn BufRead, out: &mut dyn
                     }
                 }
                 let o = accept_push(j, &lines, &cfg.node, cfg.allow_secrets)?;
-                writeln!(out, "{}", serde_json::json!({ "ok": true, "accepted": o.accepted, "duplicate": o.duplicate, "rejected": o.rejected }))?;
+                crate::out::json_line_to(out, &serde_json::json!({ "ok": true, "accepted": o.accepted, "duplicate": o.duplicate, "rejected": o.rejected }))?;
             }
             Request::Pull { from } => {
                 let (lines, next) = pull_lines(j, &cfg.node, from)?;
                 for l in lines {
-                    writeln!(out, "{}", serde_json::to_string(&l)?)?;
+                    crate::out::json_line_to(out, &l)?;
                 }
-                writeln!(out, "{}", serde_json::json!({ "ok": true, "next": next }))?;
+                crate::out::json_line_to(out, &serde_json::json!({ "ok": true, "next": next }))?;
             }
         }
         Ok(())
     })();
     if let Err(e) = &r {
-        let _ = writeln!(out, "{}", serde_json::json!({ "ok": false, "error": format!("{e:#}") }));
+        // One line, every hidden character escaped (Shown), then written by the one JSON writer.
+        let _ = crate::out::json_line_to(out, &serde_json::json!({ "ok": false, "error": crate::chitin::Shown::new(&format!("{e:#}")).into_string() }));
     }
     r
 }
@@ -504,9 +505,11 @@ pub fn push_request(local: &Journal, node: &str) -> Result<PushRequest> {
     let dispatched = dispatch(local, node)?;
     let lines = push_lines(local, node)?;
     let events = lines.iter().filter(|l| matches!(l, Line::Event { .. })).count();
-    let mut body = format!("{}\n", serde_json::to_string(&Request::Push)?).into_bytes();
+    // Through the one JSON writer (out::json): lossless, so the node's journal stores the same event.
+    let mut body = crate::out::json_bytes(&Request::Push)?;
+    body.push(b'\n');
     for l in &lines {
-        body.extend_from_slice(serde_json::to_string(l)?.as_bytes());
+        body.extend_from_slice(&crate::out::json_bytes(l)?);
         body.push(b'\n');
     }
     Ok(PushRequest { body, events, dispatched })
@@ -530,7 +533,9 @@ pub fn pull_request(local: &Journal, node: &str) -> Result<Vec<u8>> {
     if !target_ok(node) {
         bail!("node id {node:?} is not a plain name");
     }
-    Ok(format!("{}\n", serde_json::to_string(&Request::Pull { from: read_cursor(local, node) })?).into_bytes())
+    let mut body = crate::out::json_bytes(&Request::Pull { from: read_cursor(local, node) })?;
+    body.push(b'\n');
+    Ok(body)
 }
 
 /// Takes the node's answer to a pull. The cursor moves only after the results are appended. An answer to an older
@@ -692,7 +697,7 @@ mod tests {
         // a bundle that smuggles a job for another node, or a result-type event, is refused by the node
         let other = queue(&w.phobos, spec("other", "echo c", Some("elsewhere"))).unwrap();
         let ev = w.phobos.load().unwrap();
-        let sneaky: Vec<Line> = ev.iter().filter(|e| matches!(e, Event::JobQueued { job, .. } if job.id == other.id)).map(|e| Line::Event { event: e.clone() }).chain(std::iter::once(Line::Event { event: Event::ApprovalConsumed { at: "t".into(), approval: "x".into(), job: ok.id.clone() } })).collect();
+        let sneaky: Vec<Line> = ev.iter().filter(|e| matches!(e, Event::JobQueued { job, .. } if job.id == other.id)).map(|e| Line::Event { event: e.clone() }).chain(std::iter::once(Line::Event { event: Event::ApprovalConsumed { at: "t".into(), approval: "x".into(), job: ok.id.clone(), intent: None } })).collect();
         let o = accept_push(&w.orthrus, &sneaky, "orthrus", true).unwrap();
         assert_eq!(o.accepted, 0);
         assert!(o.rejected.iter().any(|r| r.contains("not placed on orthrus")) && o.rejected.iter().any(|r| r.contains("do not travel")), "{:?}", o.rejected);
@@ -717,7 +722,7 @@ mod tests {
         let rep = crate::report::build_report(&run.id, &crate::report::Timing { wall_s: 5.0, lines: 1, ..Default::default() }, None, None);
         let mut rep = rep;
         rep.node = "orthrus".into();
-        w.orthrus.append(&Event::ApprovalConsumed { at: "2026-11-07T10:00:00Z".into(), approval: "ap1".into(), job: job_id.into() }).unwrap();
+        w.orthrus.append(&Event::ApprovalConsumed { at: "2026-11-07T10:00:00Z".into(), approval: "ap1".into(), job: job_id.into(), intent: None }).unwrap();
         w.orthrus.append(&Event::StateSet { at: "2026-11-07T10:00:00Z".into(), target: job_id.into(), state: State::Running, by: "praxis".into(), reason: "run started".into() }).unwrap();
         w.orthrus.append(&Event::RunRecorded { at: "2026-11-07T10:00:05Z".into(), run: run.clone() }).unwrap();
         w.orthrus.append(&Event::ReportRecorded { at: "2026-11-07T10:00:05Z".into(), report: rep }).unwrap();
@@ -899,13 +904,13 @@ mod tests {
         f.sign_on("home", &job, "a00000000001");
         let e = f.run_on("home", &f.home, &job.id).unwrap_err().to_string();
         assert!(e.contains("placed by the chooser on planar-1 and this node is home; it runs there, once"), "{e}");
-        assert!(!f.home.is_consumed("a00000000001"));
+        assert!(!f.home.used("a00000000001"));
 
         // it runs on planar-1, once
         let planar = f.node("planar-1");
         let r = f.run_on("planar-1", &planar, &job.id).unwrap();
         assert!(r.run.succeeded(), "{}", r.run.summary);
-        assert!(planar.is_consumed("a00000000001"), "the single-use approval is used up where it ran");
+        assert!(planar.used("a00000000001"), "the single-use approval is used up where it ran");
         assert!(f.run_on("planar-1", &planar, &job.id).unwrap_err().to_string().contains("already done"));
         let reps = Snapshot::from_events(&planar.load().unwrap()).q_job_reports(&job.id, crate::fold::Page::first());
         assert_eq!(reps.len(), 1);
@@ -973,7 +978,7 @@ mod tests {
         f.sign_on("exe-1", &job, "a00000000002");
         let e = f.run_on("exe-1", &exe, &job.id).unwrap_err().to_string();
         assert!(e.contains("placed by the chooser on planar-1 and this node is exe-1"), "{e}");
-        assert!(!exe.is_consumed("a00000000002"));
+        assert!(!exe.used("a00000000002"));
         // the node it was sent to takes the same bundle once; a re-send changes nothing
         let planar = f.node("planar-1");
         assert_eq!(accept_push(&planar, &bundle, "planar-1", true).unwrap().accepted, 0, "already taken by the sync above");
@@ -998,7 +1003,7 @@ mod tests {
         f.sign_on("phobos", &job, "a00000000003");
         let e = f.run_on("phobos", &phobos, &job.id).unwrap_err().to_string();
         assert!(e.contains("cannot run on phobos: a phobos node takes no build work"), "{e}");
-        assert!(!phobos.is_consumed("a00000000003"));
+        assert!(!phobos.used("a00000000003"));
         // light work, by contrast, the chooser keeps at home on phobos: a pass to planar-1 sends it nowhere
         let light = anywhere(&f, "light", &[]);
         assert!(sync_node(&f.home, "planar-1", &f.to("planar-1")).unwrap().dispatched.is_empty());
