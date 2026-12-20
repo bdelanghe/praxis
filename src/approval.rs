@@ -416,6 +416,9 @@ pub enum Refusal {
     UseUnknown,
     /// The verb this sign names never starts this job (`verb_takes`): the reason, in that entry point's words.
     NoSuchStart(String),
+    /// A record the decision needs (the signed intents, the used-sign ledger) could not be read. A read error is never
+    /// read as "nothing signed" or "not used": the start is refused and says which record and why.
+    Unreadable(String),
 }
 
 impl fmt::Display for Refusal {
@@ -447,6 +450,7 @@ impl Refusal {
             Refusal::Ticket(why) => write!(f, "START: {why}; a detached run starts only on the ticket its foreground start, at a terminal, issued"),
             Refusal::UseUnknown => write!(f, "USE-UNKNOWN: a run of this job used a sign of this signer under its class, and the record does not say which sign; this one may have been used, so it is not; sign again"),
             Refusal::NoSuchStart(why) => write!(f, "START: {why}"),
+            Refusal::Unreadable(why) => write!(f, "UNREADABLE: {why}; nothing was used or started"),
         }
     }
 }
@@ -513,14 +517,32 @@ pub fn verify_start(intent: &Intent, starter: &Starter) -> Result<(), Refusal> {
 }
 
 /// Reads chitin's signed intents (`$STATE/chitin/jobs/<id>.json`, src/pending.ts `JobRecord`) that name this job,
-/// newest first. A file that does not parse is skipped, never trusted.
-pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
-    let Ok(rd) = std::fs::read_dir(chitin_jobs_dir) else { return vec![] };
-    let mut v: Vec<Intent> = rd
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".json") && e.file_type().map_or(false, |t| t.is_file()))
-        .filter_map(|e| {
-            let j: Value = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
+/// newest first. A file that does not parse is skipped, never trusted. No intents folder yet reads as nothing signed;
+/// any other error reading the folder, an entry or a file is a refusal (`Refusal::Unreadable`), never "nothing signed",
+/// so a signing record that could not be read is never reported as absent.
+pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Result<Vec<Intent>, Refusal> {
+    let unreadable = |what: String, e: std::io::Error| Refusal::Unreadable(format!("chitin's signed intents ({what}) could not be read: {e}"));
+    let rd = match std::fs::read_dir(chitin_jobs_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(unreadable(chitin_jobs_dir.display().to_string(), e)),
+    };
+    let mut files = vec![];
+    for e in rd {
+        let e = e.map_err(|err| unreadable(chitin_jobs_dir.display().to_string(), err))?;
+        if !e.file_name().to_string_lossy().ends_with(".json") {
+            continue;
+        }
+        let t = e.file_type().map_err(|err| unreadable(e.path().display().to_string(), err))?;
+        if t.is_file() {
+            let bytes = std::fs::read(e.path()).map_err(|err| unreadable(e.path().display().to_string(), err))?;
+            files.push(bytes);
+        }
+    }
+    let mut v: Vec<Intent> = files
+        .into_iter()
+        .filter_map(|bytes| {
+            let j: Value = serde_json::from_slice(&bytes).ok()?;
             let text = j.get("text")?.as_str()?.to_string();
             names_job(&text, job_id).then_some(())?;
             let signed = j.get("signed")?;
@@ -535,7 +557,7 @@ pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
         })
         .collect();
     v.sort_by(|a, b| b.signed_at.cmp(&a.signed_at).then(a.id.cmp(&b.id)));
-    v
+    Ok(v)
 }
 
 /// Where a job's sign stands, read from chitin's signed intents and praxis's own single-use ledger. A sign says
@@ -1448,7 +1470,7 @@ mod tests {
         let dir = d.path().join("chitin");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("i1.json"), serde_json::json!({"id":"aabbccddeeff","text":t,"signed":{"at":"2026-11-07T18:08:07Z","verifier":"webauthn"},"closed":null}).to_string()).unwrap();
-        assert_eq!((find_intents(&dir, &a.id).len(), find_intents(&dir, &b.id).len(), find_intents(&dir, &c.id).len()), (1, 1, 0));
+        assert_eq!((find_intents(&dir, &a.id).unwrap().len(), find_intents(&dir, &b.id).unwrap().len(), find_intents(&dir, &c.id).unwrap().len()), (1, 1, 0));
         // the sign link names the batch and the digest of its job lines, nothing else
         let url = batch_sign_url("https://h/sign", &batch).unwrap();
         assert_eq!(url, format!("https://h/sign?batch={}&digest=sha256:{}", batch.id, batch.digest));
@@ -1555,9 +1577,51 @@ mod tests {
         fs::write(d.path().join("aabbccddeeff.json"), good.to_string()).unwrap();
         fs::write(d.path().join("junk.json"), "not json").unwrap();
         fs::write(d.path().join("other.json"), serde_json::json!({"id":"112233445566","text":"praxis-job: ffffffffffff","signed":{"at":"2026-11-07T18:08:07Z"}}).to_string()).unwrap();
-        let v = find_intents(d.path(), "0123456789ab");
+        let v = find_intents(d.path(), "0123456789ab").unwrap();
         assert_eq!(v.len(), 1);
         assert_eq!((v[0].id.as_str(), v[0].signed_at, v[0].signer.as_str(), v[0].verifier.as_str(), v[0].closed), ("aabbccddeeff", 1_794_074_887, "bobby", "webauthn", false));
-        assert!(find_intents(&d.path().join("missing"), "0123456789ab").is_empty());
+        assert!(find_intents(&d.path().join("missing"), "0123456789ab").unwrap().is_empty());
+    }
+
+    /// Codex on praxis#59 66c9557 (approval.rs:517–523): a read error in the intents folder was "nothing signed". Now
+    /// only a missing folder reads as nothing signed; a folder that cannot be read, or an intent file that cannot be
+    /// read, is `Refusal::Unreadable`, and `pick` and `authorize` refuse on it and use nothing up.
+    #[test]
+    fn an_unreadable_intents_folder_or_file_is_a_refusal_not_nothing_signed() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let not_a_dir = d.path().join("jobs");
+        fs::write(&not_a_dir, b"a file where the folder should be").unwrap();
+        let e = find_intents(&not_a_dir, "0123456789ab").unwrap_err();
+        assert!(matches!(e, Refusal::Unreadable(_)) && e.to_string().starts_with("UNREADABLE: chitin's signed intents"), "{e}");
+        let dir = d.path().join("jobs2");
+        fs::create_dir(&dir).unwrap();
+        let locked = dir.join("aabbccddeeff.json");
+        fs::write(&locked, b"{}").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads a mode-000 file; CI's build user does not. The folder case above holds either way.
+        if fs::read(&locked).is_err() {
+            let e = find_intents(&dir, "0123456789ab").unwrap_err();
+            assert!(matches!(e, Refusal::Unreadable(_)) && e.to_string().contains("aabbccddeeff.json"), "{e}");
+        }
+    }
+
+    /// The used-sign ledger: a read error is never "unused", so `pick` and `authorize` refuse (USE-UNKNOWN on this branch)
+    /// a sign whose use cannot be read (before, `exists()` said false and the sign read as unused).
+    #[test]
+    fn an_unreadable_used_sign_ledger_refuses_the_start() {
+        let d = tempfile::tempdir().unwrap();
+        let jr = Journal::open(d.path()).unwrap();
+        let j = job("0123456789ab", "t", None, false);
+        let i = vec![Intent { id: "i1".into(), text: intent_text(&j), signed_at: 1000, signer: APPROVER.into(), verifier: "external-signer".into(), closed: false }];
+        let me = at_terminal();
+        assert!(pick(&j, &i, &jr, &me, 1100, Mode::Apply).is_ok(), "readable: the sign holds");
+        fs::remove_dir_all(d.path().join("consumed")).unwrap();
+        fs::write(d.path().join("consumed"), b"not a dir").unwrap();
+        for e in [pick(&j, &i, &jr, &me, 1100, Mode::Apply).unwrap_err(), authorize(&j, &i, &jr, &me, 1100, Mode::Apply).unwrap_err()] {
+            // On this branch the ledger is read through `ops::sign_use`: an unreadable ledger is `Use::Unknown`, which
+            // the gate refuses as USE-UNKNOWN (never unused), the same refusal a start gets.
+            assert!(matches!(e, Refusal::UseUnknown) && e.to_string().starts_with("USE-UNKNOWN:"), "{e}");
+        }
     }
 }
