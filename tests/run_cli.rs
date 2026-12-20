@@ -247,7 +247,11 @@ fn a_dry_run_of_a_job_without_a_dry_mode_runs_nothing_and_still_prints_the_apply
     assert!(!dry.status.success(), "{}", text(&dry));
     let err = String::from_utf8_lossy(&dry.stderr).to_string();
     assert!(err.contains("declares no dry mode"), "{err}");
-    assert_eq!(err.trim_end().lines().last(), Some("praxis run tidy/plain --apply"), "{err}");
+    // One error line, which ends with the apply command (every printed error is one line: main.rs:455).
+    let lines: Vec<&str> = err.lines().filter(|l| l.starts_with("praxis: ")).collect();
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(lines[0].starts_with(&format!("praxis: job {id} declares no dry mode (queue --dry-mode)")), "{err}");
+    assert!(lines[0].ends_with(", then apply with: praxis run tidy/plain --apply"), "{err}");
     assert!(!marker.exists(), "the script ran on a dry run");
     assert_eq!(state(t.path(), &id), "waiting");
 }
@@ -472,7 +476,9 @@ fn start_script_is_start_run_dry_by_default_signed_and_started_detached_under_it
     let err = String::from_utf8_lossy(&dry.stderr).to_string();
     assert!(!dry.status.success(), "a job without a dry mode is not run dry: {}", text(&dry));
     assert!(err.contains("queued job ") && err.contains(" for land/thing") && err.contains("asked for over chitin"), "{err}");
-    assert_eq!(err.trim_end().lines().last(), Some("praxis run land/thing --apply"), "{err}");
+    // Every printed error is one line (main.rs:455), so the apply line ends the last line rather than being it.
+    let last = err.trim_end().lines().last().unwrap_or_default();
+    assert!(last.starts_with("praxis: ") && last.ends_with(", then apply with: praxis run land/thing --apply"), "{err}");
     assert!(!marker.exists(), "a dry start ran the script");
     assert!(fs::read_to_string(&asked).unwrap().contains("praxis-job: "), "the signature was asked for");
     let shown: serde_json::Value = serde_json::from_slice(&praxis(t.path(), &["show", "land/thing", "--json"]).stdout).unwrap();
@@ -564,7 +570,7 @@ fn starting_a_running_name_again_is_refused_with_the_live_runs_status_line() {
     while !fs::read_to_string(&log).unwrap_or_default().contains("step one") && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let now = format!("\n  now: land/busy: running, apply, on unannounced (session), run {rid}; last line: step one: waiting on CI");
+    let now = format!("; now: land/busy: running, apply, on unannounced (session), run {rid}; last line: step one: waiting on CI");
 
     // The same start again (Bobby re-ran his --apply line): refused, and the refusal says where the run is.
     let again = praxis(t.path(), &["start-script", &s, "--apply", "--no-report"]);

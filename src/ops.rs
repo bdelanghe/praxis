@@ -668,13 +668,15 @@ pub fn run_count(j: &Journal, runs_dir: &std::path::Path) -> Result<usize> {
     Ok(snap.run_count() + crate::live::legacy_rows(runs_dir).len())
 }
 
-/// `"\n  now: <its praxis runs line>"` for job `job`'s live run (its newest start without an end), else "". A refusal
+/// `"; now: <its praxis runs line>"` for job `job`'s live run (its newest start without an end), else "". A refusal
 /// because a job or name is already running ends with it, so starting again shows where the run is and what it last said.
 pub fn now_line(j: &Journal, snap: &Snapshot, job: &str) -> String {
     let Some(start) = snap.starts.iter().rev().find(|s| s.job == job && snap.run_end(&s.id).is_none()) else { return String::new() };
     let Some(mut row) = snap.run_row(&start.id) else { return String::new() };
     row.last_line = last_line(j, snap, &row);
-    format!("\n  now: {}", run_list_line(&row))
+    // Joined with "; ", not a newline: it ends an error, and every printed error is one line (main.rs:455 escapes a
+    // newline as `\u{000A}`).
+    format!("; now: {}", run_list_line(&row))
 }
 
 /// A live run's newest log line; an ended run's newest line of output, else what its end says. One line,

