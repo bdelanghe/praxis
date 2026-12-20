@@ -357,7 +357,7 @@ pub fn start_lock(j: &Journal) -> Result<std::fs::File> {
 /// The ticket is `approval::StartTicket`: it also names the approval and the start that checked it, and is issued
 /// once, by this start, only when the signature passes for it now (`approval::foreground_start_ticket`).
 pub fn detached_start_ticket(j: &Journal, job: &Job, inputs: &BTreeMap<String, String>, run_id: &str, ctx: &RunCtx) -> Result<String> {
-    let intents = approval::find_intents(&ctx.chitin_jobs_dir, &job.id);
+    let intents = approval::find_intents(&ctx.chitin_jobs_dir, &job.id).map_err(|e| anyhow!("{e}"))?;
     let t = approval::foreground_start_ticket(job, inputs, run_id, &intents, j, &ctx.starter, clock::now_secs()).map_err(|e| anyhow!("{e}"))?;
     Ok(serde_json::to_string(&t)?)
 }
@@ -526,22 +526,25 @@ pub fn stop(j: &Journal, key: &str, node: &str, caller_env: &BTreeMap<String, St
 /// name, found again each pass (a name may still be running under a newer record than when this started).
 fn follow_legacy(key: &str, runs_dir: &std::path::Path, out: &mut dyn FnMut(&str)) -> Result<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let find = || -> Option<crate::fold::RunRow> {
-        let rows = crate::live::legacy_rows(runs_dir);
-        rows.iter().find(|r| r.id == key).or_else(|| rows.iter().find(|r| r.name == key)).cloned()
+    let find = || -> Result<Option<crate::fold::RunRow>> {
+        let rows = crate::live::legacy_rows(runs_dir)?;
+        Ok(rows.iter().find(|r| r.id == key).or_else(|| rows.iter().find(|r| r.name == key)).cloned())
     };
-    let row = find().ok_or_else(|| anyhow!("no run has the id or name {key:?}; see praxis runs"))?;
+    let row = find()?.ok_or_else(|| anyhow!("no run has the id or name {key:?}; see praxis runs"))?;
     if row.log.is_empty() {
         out("this run has no log file (start-run.sh did not record one); praxis log shows nothing for it");
     }
     let (mut at, mut partial) = (0u64, String::new());
     loop {
-        let row = find().ok_or_else(|| anyhow!("run {key:?}'s record is gone"))?;
+        let row = find()?.ok_or_else(|| anyhow!("run {key:?}'s record is gone"))?;
         let ended = row.state != crate::model::RunState::Running;
         if !row.log.is_empty() {
-            if let Ok(mut f) = std::fs::File::open(&row.log) {
-                let mut b = vec![];
-                if f.seek(SeekFrom::Start(at)).is_ok() && f.read_to_end(&mut b).is_ok() {
+            // A log not written yet is waited for; a log that is there and cannot be read ends the follow with why,
+            // never a quiet follow that reads as "no output".
+            match std::fs::File::open(&row.log) {
+                Ok(mut f) => {
+                    let mut b = vec![];
+                    f.seek(SeekFrom::Start(at)).and_then(|_| f.read_to_end(&mut b)).map_err(|e| anyhow!("run {}'s log {} could not be read: {e}", row.id, row.log))?;
                     at += b.len() as u64;
                     partial.push_str(&String::from_utf8_lossy(&b));
                     while let Some(i) = partial.find('\n') {
@@ -549,6 +552,8 @@ fn follow_legacy(key: &str, runs_dir: &std::path::Path, out: &mut dyn FnMut(&str
                         out(line.trim_end_matches(['\n', '\r']));
                     }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => bail!("run {}'s log {} could not be read: {e}", row.id, row.log),
             }
         }
         if ended {
@@ -564,7 +569,7 @@ fn follow_legacy(key: &str, runs_dir: &std::path::Path, out: &mut dyn FnMut(&str
 /// `stop`'s fallback for a key no Praxis-native run has: the newest open legacy record matching it by id or
 /// name. Sends SIGTERM and waits for job-name.sh's own record to show it ended; never writes `$RUNS_DIR` itself.
 fn stop_legacy(key: &str, caller_env: &BTreeMap<String, String>, runs_dir: &std::path::Path) -> Result<String> {
-    let rows = crate::live::legacy_rows(runs_dir);
+    let rows = crate::live::legacy_rows(runs_dir)?;
     let row = rows
         .iter()
         .find(|r| r.id == key)
@@ -585,7 +590,7 @@ fn stop_legacy(key: &str, caller_env: &BTreeMap<String, String>, runs_dir: &std:
     }
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        let row = crate::live::legacy_rows(runs_dir).into_iter().find(|r| r.id == id);
+        let row = crate::live::legacy_rows(runs_dir)?.into_iter().find(|r| r.id == id);
         match &row {
             Some(r) if r.state != crate::model::RunState::Running => return Ok(run_list_line(r)),
             _ if !pid_alive(pid) => return Ok(format!("sent SIGTERM to run {id} (pid {pid}); its process ended, waiting for job-name.sh to record it")),
@@ -618,9 +623,12 @@ pub fn follow(j: &Journal, key: &str, node: &str, runs_dir: &std::path::Path, ou
     loop {
         // Look for the end before reading, so every line written before it is read.
         let ended = Snapshot::from_events(&j.load()?).run_end(&s.id).is_some();
-        if let Ok(mut f) = std::fs::File::open(&s.log) {
-            let mut b = vec![];
-            if f.seek(SeekFrom::Start(at)).is_ok() && f.read_to_end(&mut b).is_ok() {
+        // As in follow_legacy: a log not written yet (or none, a terminal run) is waited for; a log that is there and
+        // cannot be read ends the follow with why, never a quiet follow that reads as "no output".
+        match std::fs::File::open(&s.log) {
+            Ok(mut f) => {
+                let mut b = vec![];
+                f.seek(SeekFrom::Start(at)).and_then(|_| f.read_to_end(&mut b)).map_err(|e| anyhow!("run {}'s log {} could not be read: {e}", s.id, s.log))?;
                 at += b.len() as u64;
                 partial.push_str(&String::from_utf8_lossy(&b));
                 while let Some(i) = partial.find('\n') {
@@ -628,6 +636,8 @@ pub fn follow(j: &Journal, key: &str, node: &str, runs_dir: &std::path::Path, ou
                     out(line.trim_end_matches(['\n', '\r']));
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => bail!("run {}'s log {} could not be read: {e}", s.id, s.log),
         }
         if ended {
             if !partial.is_empty() {
@@ -651,15 +661,14 @@ pub fn runs(j: &Journal, node: &str, page: crate::fold::Page, runs_dir: &std::pa
     mark_stale(j, node)?;
     let snap = Snapshot::from_events(&j.load()?);
     let mut all = snap.all_run_rows();
-    all.extend(crate::live::legacy_rows(runs_dir));
+    all.extend(crate::live::legacy_rows(runs_dir)?);
     all.sort_by(|a, b| b.started_at.cmp(&a.started_at));
     let mut rows = page.apply(all);
     for r in &mut rows {
         if r.source.is_empty() {
             r.last_line = last_line(j, &snap, r);
         } else if r.state == crate::model::RunState::Running {
-            let newest = |text: &str| text.lines().rev().map(str::trim_end).find(|l| !l.is_empty()).map(String::from);
-            r.last_line = tail_of(&r.log).and_then(|t| newest(&t)).unwrap_or_else(|| "no output yet".into());
+            r.last_line = log_last_line(&r.log);
         }
     }
     Ok(rows)
@@ -668,7 +677,7 @@ pub fn runs(j: &Journal, node: &str, page: crate::fold::Page, runs_dir: &std::pa
 /// How many rows `runs` would page over: Praxis's own plus the legacy ones at `runs_dir`.
 pub fn run_count(j: &Journal, runs_dir: &std::path::Path) -> Result<usize> {
     let snap = Snapshot::from_events(&j.load()?);
-    Ok(snap.run_count() + crate::live::legacy_rows(runs_dir).len())
+    Ok(snap.run_count() + crate::live::legacy_rows(runs_dir)?.len())
 }
 
 /// `"\n  now: <its praxis runs line>"` for job `job`'s live run (its newest start without an end), else "". A refusal
@@ -683,14 +692,14 @@ pub fn now_line(j: &Journal, snap: &Snapshot, job: &str) -> String {
 /// A live run's newest log line; an ended run's newest line of output, else what its end says. One line,
 /// control characters shown as text, cut at 160 characters.
 fn last_line(j: &Journal, snap: &Snapshot, row: &crate::fold::RunRow) -> String {
-    let newest = |text: &str| text.lines().rev().map(str::trim_end).find(|l| !l.is_empty()).map(String::from);
     let line = match snap.run_end(&row.id) {
-        None => tail_of(&row.log).and_then(|t| newest(&t)).unwrap_or_else(|| "no output yet".into()),
-        Some(run) => {
-            let out = if run.output_bytes > 0 { j.get_blob(&run.output_digest).ok() } else { None };
-            out.and_then(|b| String::from_utf8_lossy(&b).lines().rev().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find_map(|v| v["line"].as_str().filter(|s| !s.trim().is_empty()).map(String::from)))
-                .unwrap_or_else(|| run.summary.clone())
-        }
+        None => log_last_line(&row.log),
+        // An output blob that cannot be read says so; its summary is not put in its place as if it were the output.
+        Some(run) if run.output_bytes > 0 => match j.get_blob(&run.output_digest) {
+            Ok(b) => String::from_utf8_lossy(&b).lines().rev().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find_map(|v| v["line"].as_str().filter(|s| !s.trim().is_empty()).map(String::from)).unwrap_or_else(|| run.summary.clone()),
+            Err(e) => format!("its recorded output could not be read: {e:#}"),
+        },
+        Some(run) => run.summary.clone(),
     };
     let line = visible(&line).replace('\t', " ");
     if line.chars().count() > 160 {
@@ -700,18 +709,34 @@ fn last_line(j: &Journal, snap: &Snapshot, row: &crate::fold::RunRow) -> String 
     }
 }
 
-/// The last 64 KiB of a file, if it can be read.
-fn tail_of(path: &str) -> Option<String> {
+/// A live run's newest non-empty log line, "no output yet" when it has no log or wrote nothing, and what went wrong when
+/// its log is there and cannot be read (never "no output yet" for a log that could not be read).
+fn log_last_line(path: &str) -> String {
+    match tail_of(path) {
+        Ok(Some(t)) => t.lines().rev().map(str::trim_end).find(|l| !l.is_empty()).map(String::from).unwrap_or_else(|| "no output yet".into()),
+        Ok(None) => "no output yet".into(),
+        Err(e) => e,
+    }
+}
+
+/// The last 64 KiB of a file: None when there is no file (no path, or not written yet), Err with why when it is
+/// there and cannot be read.
+fn tail_of(path: &str) -> std::result::Result<Option<String>, String> {
     use std::io::{Read, Seek, SeekFrom};
     if path.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let mut f = std::fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    f.seek(SeekFrom::Start(len.saturating_sub(64 * 1024))).ok()?;
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("its log could not be read: {e}")),
+    };
     let mut b = vec![];
-    f.read_to_end(&mut b).ok()?;
-    Some(String::from_utf8_lossy(&b).into_owned())
+    f.metadata()
+        .and_then(|m| f.seek(SeekFrom::Start(m.len().saturating_sub(64 * 1024))))
+        .and_then(|_| f.read_to_end(&mut b))
+        .map_err(|e| format!("its log could not be read: {e}"))?;
+    Ok(Some(String::from_utf8_lossy(&b).into_owned()))
 }
 
 /// One plain line per run, name first, for `praxis runs`: no table and no columns, so it reads the same to a
@@ -784,7 +809,7 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
     // fleet:job-name/1: one live run per name, Praxis's or start-run.sh's (crate::live, the check both ask), and no
     // start of either while two open jobs share it (a sync from another node can bring a second one in; queue alone never makes one).
     if !job.name.is_empty() {
-        if let Some(why) = crate::live::check(snap, &ctx.runs_dir, &job.name, &job.id) {
+        if let Some(why) = crate::live::check(snap, &ctx.runs_dir, &job.name, &job.id)? {
             // A live Praxis run of the name also says where it is (its praxis runs line).
             let live = snap.open_named(&job.name).into_iter().find(|o| o.id != job.id && snap.state_of(&o.id) == State::Running);
             bail!("{why}{}", live.map(|o| now_line(j, snap, &o.id)).unwrap_or_default());
@@ -812,7 +837,7 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
             bail!("step {} of the sitting waits for earlier step {} ({})", r.ord, prior.sitting.as_ref().map_or(0, |x| x.ord), prior.title);
         }
     }
-    let intents = approval::find_intents(&ctx.chitin_jobs_dir, id);
+    let intents = approval::find_intents(&ctx.chitin_jobs_dir, id).map_err(|e| anyhow!("{e}"))?;
     let now = clock::now_secs();
     let seats = class_seats(ctx, snap, &job, now);
     let intent = approval::pick_as(&job, &intents, j, &ctx.starter, now, mode, seats.as_deref()).map_err(|e: Refusal| anyhow!("{e}"))?;
@@ -859,7 +884,7 @@ pub fn check_placement(job: &Job, node_id: &str) -> Result<()> {
 /// A refusal is a fact too, so "why did nothing happen" has an answer in the record.
 /// The signature an apply of `job` would use, if one is waiting among chitin's signed intents; nothing is used up.
 pub fn signature(j: &Journal, job: &Job, chitin_jobs_dir: &std::path::Path, starter: &Starter, mode: Mode) -> std::result::Result<approval::Intent, Refusal> {
-    approval::pick(job, &approval::find_intents(chitin_jobs_dir, &job.id), j, starter, clock::now_secs(), mode)
+    approval::pick(job, &approval::find_intents(chitin_jobs_dir, &job.id)?, j, starter, clock::now_secs(), mode)
 }
 
 fn record_refusal(j: &Journal, job: &Job, ctx: &RunCtx, e: anyhow::Error) -> anyhow::Error {
@@ -946,7 +971,9 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     // Running leaves nothing held. Its end is the Run below.
     let rid = ctx.run_id.clone().unwrap_or_else(|| new_id(&format!("run|{id}")));
     let log = run_log_path(j, &rid);
-    let log = if log.exists() { log.to_string_lossy().to_string() } else { String::new() };
+    // The start records its log only when the log is there; a log path that cannot be checked refuses the start rather
+    // than record a run with no log.
+    let log = if log.try_exists().map_err(|e| anyhow!("run {rid}'s log {} could not be checked: {e}", log.display()))? { log.to_string_lossy().to_string() } else { String::new() };
     let start = RunStart { id: rid.clone(), job: job.id.clone(), name: job.name.clone(), command: start_command(&snap, &job, !dry, &ctx.inputs), owner: owner_of(&ctx.caller_env), dry, node: ctx.node_id.clone(), boundary: job.manifest.boundary, pid: std::process::id(), log, started_at: clock::now_iso() };
     j.append(&Event::RunStarted { at: clock::now_iso(), start: start.clone() })?;
     if !dry {
@@ -1183,7 +1210,7 @@ mod tests {
         sign(&w, &job, "aabbccddeeff");
         // the run needs an input nobody gave: refused before anything is used up
         assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("input WHO is required"));
-        assert!(!w.j.is_consumed("aabbccddeeff"));
+        assert!(!w.j.used("aabbccddeeff"));
     }
 
     #[test]
@@ -1259,7 +1286,7 @@ mod tests {
         set(&w.j, &theirs.id, State::Running, "praxis", "run started").unwrap();
         let e = run_job(&w.j, &mine.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("is live") && e.contains(&theirs.id), "{e}");
-        assert!(!w.j.is_consumed("aabbccddeeff"), "a refused start does not use the signature");
+        assert!(!w.j.used("aabbccddeeff"), "a refused start does not use the signature");
         set(&w.j, &theirs.id, State::Done, "praxis", "exit 0").unwrap();
         assert!(run_job(&w.j, &mine.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
     }
@@ -1276,7 +1303,7 @@ mod tests {
         crate::live::tests::record(&w.ctx.runs_dir, "20261210T120000Z-land-home", serde_json::json!({"name": "land/home", "kind": "LAND-home", "pid": c.id(), "state": "running"}));
         let e = run_job(&w.j, &mine.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("is live") && e.contains("start-run run 20261210T120000Z-land-home"), "{e}");
-        assert!(!w.j.is_consumed("aabbccddeef0"), "a refused start does not use the signature");
+        assert!(!w.j.used("aabbccddeef0"), "a refused start does not use the signature");
         // the shell run ends without writing its end (its record still says running): it is stale, not live
         crate::live::tests::end(c);
         assert!(run_job(&w.j, &mine.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
@@ -1343,10 +1370,10 @@ mod tests {
         let e = run_job(&w.j, &start.id, &w.ctx, &mut |_, l| ran.push(l.to_string())).map(|r| r.run.summary).unwrap_err().to_string();
         assert!(e.contains("retired") && e.contains("the plan changed"), "{e}");
         assert!(ran.is_empty(), "a step of a retired sitting printed {ran:?}");
-        assert!(!w.j.is_consumed("a00000000001"), "the refusal does not use up the signature");
+        assert!(!w.j.used("a00000000001"), "the refusal does not use up the signature");
         let e = resume(&w.j, &hands.id, &w.ctx).unwrap_err().to_string();
         assert!(e.contains("retired"), "{e}");
-        assert!(!w.j.is_consumed("b00000000001"));
+        assert!(!w.j.used("b00000000001"));
     }
 
     #[test]
@@ -1390,7 +1417,7 @@ mod tests {
         sign(&w, &step, "c00000000001");
         let e = resume(&w.j, &step.id, &w.ctx).unwrap_err().to_string();
         assert!(e.contains("not waiting for hands yet"), "{e}");
-        assert!(!w.j.is_consumed("c00000000001"), "a refused resume leaves Bobby's signature usable");
+        assert!(!w.j.used("c00000000001"), "a refused resume leaves Bobby's signature usable");
     }
 
     #[test]
@@ -1402,7 +1429,7 @@ mod tests {
         sign(&w, &job, "aabbccddeeff");
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("placed on orthrus") && e.contains("test-node"), "{e}");
-        assert!(!w.j.is_consumed("aabbccddeeff"));
+        assert!(!w.j.used("aabbccddeeff"));
         assert!(Snapshot::from_events(&w.j.load().unwrap()).q_job_runs(&job.id, crate::fold::Page::first()).is_empty(), "not even a refusal run: it was never this node's job");
         for ok in [Some("test-node"), Some("anywhere"), None] {
             let mut s = spec(&w, "here", "echo hi");
@@ -1427,7 +1454,7 @@ mod tests {
         sign(&w, &build, "b00000000001");
         let e = run_job(&w.j, &build.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("cannot run on test-node") && e.contains("no build work"), "{e}");
-        assert!(!w.j.is_consumed("b00000000001") && runs(&build.id) == 0);
+        assert!(!w.j.used("b00000000001") && runs(&build.id) == 0);
         // other heavy work runs here, one job at a time: the second waits with its signature unused
         let first = heavy("first", "heavy");
         let second = heavy("second", "heavy");
@@ -1435,7 +1462,7 @@ mod tests {
         sign(&w, &second, "b00000000002");
         let e = run_job(&w.j, &second.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains(&format!("waits: heavy job {} is running on test-node", first.id)), "{e}");
-        assert!(!w.j.is_consumed("b00000000002"));
+        assert!(!w.j.used("b00000000002"));
         // light work does not wait for it
         let mut light = spec(&w, "light", "echo light");
         light.runs_on = Some("anywhere".into());
@@ -1505,7 +1532,7 @@ mod tests {
         w.ctx.secret_source = Box::new(crate::secrets::tests::Fake(BTreeMap::new()));
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("op-item"), "{e}");
-        assert!(!w.j.is_consumed("aabbccddeeff"));
+        assert!(!w.j.used("aabbccddeeff"));
         // found: runs, output scrubbed, nothing secret in the journal
         w.ctx.secret_source = Box::new(Counting(calls.clone()));
         let mut lines = vec![];
@@ -1538,7 +1565,7 @@ mod tests {
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).map(|r| r.run.summary).unwrap_err().to_string();
         assert!(e.contains("retired") && e.contains("changed my mind"), "{e}");
         assert!(lines.is_empty(), "the retired job printed {lines:?}");
-        assert!(!w.j.is_consumed("aabbccddeeff"), "the signature is not used up by a run that did not start");
+        assert!(!w.j.used("aabbccddeeff"), "the signature is not used up by a run that did not start");
         let snap = Snapshot::from_events(&w.j.load().unwrap());
         assert_eq!(snap.state_of(&job.id), State::Retired);
         assert!(snap.q_job_runs(&job.id, crate::fold::Page::first()).iter().all(|r| r.is_refusal()), "only the refusal is on the record");
@@ -1562,7 +1589,7 @@ mod tests {
         assert!(r.run.succeeded() && r.run.dry, "{}", r.run.summary);
         assert_eq!(lines, vec!["mode=dry"]);
         assert_eq!(r.apply_line.as_deref(), Some(format!("praxis run {} --apply", job.name).as_str()));
-        assert!(!w.j.is_consumed("aabbccddeeff"), "a dry run does not use the signature up");
+        assert!(!w.j.used("aabbccddeeff"), "a dry run does not use the signature up");
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&job.id), State::Waiting, "a dry run does not move the job");
 
         w.ctx.apply = true;
@@ -1570,7 +1597,7 @@ mod tests {
         let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
         assert!(r.run.succeeded() && !r.run.dry && r.apply_line.is_none());
         assert_eq!(lines, vec!["mode=apply"]);
-        assert!(w.j.is_consumed("aabbccddeeff"));
+        assert!(w.j.used("aabbccddeeff"));
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&job.id), State::Done);
     }
 
@@ -1591,7 +1618,7 @@ mod tests {
         let snap = Snapshot::from_events(&w.j.load().unwrap());
         assert!(snap.q_job_runs(&job.id, crate::fold::Page::first()).is_empty());
         assert_eq!(snap.state_of(&job.id), State::Waiting);
-        assert!(!w.j.is_consumed("aabbccddeeff"));
+        assert!(!w.j.used("aabbccddeeff"));
     }
 
     #[test]
@@ -1608,7 +1635,7 @@ mod tests {
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap_err().to_string();
         assert!(e.contains("MODE"), "{e}");
         assert!(lines.is_empty());
-        assert!(!w.j.is_consumed("aabbccddeeff"));
+        assert!(!w.j.used("aabbccddeeff"));
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&job.id), State::Waiting);
     }
 
@@ -1621,7 +1648,7 @@ mod tests {
         assert!(Snapshot::from_events(&w.j.load().unwrap()).q_job_runs(&job.id, crate::fold::Page::first())[0].is_refusal(), "the refusal is on the record");
         sign(&w, &job, "aabbccddeeff");
         check_start(&w.j, &job.id, &w.ctx).unwrap();
-        assert!(!w.j.is_consumed("aabbccddeeff"), "checking a start uses nothing up");
+        assert!(!w.j.used("aabbccddeeff"), "checking a start uses nothing up");
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&job.id), State::Waiting);
         w.ctx.run_id = Some("0123456789ab".into());
         let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap();
@@ -1730,7 +1757,7 @@ mod tests {
         w.ctx.apply = true;
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("is live") && e.contains("dddddddddddd") && e.contains("dry"), "{e}");
-        assert!(!w.j.is_consumed("aabbccddeeff"), "a refused start does not use the signature");
+        assert!(!w.j.used("aabbccddeeff"), "a refused start does not use the signature");
     }
 
     #[test]
@@ -1815,7 +1842,7 @@ mod tests {
         let mut lines = vec![];
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap_err().to_string();
         assert!(e.starts_with("START") && e.contains("no terminal"), "{e}");
-        assert!(lines.is_empty() && !w.j.is_consumed("aabbccddeeff"), "nothing ran and the approval is still Bobby's");
+        assert!(lines.is_empty() && !w.j.used("aabbccddeeff"), "nothing ran and the approval is still Bobby's");
         let snap = Snapshot::from_events(&w.j.load().unwrap());
         assert_eq!(snap.state_of(&job.id), State::Waiting);
         let tried = snap.q_job_runs(&job.id, crate::fold::Page::first());
@@ -1858,7 +1885,7 @@ mod tests {
         w.ctx.starter = bobby.clone();
         let e = run_job(&w.j, &phone.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.starts_with("START") && e.contains("serve-starts on test-node"), "{e}");
-        assert!(!w.j.is_consumed("112233445566"));
+        assert!(!w.j.used("112233445566"));
         w.ctx.starter = pass.clone();
         let look = serve_starts(&w.j, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
         assert_eq!(look.started.len(), 1, "{look:?}");
@@ -1878,7 +1905,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         // the job signed for a terminal start was never started by the pass; its approval is still Bobby's
         assert_eq!(snap.state_of(&hands_on.id), State::Waiting);
-        assert!(snap.q_job_runs(&hands_on.id, crate::fold::Page::first()).is_empty() && !w.j.is_consumed("aabbccddeeff"));
+        assert!(snap.q_job_runs(&hands_on.id, crate::fold::Page::first()).is_empty() && !w.j.used("aabbccddeeff"));
         w.ctx.starter = bobby;
         assert!(run_job(&w.j, &hands_on.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded(), "and Bobby starts it at a terminal");
     }
@@ -1923,7 +1950,7 @@ mod tests {
         sign(&w, &gone, "334455667788");
         let e = run_job(&w.j, &gone.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
         assert!(e.contains("no agent socket here"), "{e}");
-        assert!(!w.j.is_consumed("334455667788"));
+        assert!(!w.j.used("334455667788"));
     }
 
     #[test]
@@ -1958,7 +1985,7 @@ mod tests {
         if crate::sandbox::available() {
             // one signature, but the sitting's order still holds and a refused start uses nothing up
             assert!(run_job(&w.j, &second.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("waits for earlier step"));
-            assert!(!w.j.is_consumed(&format!("abababababab_{}", second.id)));
+            assert!(!w.j.used(&format!("abababababab_{}", second.id)));
             let mut lines = vec![];
             for j in [&first, &second] {
                 let r = run_job(&w.j, &j.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap();
@@ -1967,14 +1994,14 @@ mod tests {
             assert_eq!(lines, vec!["first", "second"]);
             let snap = Snapshot::from_events(&w.j.load().unwrap());
             assert_eq!(snap.sitting_state(&s.id), State::Done);
-            assert!(w.j.is_consumed(&format!("abababababab_{}", first.id)) && w.j.is_consumed(&format!("abababababab_{}", second.id)));
+            assert!(w.j.used(&format!("abababababab_{}", first.id)) && w.j.used(&format!("abababababab_{}", second.id)));
             // a job already done is not signed again
             assert!(queue_batch(&w.j, &[first.id.clone()]).unwrap_err().to_string().contains("is done"));
         } else {
             // no sandbox here: the batched jobs are refused, never run uncontained, and nothing is used up
             let e = run_job(&w.j, &first.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
             assert!(e.contains("boundary sandbox needs"), "{e}");
-            assert!(!w.j.is_consumed(&format!("abababababab_{}", first.id)));
+            assert!(!w.j.used(&format!("abababababab_{}", first.id)));
         }
         // the widenings were named, not signed: each waits for its own signature
         for (j, id) in [(&wide, "cdcdcdcdcdcd"), (&undeclared, "efefefefefef")] {
