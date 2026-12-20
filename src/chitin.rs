@@ -66,7 +66,7 @@ const DEFAULT_IGNORABLE: &[(u32, u32)] = &[
 /// Does `c` change how text around it is shown rather than show itself? By category: Cc (`char::is_control`), Cf
 /// (`FORMAT_CHARS`), the line and paragraph separators U+2028 and U+2029 (Zl, Zp), and every Default_Ignorable_Code_Point
 /// (`DEFAULT_IGNORABLE`), which a renderer may draw as nothing.
-fn hidden(c: char) -> bool {
+pub fn hidden(c: char) -> bool {
     let u = c as u32;
     let any = |t: &[(u32, u32)]| t.iter().any(|&(lo, hi)| (lo..=hi).contains(&u));
     c.is_control() || u == 0x2028 || u == 0x2029 || any(FORMAT_CHARS) || any(DEFAULT_IGNORABLE)
@@ -86,10 +86,43 @@ fn escape_char(c: char, keep: impl Fn(char) -> bool) -> String {
     if hidden(c) && !keep(c) { format!("\\u{{{:04X}}}", c as u32) } else { c.to_string() }
 }
 
-/// `s` escaped and cut to at most `max` characters, an ellipsis marking a cut. Each character is escaped on its own and
-/// kept or dropped whole, so a cut never falls inside a `\u{XXXX}` and never leaves a half escape that reads as text.
+/// The length in bytes of an escape `\u{X…}` (4 to 6 uppercase hex digits, the form `escape_char` writes) at the start
+/// of `s`, or None when `s` does not start with one. All of its bytes are ASCII, so the length is also its char count.
+fn escape_at(s: &str) -> Option<usize> {
+    let rest = s.strip_prefix("\\u{")?;
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(b)).count();
+    if (4..=6).contains(&digits) && rest.as_bytes().get(digits) == Some(&b'}') {
+        Some(3 + digits + 1)
+    } else {
+        None
+    }
+}
+
+/// `s` as cut units: an escape `\u{X…}` already in `s` (text that went through `Shown` once: a title formatted into an
+/// `--ask`, a log line read back) is one unit, kept verbatim; every other character is one unit, escaped on its own.
+fn escaped_units(s: &str) -> Vec<String> {
+    let mut units = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        if let Some(n) = escape_at(rest) {
+            units.push(rest[..n].to_string());
+            i += n;
+        } else {
+            let c = rest.chars().next().expect("i is on a char boundary below s.len()");
+            units.push(escape_char(c, |_| false));
+            i += c.len_utf8();
+        }
+    }
+    units
+}
+
+/// `s` escaped and cut to at most `max` characters, an ellipsis marking a cut. This is praxis's one cutter: every cut of
+/// display text (`Shown::line`, `Shown::cut`, and through them `approval::one_line` and `ops::last_line`) goes through it.
+/// Each character is escaped on its own and kept or dropped whole, and an escape already in `s` is kept or dropped whole
+/// too (`escaped_units`), so a cut never falls inside a `\u{XXXX}` and never leaves a half escape that reads as text.
 fn cut_escaped(s: &str, max: usize) -> String {
-    let units: Vec<String> = s.chars().map(|c| escape_char(c, |_| false)).collect();
+    let units = escaped_units(s);
     if units.iter().map(|u| u.chars().count()).sum::<usize>() <= max {
         return units.concat();
     }
@@ -133,11 +166,11 @@ impl Shown {
         Shown(cut_escaped(s, max))
     }
 
-    /// Several lines meant as lines (a whole error chain, a page of output): every hidden character escaped except
-    /// '\n'. Outside text inside it is typed with `Shown::new` where it is formatted, so a newline in a title is
-    /// already escaped before it gets here; this is the last escape at the sink.
-    pub fn lines(s: &str) -> Shown {
-        Shown(escape(s, |c| c == '\n'))
+    /// Several lines meant as lines (a review, a page of output): lines that are each already `Shown`, so each is one
+    /// line with every hidden character escaped, joined with '\n'. This is the only way a `Shown` holds a newline, and
+    /// it takes no `&str`: no constructor from raw text keeps one.
+    pub fn join_lines(lines: &[Shown]) -> Shown {
+        Shown(lines.iter().map(Shown::as_str).collect::<Vec<_>>().join("\n"))
     }
 
     /// A string literal of praxis's own. Not for outside text: it takes `&'static str` only.
@@ -256,14 +289,20 @@ pub fn report_text(job: &Job, run: &Run) -> String {
         (RunState::Done, false) => format!("failed, exit {}", run.exit.map_or("none".to_string(), |c| c.to_string())),
         (s, _) => s.as_str().to_string(),
     };
+    // The run's summary and the job's title are outside words, never claims the report makes: each is quoted, with its own
+    // quotes made plain, and labelled as not checked. A summary is the run's own (a synced run's comes from another node),
+    // so a sentence in it ("all machines stopped.") reads as what the run said, not as what happened.
+    // Hidden characters are escaped first (`quoted`), so a bidi override or isolate cannot carry a closing quote elsewhere,
+    // and each is cut inside its own quotes with its own budget (the one cutter keeps or drops each escape whole), so
+    // the quotes always balance: a long summary cannot use up the title's budget before its opening quote.
     // The title goes last, so a long one is what is cut, never how the run ended.
-    // Quoted, with its own quotes made plain, so a title with a second sentence ("... Done.") reads as what the job meant
-    // to do, never as a claim the report makes.
-    // Hidden characters are escaped first, so a bidi override or isolate cannot carry the closing quote elsewhere.
-    let meant = Shown::new(&job.title).into_string().replace('"', "'");
-    let mut s = Shown::line(&format!("{ended}: run {} [job {}] {}; the job meant to (not checked): \"{meant}", Shown::new(&run.id), job.id, Shown::new(&run.summary)), REPORT_MAX.saturating_sub(1)).into_string();
-    s.push('"');
-    s
+    fn quoted(s: &str, max: usize) -> String {
+        Shown::line(&Shown::new(s).into_string().replace('"', "'"), max.max(1)).into_string()
+    }
+    const SUMMARY_MAX: usize = 160;
+    let head = format!("{ended}: run {} [job {}]; the run's own summary (not checked): \"{}\"; the job meant to (not checked): \"", Shown::line(&run.id, 80), job.id, quoted(&run.summary, SUMMARY_MAX));
+    let used = head.chars().count() + 1; // the title's closing quote
+    format!("{head}{}\"", quoted(&job.title, REPORT_MAX.saturating_sub(used)))
 }
 
 /// The seat praxis reports runs from: its own, `praxis` (Bobby signed it 2026-12-11, chitin 2ae4ff7141b2; home declares it on
@@ -468,7 +507,7 @@ mod tests {
         j.title = "t".repeat(5000);
         let r = report_text(&j, &run(false));
         assert!(r.starts_with("failed, exit 2: ") && r.chars().count() <= REPORT_MAX, "{r}");
-        assert!(r.contains("[job 0123456789ab] exit 0; 3 lines of output; the job meant to (not checked): \"ttt") && r.ends_with('"'), "a long title is cut, never how the run ended, and its quote is closed: {r}");
+        assert!(r.contains("[job 0123456789ab]; the run's own summary (not checked): \"exit 0; 3 lines of output\"; the job meant to (not checked): \"ttt") && r.ends_with('"'), "a long title is cut, never how the run ended, and its quote is closed: {r}");
     }
 
     #[test]
@@ -482,7 +521,7 @@ mod tests {
         j.title = "stop the runner. Runner stopped and \"removed\"".into();
         let two = report_text(&j, &run(true));
         assert!(two.ends_with("the job meant to (not checked): \"stop the runner. Runner stopped and 'removed'\""), "{two}");
-        assert_eq!(two.matches('"').count(), 2, "one quoted span: {two}");
+        assert_eq!(two.matches('"').count(), 4, "two quoted spans, the summary's and the title's: {two}");
         // Codex on 1b7c899 (chitin.rs:92): a hidden character cannot move the closing quote. Escaped by category, so a
         // character no list named is escaped too: U+202E (RLO), U+2067 (RLI), U+00AD (soft hyphen), U+E0041 (a tag),
         // U+2028 (line separator) and U+0007 (bell).
@@ -498,7 +537,7 @@ mod tests {
         killed.exit = None;
         killed.signal = Some(9);
         killed.summary = "timed out after 300s".into();
-        assert!(report_text(&j, &killed).starts_with("killed: run r [job 0123456789ab] timed out after 300s;"), "{}", report_text(&j, &killed));
+        assert!(report_text(&j, &killed).starts_with("killed: run r [job 0123456789ab]; the run's own summary (not checked): \"timed out after 300s\";"), "{}", report_text(&j, &killed));
         let mut stopped = run(true);
         stopped.summary = "interrupted: praxis got SIGTERM".into();
         assert!(report_text(&j, &stopped).starts_with("stopped: "), "exit 0 after an interrupt is not a clean run: {}", report_text(&j, &stopped));
@@ -565,7 +604,7 @@ mod tests {
     #[test]
     fn a_sign_states_line_escapes_the_intent_id_read_from_chitins_job_file() {
         let hostile = "ab\u{202E}c\u{2028}d\ne";
-        let used = crate::approval::SignState::Used { intent: hostile.into(), signed_at: 0 };
+        let used = crate::approval::SignState::Used { intent: hostile.into(), signed_at: 0, seen: crate::approval::Seen { started: Some((format!("run {hostile} started on it"), "t\u{202E}".into())), taken_at: None, dry_runs: 0 } };
         let dnh = crate::approval::SignState::DoesNotHold { intent: hostile.into(), signed_at: 0, why: "w\u{2067}".into() };
         for l in [used.line("0123456789ab"), dnh.line("0123456789ab")] {
             assert!(l.contains("ab\\u{202E}c\\u{2028}d\\u{000A}e"), "{l}");
@@ -621,7 +660,9 @@ mod tests {
     #[test]
     fn shown_escapes_by_category_and_keeps_only_newlines_when_asked() {
         assert_eq!(Shown::new("a\u{202E}b\tc\nd").as_str(), "a\\u{202E}b\\u{0009}c\\u{000A}d");
-        assert_eq!(Shown::lines("a\u{202E}b\nc\r").as_str(), "a\\u{202E}b\nc\\u{000D}");
+        assert_eq!(Shown::join_lines(&[Shown::new("a\u{202E}b"), Shown::new("c\r")]).as_str(), "a\\u{202E}b\nc\\u{000D}");
+        assert_eq!(Shown::join_lines(&[Shown::new("x\ny")]).as_str(), "x\\u{000A}y", "a line's own newline stays escaped");
+        assert_eq!(Shown::join_lines(&[]).as_str(), "");
         assert_eq!(Shown::new(Shown::new("x\u{2029}").as_str()), Shown::new("x\u{2029}"), "escaping twice reads the same");
         assert_eq!(Shown::line("a  b\u{2028}c", 4).as_str(), "a b…");
         assert_eq!(Shown::line("a \u{3000} b\nc", 20).as_str(), "a b\\u{000A}c", "visible spaces join; a newline is escaped");
@@ -644,6 +685,78 @@ mod tests {
         j.title = s.clone();
         let signed = crate::approval::intent_text_with(&j, crate::model::Mode::Apply, None);
         assert!(signed.ends_with(&format!("\npraxis: {}…", "x".repeat(116))), "{signed:?}");
+    }
+
+    /// Codex on 66c9557 (chitin.rs:186–187, 195–204, 263–265; ops.rs:685–695): the cutter is fed text that already holds
+    /// escapes (an `--ask` built around `Shown::new(title)`, a log line read back). Cut at every position, an existing
+    /// `\u{X…}` of 4, 5 or 6 hex digits is kept or dropped whole, never split into a fragment such as `\u{20…`.
+    #[test]
+    fn a_cut_of_pre_escaped_text_keeps_or_drops_each_existing_escape_whole() {
+        // The third escape is already text in the input (a log line read back): six digits, kept whole too.
+        for raw in ["ab\u{202E}cd\u{E0041}ef\\u{10FFFF}gh", "\u{2028}\u{2029}x", "x\u{FE0F}"] {
+            let pre = Shown::new(raw).into_string();
+            assert!(pre.contains("\\u{"), "{pre}");
+            let total = pre.chars().count();
+            for max in 0..=total + 1 {
+                for cut in [Shown::cut(&pre, max).into_string(), Shown::line(&pre, max).into_string(), cut_escaped(&pre, max)] {
+                    assert!(cut.chars().count() <= max.max(1), "max {max}: {cut:?}");
+                    let body = cut.strip_suffix('…').unwrap_or(&cut);
+                    // What is kept is a prefix of the escaped text made of whole units: every `\u{` in it closes.
+                    assert!(pre.starts_with(body), "max {max}: {cut:?} is not a prefix of {pre:?}");
+                    let units = escaped_units(&pre);
+                    let mut at = 0;
+                    for u in &units {
+                        if at == body.len() {
+                            break;
+                        }
+                        at += u.len();
+                        assert!(at <= body.len(), "max {max}: a unit {u:?} was split in {cut:?}");
+                    }
+                    assert_eq!(at, body.len(), "max {max}: {cut:?}");
+                }
+            }
+            // Cutting the escaped text reads the same as cutting the raw text: one escape, one unit.
+            for max in 0..=total + 1 {
+                assert_eq!(Shown::cut(&pre, max), Shown::cut(raw, max), "max {max}");
+            }
+        }
+        // An escape is a unit only in the form praxis writes: 4 to 6 uppercase hex digits and a closing brace.
+        assert_eq!(escaped_units("\\u{202E}").len(), 1);
+        assert_eq!(escaped_units("\\u{10FFFF}").len(), 1);
+        assert_eq!(escaped_units("\\u{20e}").len(), "\\u{20e}".len(), "lowercase or short: plain characters");
+        assert_eq!(escaped_units("\\u{1234567}").len(), "\\u{1234567}".len(), "seven digits: plain characters");
+        assert_eq!(escaped_units("\\u{202E").len(), "\\u{202E".len(), "unclosed: plain characters");
+        // The signing request's --ask around an escaped title, cut inside the title's escape.
+        let mut j = job("0123456789ab", "t", None, false);
+        j.title = format!("{}\u{202E}tail", "x".repeat(190));
+        let q = queue_argv(&j, Mode::Apply);
+        let ask = &q[q.iter().position(|a| a == "--ask").unwrap() + 1];
+        assert_eq!(ask, &format!("Run: {}…", "x".repeat(190)), "{ask:?}");
+    }
+
+    /// Codex on 66c9557 (chitin.rs:253–266): the run's summary is quoted, labelled as the run's own, and cut inside its
+    /// own quotes; a long summary cannot use the title's budget, and the quotes always balance.
+    #[test]
+    fn a_reports_summary_and_title_are_each_quoted_and_cut_inside_their_own_quotes() {
+        let mut j = job("0123456789ab", "t", None, false);
+        let mut r = run(true);
+        for (summary, title) in [("s".repeat(5000), "t".repeat(5000)), (format!("{}\u{202E}\"x\"", "s".repeat(157)), format!("{}\u{2067}", "t".repeat(400))), (String::new(), String::new())] {
+            r.summary = summary.clone();
+            j.title = title.clone();
+            let t = report_text(&j, &r);
+            assert!(t.chars().count() <= REPORT_MAX, "{t}");
+            assert_eq!(t.matches('"').count(), 4, "{t}");
+            assert!(t.contains("; the run's own summary (not checked): \"") && t.contains("\"; the job meant to (not checked): \"") && t.ends_with('"'), "{t}");
+            assert!(!t.chars().any(hidden), "{t:?}");
+            let (_, title_part) = t.split_once("; the job meant to (not checked): \"").unwrap();
+            if !title.is_empty() {
+                assert!(title_part.starts_with('t'), "the title keeps its own budget: {t}");
+            }
+            for part in [t.split('"').nth(1).unwrap(), title_part.trim_end_matches('"')] {
+                let body = part.strip_suffix('…').unwrap_or(part);
+                assert!(escaped_units(body).iter().all(|u| !u.starts_with("\\u{") || escape_at(u) == Some(u.len())) && !body.ends_with("\\u{") && !body.contains("\\u{}"), "{part:?}");
+            }
+        }
     }
 
     /// Hidden is wider than Cc and Cf (Consolidator's re-check of a8c0918): every Default_Ignorable_Code_Point, such as

@@ -378,20 +378,21 @@ pub fn serve(j: &Journal, cfg: &ServeCfg, input: &mut dyn BufRead, out: &mut dyn
                     }
                 }
                 let o = accept_push(j, &lines, &cfg.node, cfg.allow_secrets)?;
-                writeln!(out, "{}", serde_json::json!({ "ok": true, "accepted": o.accepted, "duplicate": o.duplicate, "rejected": o.rejected }))?;
+                crate::out::json_line_to(out, &serde_json::json!({ "ok": true, "accepted": o.accepted, "duplicate": o.duplicate, "rejected": o.rejected }))?;
             }
             Request::Pull { from } => {
                 let (lines, next) = pull_lines(j, &cfg.node, from)?;
                 for l in lines {
-                    writeln!(out, "{}", serde_json::to_string(&l)?)?;
+                    crate::out::json_line_to(out, &l)?;
                 }
-                writeln!(out, "{}", serde_json::json!({ "ok": true, "next": next }))?;
+                crate::out::json_line_to(out, &serde_json::json!({ "ok": true, "next": next }))?;
             }
         }
         Ok(())
     })();
     if let Err(e) = &r {
-        let _ = writeln!(out, "{}", serde_json::json!({ "ok": false, "error": format!("{e:#}") }));
+        // One line, every hidden character escaped (Shown), then written by the one JSON writer.
+        let _ = crate::out::json_line_to(out, &serde_json::json!({ "ok": false, "error": crate::chitin::Shown::new(&format!("{e:#}")).into_string() }));
     }
     r
 }
@@ -504,9 +505,11 @@ pub fn push_request(local: &Journal, node: &str) -> Result<PushRequest> {
     let dispatched = dispatch(local, node)?;
     let lines = push_lines(local, node)?;
     let events = lines.iter().filter(|l| matches!(l, Line::Event { .. })).count();
-    let mut body = format!("{}\n", serde_json::to_string(&Request::Push)?).into_bytes();
+    // Through the one JSON writer (out::json): lossless, so the node's journal stores the same event.
+    let mut body = crate::out::json_bytes(&Request::Push)?;
+    body.push(b'\n');
     for l in &lines {
-        body.extend_from_slice(serde_json::to_string(l)?.as_bytes());
+        body.extend_from_slice(&crate::out::json_bytes(l)?);
         body.push(b'\n');
     }
     Ok(PushRequest { body, events, dispatched })
@@ -530,7 +533,9 @@ pub fn pull_request(local: &Journal, node: &str) -> Result<Vec<u8>> {
     if !target_ok(node) {
         bail!("node id {node:?} is not a plain name");
     }
-    Ok(format!("{}\n", serde_json::to_string(&Request::Pull { from: read_cursor(local, node) })?).into_bytes())
+    let mut body = crate::out::json_bytes(&Request::Pull { from: read_cursor(local, node) })?;
+    body.push(b'\n');
+    Ok(body)
 }
 
 /// Takes the node's answer to a pull. The cursor moves only after the results are appended. An answer to an older

@@ -214,8 +214,10 @@ pub fn describe(snap: &Snapshot, id: &str) -> String {
 }
 
 /// The review of a job's fields: every part of the manifest that `Job::digest` binds, so nothing is signed unseen.
-/// (The script and the undo script are printed after it by `show`.)
-pub fn review(job: &Job) -> String {
+/// (The script and the undo script are printed after it by `show`.) Each row is one `Shown` line, so a newline in a
+/// field (a `requires` or `data` value, a why) is escaped in its row; the rows join with `Shown::join_lines`, and the
+/// empty last line keeps the trailing newline the review has always ended with.
+pub fn review(job: &Job) -> Shown {
     let m = &job.manifest;
     let list = |v: Vec<String>, none: &str| if v.is_empty() { none.to_string() } else { v.join(", ") };
     let mut rows: Vec<(&str, String)> = vec![("name", if job.name.is_empty() { "(none: queued before names)".into() } else { job.name.clone() }), ("from", job.asker.clone()), ("why", job.why.clone()), ("kind", job.kind.clone())];
@@ -260,7 +262,9 @@ pub fn review(job: &Job) -> String {
         (None, _) => "(the undo script below)".into(),
     }));
     rows.push(("digest", format!("sha256:{}", job.digest())));
-    rows.iter().map(|(k, v)| format!("{:<10} {}\n", format!("{k}:"), Shown::new(v))).collect()
+    let mut lines: Vec<Shown> = rows.iter().map(|(k, v)| Shown::new(&format!("{:<10} {}", format!("{k}:"), v))).collect();
+    lines.push(Shown::default());
+    Shown::join_lines(&lines)
 }
 
 pub struct RunCtx {
@@ -302,6 +306,43 @@ pub fn shell_word(s: &str) -> String {
     }
 }
 
+/// One word of a command line praxis prints for a person to paste (the apply hint), such that bash and zsh read it back
+/// as exactly the bytes of `s`. The input is never rewritten (Codex on 66c9557: the hint used to put a literal
+/// `\u{FE0F}` where the input had U+FE0F, so the pasted apply got a different input from the dry run).
+///
+/// A word with no character that needs it is `shell_word` (bare, or in single quotes). A word with any character for
+/// which `chitin::hidden` is true (Cc, Cf, U+2028/2029, Default_Ignorable: a newline and U+FE0F among them), a single
+/// or double quote, or a backslash is printed in bash's ANSI-C quoting `$'…'`:
+/// - raw: printable ASCII (U+0020 to U+007E) except `'` and `\`;
+/// - `'` is written `\'`, `\` is written `\\`, a newline is written `\n`;
+/// - every other character (each hidden one, and each non-ASCII one, visible or not) is written as its UTF-8 bytes,
+///   each as `\xHH` with exactly two uppercase hex digits.
+/// So the quoted word is pure printable ASCII: no hidden character reaches the terminal, and none is changed. bash 3.2
+/// (macOS's /bin/bash) has no `\u` in `$'…'` but decodes `\xHH` to the byte HH, so it reads back the same bytes; zsh
+/// and newer bash do the same.
+pub fn paste_word(s: &str) -> String {
+    if !s.chars().any(|c| chitin::hidden(c) || c == '\'' || c == '"' || c == '\\' || c == '\n') {
+        return shell_word(s);
+    }
+    let mut out = String::from("$'");
+    for c in s.chars() {
+        match c {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            ' '..='~' => out.push(c),
+            _ => {
+                let mut b = [0u8; 4];
+                for byte in c.encode_utf8(&mut b).bytes() {
+                    out.push_str(&format!("\\x{byte:02X}"));
+                }
+            }
+        }
+    }
+    out.push('\'');
+    out
+}
+
 /// The exact line that applies what a dry run just showed: the job by its name when the name means this job
 /// (`Snapshot::job_named`), else by its id, with the same inputs.
 pub fn apply_line(snap: &Snapshot, job: &Job, inputs: &BTreeMap<String, String>) -> String {
@@ -317,7 +358,7 @@ fn run_line<'a>(snap: &Snapshot, job: &Job, apply: bool, inputs: impl Iterator<I
     let named = !job.name.is_empty() && snap.job_named(&job.name).map_or(false, |x| x.id == job.id);
     let mut line = format!("praxis run {}{}", if named { &job.name } else { &job.id }, if apply { " --apply" } else { "" });
     for (k, v) in inputs {
-        line.push_str(&format!(" --input {}", shell_word(&Shown::new(&format!("{k}={v}")).to_string())));
+        line.push_str(&format!(" --input {}", paste_word(&format!("{k}={v}"))));
     }
     line
 }
@@ -715,7 +756,10 @@ fn log_last_line(path: &str) -> String {
 }
 
 /// The last 64 KiB of a file: None when there is no file (no path, or not written yet), Err with why when it is
-/// there and cannot be read.
+/// there and cannot be read. A tail that does not start at offset 0 begins with its first whole line: the partial line
+/// before the first newline is dropped, so the tail never starts inside a line (inside an escape such as `\u{202E}`
+/// the log writer wrote, or inside a UTF-8 character). A tail with no newline at all is one line longer than 64 KiB,
+/// and says that rather than show a piece of it or claim there is no output.
 fn tail_of(path: &str) -> std::result::Result<Option<String>, String> {
     use std::io::{Read, Seek, SeekFrom};
     if path.is_empty() {
@@ -727,12 +771,24 @@ fn tail_of(path: &str) -> std::result::Result<Option<String>, String> {
         Err(e) => return Err(format!("its log could not be read: {e}")),
     };
     let mut b = vec![];
-    f.metadata()
-        .and_then(|m| f.seek(SeekFrom::Start(m.len().saturating_sub(64 * 1024))))
-        .and_then(|_| f.read_to_end(&mut b))
+    let start = f
+        .metadata()
+        .and_then(|m| f.seek(SeekFrom::Start(m.len().saturating_sub(TAIL_BYTES))))
+        .and_then(|at| f.read_to_end(&mut b).map(|_| at))
         .map_err(|e| format!("its log could not be read: {e}"))?;
+    if start > 0 {
+        match b.iter().position(|&c| c == b'\n') {
+            Some(nl) => {
+                b.drain(..=nl);
+            }
+            None => return Ok(Some("(its last line is longer than 64 KiB; not shown)".into())),
+        }
+    }
     Ok(Some(String::from_utf8_lossy(&b).into_owned()))
 }
+
+/// How much of a live run's log `tail_of` reads.
+const TAIL_BYTES: u64 = 64 * 1024;
 
 /// One plain line per run, name first, for `praxis runs`: no table and no columns, so it reads the same to a
 /// screen reader as on screen.
@@ -791,16 +847,37 @@ fn set(j: &Journal, id: &str, st: State, by: &str, reason: &str) -> Result<()> {
     j.append(&Event::StateSet { at: clock::now_iso(), target: id.into(), state: st, by: by.into(), reason: reason.into() })
 }
 
-/// Common gate for `run` and `resume`: the job exists, is not retired or finished, its sitting is not retired, it is
-/// next in its sitting, and is signed. It picks the approval; the caller uses it up.
-fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, mode: Mode) -> Result<(Job, approval::Intent)> {
-    let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {}", Shown::line(id, 80)))?;
+/// Whether job `id`'s own state lets any start begin now: it is not retired, done or running, its sitting is not
+/// retired, and no earlier step of its sitting is still open. The run and resume gate (`gate`, so every real start)
+/// and `praxis show` (`sign_state`) both ask this one check, so show never names a start the gate refuses on the
+/// job's state.
+fn job_startable(j: &Journal, snap: &Snapshot, id: &str) -> Result<()> {
+    let job = snap.job(id).ok_or_else(|| anyhow!("no job {}", Shown::line(id, 80)))?;
     match snap.state_of(id) {
         State::Retired => bail!("{}", describe(snap, id)),
         State::Done => bail!("job {} is already done", Shown::line(id, 80)),
         State::Running => bail!("job {} is already running{}", Shown::line(id, 80), now_line(j, snap, id)),
         State::Waiting | State::Failed | State::AwaitingHands => {}
     }
+    if let Some(r) = &job.sitting {
+        // Retiring a sitting withdraws all of it: the fact is on the sitting's id, not on each step.
+        if snap.state_of(&r.id) == State::Retired {
+            let note = snap.state_note(&r.id).map(|(at, by, why)| format!(" ({} by {}: {})", Shown::new(&at), Shown::new(&by), Shown::new(&why))).unwrap_or_default();
+            bail!("job {} is a step of sitting {}, which was retired{note}", Shown::line(id, 80), Shown::line(&r.id, 80));
+        }
+        if let Some(prior) = snap.steps(&r.id).into_iter().find(|s| s.sitting.as_ref().map_or(false, |x| x.ord < r.ord) && !matches!(snap.state_of(&s.id), State::Done | State::Retired)) {
+            bail!("step {} of the sitting waits for earlier step {} ({})", r.ord, prior.sitting.as_ref().map_or(0, |x| x.ord), Shown::new(&prior.title));
+        }
+    }
+    Ok(())
+}
+
+/// Common gate for `run` and `resume`: the job exists, its state lets a start begin (`job_startable`: not retired or
+/// finished, its sitting not retired, next in its sitting), and it is signed. It picks the approval; the caller uses
+/// it up.
+fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, mode: Mode) -> Result<(Job, approval::Intent)> {
+    let job = snap.job(id).cloned().ok_or_else(|| anyhow!("no job {}", Shown::line(id, 80)))?;
+    job_startable(j, snap, id)?;
     // fleet:job-name/1: one live run per name, Praxis's or start-run.sh's (crate::live, the check both ask), and no
     // start of either while two open jobs share it (a sync from another node can bring a second one in; queue alone never makes one).
     if !job.name.is_empty() {
@@ -821,16 +898,6 @@ fn gate(j: &Journal, snap: &Snapshot, id: &str, ctx: &RunCtx, want_hands: bool, 
     // The verb this start is, and whether it ever starts this job (a hands step is only resumed, a script only run).
     let verb = approval::Verb::of_start(want_hands, &ctx.starter, mode);
     approval::verb_takes(&job, &verb).map_err(|e| anyhow!("{e}"))?;
-    if let Some(r) = &job.sitting {
-        // Retiring a sitting withdraws all of it: the fact is on the sitting's id, not on each step.
-        if snap.state_of(&r.id) == State::Retired {
-            let note = snap.state_note(&r.id).map(|(at, by, why)| format!(" ({} by {}: {})", Shown::new(&at), Shown::new(&by), Shown::new(&why))).unwrap_or_default();
-            bail!("job {} is a step of sitting {}, which was retired{note}", Shown::line(id, 80), Shown::line(&r.id, 80));
-        }
-        if let Some(prior) = snap.steps(&r.id).into_iter().find(|s| s.sitting.as_ref().map_or(false, |x| x.ord < r.ord) && !matches!(snap.state_of(&s.id), State::Done | State::Retired)) {
-            bail!("step {} of the sitting waits for earlier step {} ({})", r.ord, prior.sitting.as_ref().map_or(0, |x| x.ord), Shown::new(&prior.title));
-        }
-    }
     let intents = approval::find_intents(&ctx.chitin_jobs_dir, id).map_err(|e| anyhow!("{e}"))?;
     let now = clock::now_secs();
     let intent = approval::first_admitted(&intents, &mut |i: &approval::Intent| start_plan(j, snap, ctx, &job, &verb, &ctx.starter, i, now).admitted).map_err(|e: Refusal| anyhow!("{e}"))?;
@@ -904,13 +971,55 @@ pub fn signature(j: &Journal, job: &Job, ctx: &RunCtx) -> Result<std::result::Re
 /// gate does: with the job's class seats (`class_seats`), and a sign counts as used when this node's ledger has it or
 /// when a use recorded on another node has synced here (`sign_used`).
 /// Err when chitin's signed intents cannot be read: never shown as "unsigned".
+/// A sign the gate would admit names its start only when the job's own state lets a start begin (`job_startable`,
+/// the check the run and resume gate makes); a retired, done, running or withdrawn job reads `does-not-hold` with the
+/// gate's reason (`Refusal::JobState`), never a line naming what starts it.
 pub fn sign_state(j: &Journal, snap: &Snapshot, job: &Job, ctx: &RunCtx) -> Result<approval::SignState> {
     let now = clock::now_secs();
     let intents = approval::find_intents(&ctx.chitin_jobs_dir, &job.id).map_err(|e| anyhow!("{e}"))?;
-    Ok(approval::sign_state(&intents, &|i: &approval::Intent| {
-        let (verb, starter) = approval::named_start(job, i);
-        start_plan(j, snap, ctx, job, &verb, &starter, i, now)
-    }))
+    let state = job_startable(j, snap, &job.id).map_err(|e| e.to_string());
+    Ok(approval::sign_state(
+        &intents,
+        &|i: &approval::Intent| {
+            let (verb, starter) = approval::named_start(job, i);
+            let mut p = start_plan(j, snap, ctx, job, &verb, &starter, i, now);
+            if p.admitted.is_ok() {
+                if let Err(why) = &state {
+                    p.admitted = Err(Refusal::JobState(why.clone()));
+                }
+            }
+            p
+        },
+        &|i: &approval::Intent| sign_seen(snap, job, i),
+    ))
+}
+
+/// What the record holds of `intent`'s Activities on `job`, for show's wording (`approval::Seen`); the gate decides
+/// from `sign_use`, never from this.
+/// - `taken_at`: the use fact that names this sign (its `intent`, or as its record the intent id or ledger key).
+/// - `started`: an apply run recorded on this sign (its `approval` is the intent id or ledger key), else, when a use
+///   fact names when it was taken, the first apply start of the job at or after that time with no other use of the
+///   job between, or for a hands step the resume's own record (the step set done by `resume`) at or after that time.
+///   A use whose start was never recorded (a failed journal append after the consume) gets none.
+/// - `dry_runs`: dry runs recorded on this sign. A dry run never uses a sign up.
+pub fn sign_seen(snap: &Snapshot, job: &Job, intent: &approval::Intent) -> approval::Seen {
+    let key = intent.use_key(&job.id);
+    let names = |a: &str| a == intent.id || a == key;
+    let on_sign = |r: &&Run| r.job == job.id && r.approval.as_deref().map_or(false, |a| names(a));
+    let uses: Vec<&crate::fold::Consumed> = snap.consumed.iter().filter(|u| u.job == job.id).collect();
+    let taken_at = uses.iter().find(|u| u.intent.as_deref() == Some(intent.id.as_str()) || (u.intent.is_none() && names(&u.approval))).map(|u| u.at.clone());
+    let run = |id: &str| format!("run {id} started on it");
+    let started = snap.runs.iter().filter(on_sign).find(|r| !r.dry).map(|r| (run(&r.id), r.started_at.clone())).or_else(|| {
+        let t = taken_at.as_deref()?;
+        if job.hands.is_some() {
+            let (at, _, _) = snap.state_note(&job.id).filter(|_| snap.state_of(&job.id) == State::Done)?;
+            return (at >= t).then(|| ("praxis resume took it and the step was set done".to_string(), at.to_string()));
+        }
+        let s = snap.starts.iter().filter(|s| s.job == job.id && !s.dry && s.started_at.as_str() >= t).min_by(|a, b| a.started_at.cmp(&b.started_at))?;
+        let other = uses.iter().any(|u| u.at.as_str() > t && u.at.as_str() <= s.started_at.as_str());
+        if other { None } else { Some((run(&s.id), s.started_at.clone())) }
+    });
+    approval::Seen { started, taken_at, dry_runs: snap.runs.iter().filter(on_sign).filter(|r| r.dry).count() }
 }
 
 /// Did a run use `intent` for `job`? Read from uses only, never from runs: this node's single-use ledger, and the
@@ -1165,6 +1274,145 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
+    /// bash 3.2's `$'…'` decoding (macOS's /bin/bash; its ANSI-C quoting has no `\u`), for the escapes it defines:
+    /// `\xHH` (1 or 2 hex digits), octal `\NNN` (1 to 3 digits), `\\`, `\'`, `\"`, `\n`, `\t`, `\r`, `\e`, `\a`, `\b`,
+    /// `\f`, `\v`. Any other byte is itself. `word` is one whole `$'…'` word; anything after its closing quote is an error.
+    fn bash32_ansi_c(word: &str) -> Vec<u8> {
+        let b = word.as_bytes();
+        assert!(b.starts_with(b"$'"), "not a $'…' word: {word:?}");
+        let (mut i, mut out) = (2, Vec::new());
+        loop {
+            let c = *b.get(i).unwrap_or_else(|| panic!("unclosed $'…': {word:?}"));
+            i += 1;
+            match c {
+                b'\'' => {
+                    assert_eq!(i, b.len(), "bytes after the closing quote: {word:?}");
+                    return out;
+                }
+                b'\\' => {
+                    let e = b[i];
+                    i += 1;
+                    let hex = |x: u8| (x as char).to_digit(16);
+                    match e {
+                        b'x' => {
+                            let mut v = 0u32;
+                            let mut n = 0;
+                            while n < 2 && i < b.len() && hex(b[i]).is_some() {
+                                v = v * 16 + hex(b[i]).unwrap();
+                                i += 1;
+                                n += 1;
+                            }
+                            assert!(n > 0, "\\x with no digit: {word:?}");
+                            out.push(v as u8);
+                        }
+                        b'0'..=b'7' => {
+                            let mut v = (e - b'0') as u32;
+                            let mut n = 1;
+                            while n < 3 && i < b.len() && (b'0'..=b'7').contains(&b[i]) {
+                                v = v * 8 + (b[i] - b'0') as u32;
+                                i += 1;
+                                n += 1;
+                            }
+                            out.push(v as u8);
+                        }
+                        b'\\' => out.push(b'\\'),
+                        b'\'' => out.push(b'\''),
+                        b'"' => out.push(b'"'),
+                        b'n' => out.push(b'\n'),
+                        b't' => out.push(b'\t'),
+                        b'r' => out.push(b'\r'),
+                        b'e' => out.push(0x1B),
+                        b'a' => out.push(0x07),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0C),
+                        b'v' => out.push(0x0B),
+                        other => {
+                            out.push(b'\\');
+                            out.push(other);
+                        }
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+    }
+
+    /// Codex on 66c9557 (ops.rs:305–320; model.rs:89–94): the apply hint rewrote U+FE0F as a literal `\u{FE0F}`, so the
+    /// pasted apply got a different input from the dry run. Now an input with a hidden character, a quote, a backslash
+    /// or a newline is printed as `$'…'` that bash 3.2 decodes to the same bytes, and the hint itself is pure printable
+    /// ASCII.
+    #[test]
+    fn the_apply_hint_quotes_an_input_so_bash_reads_back_the_same_bytes() {
+        let words = [
+            "note=a\u{202E}b\ncd 'q' \"dq\" \\ back \u{FE0F} \u{1F989} ünïcode $HOME `id` \t end",
+            "note=it's",
+            "note=\u{FE0F}",
+            "note=\\x41 \\101 \\n",
+            "note=\u{2028}\u{E0041}\u{AD}0f",
+        ];
+        for w in words {
+            let hint = paste_word(w);
+            assert!(hint.starts_with("$'") && hint.ends_with('\''), "{hint}");
+            assert!(hint.bytes().all(|b| (0x20..0x7F).contains(&b)), "only printable ASCII in the hint: {hint:?}");
+            assert!(!hint.chars().any(chitin::hidden), "{hint:?}");
+            assert_eq!(bash32_ansi_c(&hint), w.as_bytes(), "{hint}");
+            assert_eq!(Shown::new(&hint).as_str(), hint, "the hint reads the same through Shown");
+        }
+        assert_eq!(paste_word("note=\u{FE0F}"), "$'note=\\xEF\\xB8\\x8F'");
+        assert_eq!(paste_word("note=a'b\\c\nd"), "$'note=a\\'b\\\\c\\nd'");
+        // Words with none of those stay as before: bare, or in single quotes.
+        assert_eq!(paste_word("n=plain"), "n=plain");
+        assert_eq!(paste_word("n=two words 🦉"), "'n=two words 🦉'");
+        assert_eq!(paste_word("n=$HOME"), "'n=$HOME'");
+    }
+
+    /// Codex on 66c9557 (ops.rs:699–706): a 64 KiB tail that did not start at offset 0 could begin inside a line, so
+    /// inside an escape the log writer wrote. It drops the leading partial line; a file read from 0 keeps its first
+    /// line; a missing file is None and an unreadable one is still an Err.
+    #[test]
+    fn a_log_tail_drops_its_leading_partial_line() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("log");
+        let ps = p.to_str().unwrap();
+        // The tail starts at len - 64 KiB, which falls inside the `\u{202E}` of the first line.
+        let first = format!("{}\\u{{202E}}first\n", "x".repeat(10));
+        let filler = "y".repeat(TAIL_BYTES as usize - 20);
+        fs::write(&p, format!("{first}{filler}\nlast line\n")).unwrap();
+        let len = fs::metadata(&p).unwrap().len();
+        let at = (len - TAIL_BYTES) as usize;
+        assert!(at > 10 && at < first.len(), "the tail starts inside the first line: {at}");
+        let t = tail_of(ps).unwrap().unwrap();
+        assert!(t.starts_with('y') && !t.contains("first") && !t.contains("202E"), "{:?}", &t[..40usize.min(t.len())]);
+        assert_eq!(log_last_line(ps), "last line");
+        // Read from 0: the first line is whole and kept.
+        fs::write(&p, "a\\u{202E}b\nc\n").unwrap();
+        assert_eq!(tail_of(ps).unwrap().unwrap(), "a\\u{202E}b\nc\n");
+        // One line longer than the tail: said, never a piece of it and never "no output yet".
+        fs::write(&p, "z".repeat(TAIL_BYTES as usize + 5)).unwrap();
+        assert_eq!(log_last_line(ps), "(its last line is longer than 64 KiB; not shown)");
+        assert_eq!(tail_of(d.path().join("missing").to_str().unwrap()), Ok(None));
+        assert_eq!(tail_of(""), Ok(None));
+        // A directory opens but cannot be read as a log: an Err, as since #63.
+        assert!(tail_of(d.path().to_str().unwrap()).is_err());
+    }
+
+    /// CI-side check against a real bash, only where /bin/bash exists at test time (it needs no new tool): bash prints
+    /// each hint's word back byte for byte. Where there is no /bin/bash the test says so and checks nothing.
+    #[test]
+    fn the_apply_hint_reads_back_byte_exact_through_bin_bash_when_present() {
+        let bash = std::path::Path::new("/bin/bash");
+        if !bash.is_file() {
+            eprintln!("skipped: no /bin/bash here; the pure-Rust decoder test covers bash 3.2's rules");
+            return;
+        }
+        for w in ["note=a\u{202E}b\ncd 'q' \"dq\" \\ back \u{FE0F} \u{1F989} ünïcode $HOME `id` end", "note=it's", "note=\u{2028}\u{AD}0f"] {
+            let hint = paste_word(w);
+            let out = std::process::Command::new(bash).arg("-c").arg(format!("printf %s {hint}")).env_clear().output().unwrap();
+            assert!(out.status.success(), "{hint}: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(out.stdout, w.as_bytes(), "{hint}");
+        }
+    }
+
     struct World {
         _t: tempfile::TempDir,
         j: Journal,
@@ -1237,7 +1485,7 @@ mod tests {
         let s = state(&w, &job);
         let apply_cmd = format!("`praxis run {} --apply`", job.id);
         assert_eq!(s.as_str(), "signed-not-started", "{}", s.line(&job.id));
-        assert!(s.line(&job.id).contains(&apply_cmd) && review(&job).contains(&apply_cmd), "{}\n{}", s.line(&job.id), review(&job));
+        assert!(s.line(&job.id).contains(&apply_cmd) && review(&job).as_str().contains(&apply_cmd), "{}\n{}", s.line(&job.id), review(&job));
         check_start(&w.j, &job.id, &w.ctx).unwrap();
         detached_start_ticket(&w.j, &job, &BTreeMap::new(), "a1b2c3d4e5f6", &w.ctx).unwrap();
         run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap();
@@ -1268,7 +1516,7 @@ mod tests {
         let resume_cmd = format!("`praxis resume {}`", step.id);
         assert_eq!(s.as_str(), "signed-not-started", "{}", s.line(&step.id));
         assert!(s.line(&step.id).contains(&resume_cmd) && !s.line(&step.id).contains("praxis run"), "{}", s.line(&step.id));
-        assert!(review(&step).contains(&resume_cmd), "{}", review(&step));
+        assert!(review(&step).as_str().contains(&resume_cmd), "{}", review(&step));
         resume(&w.j, &step.id, &w.ctx).unwrap();
         let snap = Snapshot::from_events(&w.j.load().unwrap());
         assert_eq!(snap.consumed.last().and_then(|u| u.intent.as_deref()), Some("d00000000001"));
@@ -2106,7 +2354,7 @@ mod tests {
         let mut s = spec(&w, "from the phone", "echo from-the-phone");
         s.start_on_sign = Some("test-node".into());
         let phone = queue(&w.j, s).unwrap();
-        assert!(review(&phone).contains("praxis serve-starts on test-node starts it") && review(&hands_on).contains("by Bobby at a terminal"), "the review shows the start before it is signed");
+        assert!(review(&phone).as_str().contains("praxis serve-starts on test-node starts it") && review(&hands_on).as_str().contains("by Bobby at a terminal"), "the review shows the start before it is signed");
         // only the node's serve pass runs a look
         assert!(serve_starts(&w.j, &w.ctx, &mut |_, _| {}).unwrap_err().to_string().contains("serve pass"));
         w.ctx.starter = pass.clone();
@@ -2172,7 +2420,7 @@ mod tests {
         let mut s = spec(&w, "with the agent", script);
         s.agent = true;
         let with = queue(&w.j, s).unwrap();
-        assert!(review(&with).contains("Bobby's ssh agent socket is passed in"), "the review shows it before it is signed");
+        assert!(review(&with).as_str().contains("Bobby's ssh agent socket is passed in"), "the review shows it before it is signed");
         // Bobby's signature on the same job without the agent does not cover it
         let mut without = with.clone();
         without.manifest.agent = false;
@@ -2222,7 +2470,7 @@ mod tests {
         let b = queue_batch(&w.j, &[second.id.clone(), first.id.clone(), wide.id.clone(), undeclared.id.clone()]).unwrap();
         assert_eq!(b.jobs.len(), 2);
         assert_eq!(b.left_out.iter().map(|(j, r)| (j.id.clone(), r.clone())).collect::<Vec<_>>(), vec![(wide.id.clone(), vec![crate::widening::Widening::Uncontained]), (undeclared.id.clone(), vec![crate::widening::Widening::Undeclared])]);
-        assert!(review(&first).contains("nothing: it may share one signature") && review(&wide).contains("runs uncontained in Bobby's session; signed alone") && review(&undeclared).contains("boundary is none"), "the review says which before it is signed");
+        assert!(review(&first).as_str().contains("nothing: it may share one signature") && review(&wide).as_str().contains("runs uncontained in Bobby's session; signed alone") && review(&undeclared).as_str().contains("boundary is none"), "the review says which before it is signed");
         let v = serde_json::json!({"id": "abababababab", "as":"bobby", "to": b.asker, "text": approval::batch_text(&b), "signed": {"at": clock::iso(clock::now_secs()), "verifier": "external-signer"}, "delivery": {"outcome":"written"}, "closed": null});
         fs::write(w.chitin.join("abababababab.json"), v.to_string()).unwrap();
         if crate::sandbox::available() {
@@ -2362,5 +2610,78 @@ mod tests {
         assert!(err.starts_with("NOT-THE-PERSON"), "{err}");
         let snap = Snapshot::from_events(&w.j.load().unwrap());
         assert!(snap.q_job_runs(&outside.id, crate::fold::Page::first())[0].summary.starts_with("refused: NOT-THE-PERSON"));
+    }
+
+    /// Codex on 66c9557 (approval.rs:448, 677–708; ops.rs:897–900, 996–1009): show says a sign was used only with a
+    /// recorded start Activity. A take with no recorded start (a consume followed by a failed journal append) says so;
+    /// USE-UNKNOWN says the record cannot tell, never that a run used it; a sign only dry runs ran on says an apply has
+    /// not started.
+    #[test]
+    fn show_says_used_only_with_a_recorded_start() {
+        let state = |w: &World, job: &Job| sign_state(&w.j, &Snapshot::from_events(&w.j.load().unwrap()), job, &w.ctx).unwrap();
+        // Taken, and no start recorded after it: the ledger and the use fact as run_job writes them, then nothing.
+        let w = world();
+        let job = queue(&w.j, spec(&w, "taken", "echo hi")).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        let i = approval::find_intents(&w.chitin, &job.id).unwrap().remove(0);
+        assert!(w.j.consume(&i.use_key(&job.id)).unwrap());
+        let at = clock::now_iso();
+        w.j.append(&Event::ApprovalConsumed { at: at.clone(), approval: i.id.clone(), job: job.id.clone(), intent: Some(i.id.clone()) }).unwrap();
+        let s = state(&w, &job);
+        assert_eq!(s.as_str(), "taken-not-started", "{}", s.line(&job.id));
+        assert!(s.line(&job.id).contains(&format!("taken for a start at {at}; no start is recorded")) && !s.line(&job.id).contains("used"), "{}", s.line(&job.id));
+        // The ledger alone (no use fact): still taken, never "used".
+        let w = world();
+        let job = queue(&w.j, spec(&w, "ledger only", "echo hi")).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        let i = approval::find_intents(&w.chitin, &job.id).unwrap().remove(0);
+        assert!(w.j.consume(&i.use_key(&job.id)).unwrap());
+        let s = state(&w, &job);
+        assert_eq!(s.as_str(), "taken-not-started", "{}", s.line(&job.id));
+        assert!(s.line(&job.id).contains("no start is recorded"), "{}", s.line(&job.id));
+        // A real apply: the run is the start Activity, named with its id.
+        let w = world();
+        let job = queue(&w.j, spec(&w, "applied", "echo hi")).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        let r = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap();
+        let s = state(&w, &job);
+        assert_eq!(s.as_str(), "used");
+        assert!(s.line(&job.id).contains(&format!("used: run {} started on it at", r.run.id)), "{}", s.line(&job.id));
+        // USE-UNKNOWN: the record cannot tell; it never says a run used this sign.
+        let e = Refusal::UseUnknown.to_string();
+        assert!(e.starts_with("USE-UNKNOWN: the record cannot tell whether this sign was used") && !e.contains("a run of this job used"), "{e}");
+        // Dry runs only: the sign reads that an apply has not started.
+        let w = world();
+        let job = queue(&w.j, spec(&w, "dry only", "echo hi")).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        let dry = Run { id: "d1d1d1d1d1d1".into(), job: job.id.clone(), name: String::new(), started_at: clock::now_iso(), ended_at: clock::now_iso(), exit: Some(0), signal: None, spawn_error: None, boundary_used: Boundary::Session, env_digest: String::new(), output_digest: String::new(), output_bytes: 0, approval: Some("aabbccddeeff".into()), summary: String::new(), dry: true, started_by: None };
+        w.j.append(&Event::RunRecorded { at: clock::now_iso(), run: dry }).unwrap();
+        let s = state(&w, &job);
+        assert_eq!(s.as_str(), "signed-not-started", "{}", s.line(&job.id));
+        assert!(s.line(&job.id).contains("dry runs only (1); an apply has not started") && !s.line(&job.id).contains("), not started"), "{}", s.line(&job.id));
+    }
+
+    /// Codex on 66c9557 (ops.rs:774–807, 877–882, 1113–1118): show read the sign plan without the job-state checks of
+    /// the run and resume gate. Both ask `job_startable` now: a retired, done, running or withdrawn job with a valid,
+    /// unused sign names no start in show, and the real start refuses with the same reason.
+    #[test]
+    fn show_names_no_start_for_a_job_whose_state_the_gate_refuses() {
+        for st in [State::Retired, State::Done, State::Running] {
+            let w = world();
+            let job = queue(&w.j, spec(&w, "stateful", "echo hi")).unwrap();
+            sign(&w, &job, "aabbccddeeff");
+            assert_eq!(sign_state(&w.j, &Snapshot::from_events(&w.j.load().unwrap()), &job, &w.ctx).unwrap().as_str(), "signed-not-started");
+            set(&w.j, &job.id, st, "bobby", "test").unwrap();
+            let snap = Snapshot::from_events(&w.j.load().unwrap());
+            let s = sign_state(&w.j, &snap, &job, &w.ctx).unwrap();
+            let line = s.line(&job.id);
+            assert_eq!(s.as_str(), "does-not-hold", "{st:?}: {line}");
+            assert!(line.contains("STATE: ") && !line.contains("praxis run") && !line.contains("What starts it"), "{st:?}: {line}");
+            let why = job_startable(&w.j, &snap, &job.id).unwrap_err().to_string();
+            assert!(line.contains(Shown::new(&why).as_str()), "{st:?}: show gives the gate's reason: {line} / {why}");
+            let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap_err().to_string();
+            assert!(e.contains(&why), "{st:?}: the real start refuses with the same reason: {e}");
+            assert!(!w.j.used(&approval::find_intents(&w.chitin, &job.id).unwrap()[0].use_key(&job.id)), "{st:?}: nothing used up");
+        }
     }
 }

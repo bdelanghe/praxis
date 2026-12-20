@@ -416,6 +416,9 @@ pub enum Refusal {
     UseUnknown,
     /// The verb this sign names never starts this job (`verb_takes`): the reason, in that entry point's words.
     NoSuchStart(String),
+    /// The job's own state refuses every start now (`ops::job_startable`: retired, done, running, its sitting retired,
+    /// or an earlier step open): the reason, in the run gate's words. Show reads it so it names no start the gate refuses.
+    JobState(String),
     /// A record the decision needs (the signed intents, the used-sign ledger) could not be read. A read error is never
     /// read as "nothing signed" or "not used": the start is refused and says which record and why.
     Unreadable(String),
@@ -448,8 +451,9 @@ impl Refusal {
             Refusal::WrongStarter { named, got } => write!(f, "START: the approval is for a start by {named}; this start is {got}, so it is not used"),
             Refusal::Widening { reasons } => write!(f, "WIDENING: this job widens what it may do ({reasons}); a batch signature never covers it, it is signed alone"),
             Refusal::Ticket(why) => write!(f, "START: {why}; a detached run starts only on the ticket its foreground start, at a terminal, issued"),
-            Refusal::UseUnknown => write!(f, "USE-UNKNOWN: a run of this job used a sign of this signer under its class, and the record does not say which sign; this one may have been used, so it is not; sign again"),
+            Refusal::UseUnknown => write!(f, "USE-UNKNOWN: the record cannot tell whether this sign was used (the used-sign ledger could not be read for it, or a use recorded under this signer's class does not name which sign it took); it is not taken as unused, so it starts nothing; sign again"),
             Refusal::NoSuchStart(why) => write!(f, "START: {why}"),
+            Refusal::JobState(why) => write!(f, "STATE: {why}; no start is named while it is so"),
             Refusal::Unreadable(why) => write!(f, "UNREADABLE: {why}; nothing was used or started"),
         }
     }
@@ -570,13 +574,28 @@ pub enum SignState {
     /// Signed, still inside its window, and no run has used it. `verb` is the start the sign names, as a real entry point
     /// takes it, and the gate admitted that start (a sign a real start would refuse is `DoesNotHold`, never this).
     /// `start` is the signed start line, for who starts it.
-    SignedNotStarted { intent: String, signed_at: u64, until: u64, verb: Verb, start: StartRule },
-    /// A run used this sign (the ledger has it).
-    Used { intent: String, signed_at: u64 },
-    /// Signed, never used, and its window closed.
-    Lapsed { intent: String, signed_at: u64, until: u64 },
+    /// `seen`: dry runs on it, which never use a sign up.
+    SignedNotStarted { intent: String, signed_at: u64, until: u64, verb: Verb, start: StartRule, seen: Seen },
+    /// A start took this sign (the ledger or a use fact has it). `seen` says whether a start Activity is recorded for
+    /// it: only then does the line say a run started on it.
+    Used { intent: String, signed_at: u64, seen: Seen },
+    /// Signed, never taken by a start, and its window closed. `seen`: dry runs on it, if any.
+    Lapsed { intent: String, signed_at: u64, until: u64, seen: Seen },
     /// Signed, but it can never start this job: the reason is the run's own refusal.
     DoesNotHold { intent: String, signed_at: u64, why: String },
+}
+
+/// What the record holds of a sign's Activities (`ops::sign_seen`), for show's wording only; the gate reads `Use`.
+/// A sign is said to be used by a run only with a recorded start Activity (`started`).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Seen {
+    /// A start Activity recorded on this sign: what it was ("run <id> started on it", or a hands step's resume) and when.
+    pub started: Option<(String, String)>,
+    /// When a start took this sign, from the use fact that names it; None when no fact names it (this node's ledger
+    /// alone has it, or nothing does).
+    pub taken_at: Option<String>,
+    /// Dry runs recorded on this sign. A dry run never uses a sign up, and it is not a start of the apply.
+    pub dry_runs: usize,
 }
 
 /// Whether a run used a sign, as the record can tell (`ops::sign_use`): never, yes, or the record cannot say (a use
@@ -688,21 +707,23 @@ pub fn plan(job: &Job, intent: &Intent, verb: &Verb, starter: &Starter, used: Us
 }
 
 /// The sign state of `job` at `now`: a usable sign first, else the newest one's. `plan` is `ops::start_plan` for the
-/// start each sign names (`named_start`): the same decision the run gate makes for that start.
-pub fn sign_state(intents: &[Intent], plan: &dyn Fn(&Intent) -> Plan) -> SignState {
+/// start each sign names (`named_start`): the same decision the run gate makes for that start. `seen` is what the
+/// record holds of each sign's Activities (`ops::sign_seen`), for the wording.
+pub fn sign_state(intents: &[Intent], plan: &dyn Fn(&Intent) -> Plan, seen: &dyn Fn(&Intent) -> Seen) -> SignState {
     let of = |i: &Intent| {
         let p = plan(i);
+        let seen = seen(i);
         let until = i.signed_at + TTL_SECS;
         match p.admitted {
             // Admitted, so the gate read the start line: the parse cannot fail.
             Ok(()) => match field(&i.text, "praxis-start").and_then(StartRule::parse) {
-                Some(start) => SignState::SignedNotStarted { intent: i.id.clone(), signed_at: i.signed_at, until, verb: p.verb, start },
+                Some(start) => SignState::SignedNotStarted { intent: i.id.clone(), signed_at: i.signed_at, until, verb: p.verb, start, seen },
                 None => SignState::DoesNotHold { intent: i.id.clone(), signed_at: i.signed_at, why: Refusal::Unbound.to_string() },
             },
-            Err(Refusal::Replay) => SignState::Used { intent: i.id.clone(), signed_at: i.signed_at },
-            Err(Refusal::Expired { .. }) if p.used == Use::Used => SignState::Used { intent: i.id.clone(), signed_at: i.signed_at },
+            Err(Refusal::Replay) => SignState::Used { intent: i.id.clone(), signed_at: i.signed_at, seen },
+            Err(Refusal::Expired { .. }) if p.used == Use::Used => SignState::Used { intent: i.id.clone(), signed_at: i.signed_at, seen },
             Err(Refusal::Expired { .. }) if p.used == Use::Unknown => SignState::DoesNotHold { intent: i.id.clone(), signed_at: i.signed_at, why: Refusal::UseUnknown.to_string() },
-            Err(Refusal::Expired { .. }) => SignState::Lapsed { intent: i.id.clone(), signed_at: i.signed_at, until },
+            Err(Refusal::Expired { .. }) => SignState::Lapsed { intent: i.id.clone(), signed_at: i.signed_at, until, seen },
             Err(e) => SignState::DoesNotHold { intent: i.id.clone(), signed_at: i.signed_at, why: e.to_string() },
         }
     };
@@ -718,16 +739,21 @@ impl SignState {
         let shown = |i: &str| crate::chitin::Shown::new(i).to_string();
         match self {
             SignState::Unsigned => "sign: not signed yet".into(),
-            SignState::SignedNotStarted { intent, signed_at, until, verb, start } => format!(
-                "sign: signed at {} (intent {intent}, {}), not started. The sign says may run; it starts nothing. {}. It holds until {}; after that it must be signed again",
+            SignState::SignedNotStarted { intent, signed_at, until, verb, start, seen } => format!(
+                "sign: signed at {} (intent {intent}, {}), {}. The sign says may run; it starts nothing. {}. It holds until {}; after that it must be signed again",
                 iso(*signed_at),
                 verb.mode().as_str(),
+                not_started(seen),
                 what_starts(job_id, verb, start),
                 iso(*until),
                 intent = shown(intent)
             ),
-            SignState::Used { intent, signed_at } => format!("sign: signed at {} (intent {intent}); a run used it (praxis runs)", iso(*signed_at), intent = shown(intent)),
-            SignState::Lapsed { intent, signed_at, until } => format!("sign: signed at {} (intent {intent}), never started; the sign lapsed at {}. Sign again, then start it inside the window", iso(*signed_at), iso(*until), intent = shown(intent)),
+            SignState::Used { intent, signed_at, seen } => match (&seen.started, &seen.taken_at) {
+                (Some((what, at)), _) => format!("sign: signed at {} (intent {intent}); used: {} at {} (praxis runs)", iso(*signed_at), shown(what), shown(at), intent = shown(intent)),
+                (None, Some(at)) => format!("sign: signed at {} (intent {intent}); taken for a start at {}; no start is recorded", iso(*signed_at), shown(at), intent = shown(intent)),
+                (None, None) => format!("sign: signed at {} (intent {intent}); taken for a start (this node's ledger has it; no use fact names when); no start is recorded", iso(*signed_at), intent = shown(intent)),
+            },
+            SignState::Lapsed { intent, signed_at, until, seen } => format!("sign: signed at {} (intent {intent}), {}; the sign lapsed at {}. Sign again, then start it inside the window", iso(*signed_at), if seen.dry_runs > 0 { not_started(seen) } else { "never started".into() }, iso(*until), intent = shown(intent)),
             SignState::DoesNotHold { intent, signed_at, why } => format!("sign: signed at {} (intent {intent}), but it cannot start this job: {}", iso(*signed_at), crate::chitin::Shown::new(why), intent = shown(intent)),
         }
     }
@@ -737,7 +763,8 @@ impl SignState {
         match self {
             SignState::Unsigned => "unsigned",
             SignState::SignedNotStarted { .. } => "signed-not-started",
-            SignState::Used { .. } => "used",
+            SignState::Used { seen: Seen { started: Some(_), .. }, .. } => "used",
+            SignState::Used { .. } => "taken-not-started",
             SignState::Lapsed { .. } => "lapsed",
             SignState::DoesNotHold { .. } => "does-not-hold",
         }
@@ -745,6 +772,15 @@ impl SignState {
 
     pub fn is_signed(&self) -> bool {
         !matches!(self, SignState::Unsigned)
+    }
+}
+
+/// "not started", or, when dry runs ran on the sign, that only they did: a dry run is not the start of the apply.
+fn not_started(seen: &Seen) -> String {
+    match seen.dry_runs {
+        0 => "not started".into(),
+        1 => "dry runs only (1); an apply has not started".into(),
+        n => format!("dry runs only ({n}); an apply has not started"),
     }
 }
 
@@ -933,10 +969,15 @@ mod tests {
     /// Show's read of a job as `ops::sign_state` builds it (each sign's named start, through `plan`), with the use given:
     /// for the wording of each state. Whether show and the real starts agree is tested in ops, on the entry points.
     fn sign_state(j: &Job, ins: &[Intent], used: &dyn Fn(&Intent) -> bool, seats: Option<&[String]>, now: u64) -> SignState {
-        super::sign_state(ins, &|i: &Intent| {
-            let (verb, starter) = named_start(j, i);
-            plan(j, i, &verb, &starter, Use::of_ledger(used(i)), seats, now)
-        })
+        // A use in these tests is a run that started on the sign; `ops` tests a use with no recorded start.
+        super::sign_state(
+            ins,
+            &|i: &Intent| {
+                let (verb, starter) = named_start(j, i);
+                plan(j, i, &verb, &starter, Use::of_ledger(used(i)), seats, now)
+            },
+            &|i: &Intent| if used(i) { Seen { started: Some(("run r1 started on it".into(), "t1".into())), taken_at: Some("t1".into()), dry_runs: 0 } } else { Seen::default() },
+        )
     }
 
     #[test]
@@ -981,6 +1022,43 @@ mod tests {
         phone.manifest.start_on_sign = Some("phobos".into());
         let line = st(&phone, &[signed(&phone, "i2", 1000)], &never, 1100).line(&phone.id);
         assert!(line.contains("the serve-starts pass on phobos as uid") && !line.contains("terminal"), "{line}");
+    }
+
+    /// Codex on 66c9557 (approval.rs:448, 677–708): each state's words follow the record's Activities. "Used" only with a
+    /// recorded start; a take with none says so; a sign only dry runs ran on says an apply has not started, in its
+    /// window and after it lapsed; USE-UNKNOWN never says a run used it.
+    #[test]
+    fn sign_words_follow_the_recorded_activities() {
+        let j = job("0123456789ab", "t", None, false);
+        let at = |used: bool, seen: Seen, now: u64| {
+            super::sign_state(
+                &[signed(&j, "i1", 1000)],
+                &|i: &Intent| {
+                    let (verb, starter) = named_start(&j, i);
+                    plan(&j, i, &verb, &starter, Use::of_ledger(used), None, now)
+                },
+                &|_: &Intent| seen.clone(),
+            )
+        };
+        let late = 1000 + TTL_SECS + 5;
+        let started = Seen { started: Some(("run r9 started on it".into(), "T2".into())), taken_at: Some("T1".into()), dry_runs: 0 };
+        let s = at(true, started, 1100);
+        assert_eq!(s.as_str(), "used");
+        assert!(s.line(&j.id).contains("used: run r9 started on it at T2"), "{}", s.line(&j.id));
+        let taken = Seen { started: None, taken_at: Some("T1".into()), dry_runs: 0 };
+        for now in [1100, late] {
+            let s = at(true, taken.clone(), now);
+            assert_eq!(s.as_str(), "taken-not-started");
+            assert!(s.line(&j.id).ends_with("; taken for a start at T1; no start is recorded") && !s.line(&j.id).contains("used"), "{}", s.line(&j.id));
+        }
+        let dry = Seen { started: None, taken_at: None, dry_runs: 2 };
+        let s = at(false, dry.clone(), 1100);
+        assert!(s.line(&j.id).contains("(intent i1, apply), dry runs only (2); an apply has not started."), "{}", s.line(&j.id));
+        let s = at(false, dry, late);
+        assert_eq!(s.as_str(), "lapsed");
+        assert!(s.line(&j.id).contains("dry runs only (2); an apply has not started; the sign lapsed at") && !s.line(&j.id).contains("never started"), "{}", s.line(&j.id));
+        let unknown = Refusal::UseUnknown.to_string();
+        assert!(unknown.contains("cannot tell whether this sign was used") && !unknown.contains("a run of this job used"), "{unknown}");
     }
 
     /// Codex on e512fcb: a sign whose mode or start a run refuses read as signed-not-started (approval.rs:543).

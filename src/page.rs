@@ -9,6 +9,7 @@
 //!
 //! Nothing here looks on a timer. The record is the event source: every write to it wakes its subscribers
 //! (`Journal::subscribe`), and the server looks at the list only then.
+use crate::chitin::Shown;
 use crate::digest::sha256_hex;
 use crate::fold::{Page, RunRow, MAX_PAGE};
 use crate::ops::run_list_line;
@@ -26,12 +27,16 @@ pub const PAGE_RUNS: usize = 10;
 
 const TEXT: &str = "text/plain; charset=utf-8";
 
-/// The run list as JSON: the one serializer behind `praxis runs --json` and GET /runs.json.
+/// The run list as JSON: the one serializer behind `praxis runs --json`, GET /runs.json and the SSE `data:`. It is
+/// written by the one JSON writer (`out::json`), so a hidden character in a run's text is a `\uXXXX` escape in the
+/// bytes and the same character once parsed.
 pub fn runs_json(rows: &[RunRow]) -> String {
-    serde_json::to_string(rows).expect("a run row always serializes")
+    crate::out::json(rows).expect("a run row always serializes")
 }
 
-/// A list's digest (sha256 of its `runs_json`): the id of the event that carries it.
+/// A list's digest (sha256 of its `runs_json`, the escaped bytes as served): the id of the event that carries it.
+/// Every digest here (`look`, GET /, the client's `since`) is taken over `runs_json`'s output, so they agree; it names
+/// a list for the event stream only and is never signed or compared with a canonical digest.
 pub fn list_digest(json: &str) -> String {
     sha256_hex(json.as_bytes())
 }
@@ -53,9 +58,34 @@ fn esc(s: &str) -> String {
 
 const STYLE: &str = "html,body{height:100%;margin:0;overflow:hidden}body{font:16px/1.5 system-ui,sans-serif;padding:1rem;box-sizing:border-box}li{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}";
 
+/// `shown()` is `chitin::Shown` for the page: every character in `HIDDEN` (the ranges of chitin's `hidden`, kept equal by
+/// the test `the_page_hides_what_shown_hides`) becomes a visible `\u{XXXX}`. Every text the page renders from what it
+/// fetched goes through it: the fresh list's text nodes before they replace the old ones.
+const HIDDEN_RANGES: &str = "[[0x0,0x1F],[0x7F,0x9F],[0xAD,0xAD],[0x34F,0x34F],[0x600,0x605],[0x61C,0x61C],[0x6DD,0x6DD],[0x70F,0x70F],[0x890,0x891],[0x8E2,0x8E2],[0x115F,0x1160],[0x17B4,0x17B5],[0x180B,0x180F],[0x200B,0x200F],[0x2028,0x202E],[0x2060,0x206F],[0x3164,0x3164],[0xFE00,0xFE0F],[0xFEFF,0xFEFF],[0xFFA0,0xFFA0],[0xFFF0,0xFFFB],[0x110BD,0x110BD],[0x110CD,0x110CD],[0x13430,0x1343F],[0x1BCA0,0x1BCA3],[0x1D173,0x1D17A],[0xE0000,0xE0FFF]]";
+
 /// WebMCP: a read tool, `praxis_runs`, that returns /runs.json; then the event stream, which swaps in the new list
-/// when it changes. Both only where the browser has them. `SINCE` is the digest of the list the page shows.
+/// when it changes. Both only where the browser has them. `SINCE` is the digest of the list the page shows;
+/// `HIDDEN_RANGES` is replaced by the table above.
 const SCRIPT: &str = r#"(function () {
+  var HIDDEN = HIDDEN_RANGES;
+  function hidden(u) {
+    for (var i = 0; i < HIDDEN.length; i++) { if (u >= HIDDEN[i][0] && u <= HIDDEN[i][1]) { return true; } }
+    return false;
+  }
+  function shown(s) {
+    var o = "";
+    for (var ch of String(s)) {
+      var u = ch.codePointAt(0);
+      if (hidden(u)) { var h = u.toString(16).toUpperCase(); while (h.length < 4) { h = "0" + h; } o += "\\u{" + h + "}"; }
+      else { o += ch; }
+    }
+    return o;
+  }
+  function showAll(el) {
+    var w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), n;
+    while ((n = w.nextNode())) { n.nodeValue = shown(n.nodeValue); }
+    return el;
+  }
   var mc = navigator.modelContext;
   var tool = {
     name: "praxis_runs",
@@ -75,7 +105,7 @@ const SCRIPT: &str = r#"(function () {
   new EventSource("events?since=SINCE").addEventListener("runs", function () {
     fetch(location.pathname).then(function (r) { return r.text(); }).then(function (t) {
       var fresh = new DOMParser().parseFromString(t, "text/html").getElementById("list");
-      if (fresh) { document.getElementById("list").replaceWith(fresh); }
+      if (fresh) { document.getElementById("list").replaceWith(showAll(fresh)); }
       document.getElementById("status").textContent = "The run list changed.";
     });
   });
@@ -96,7 +126,7 @@ pub fn html(rows: &[RunRow], total: usize, cap: usize, digest: &str) -> String {
     if !shown.is_empty() {
         list.push_str("<ul>\n");
         for r in shown {
-            list.push_str(&format!("<li>{}</li>\n", esc(&run_list_line(r))));
+            list.push_str(&format!("<li>{}</li>\n", esc(Shown::new(&run_list_line(r)).as_str())));
         }
         list.push_str("</ul>\n");
     }
@@ -108,7 +138,7 @@ pub fn html(rows: &[RunRow], total: usize, cap: usize, digest: &str) -> String {
     let digest: String = digest.chars().filter(char::is_ascii_hexdigit).collect();
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Praxis runs</title>\n<style>{STYLE}</style>\n</head>\n<body>\n<h1>Praxis runs</h1>\n{list}<p id=\"status\" aria-live=\"polite\"></p>\n<script>{}</script>\n</body>\n</html>\n",
-        SCRIPT.replace("SINCE", &digest)
+        SCRIPT.replace("HIDDEN_RANGES", HIDDEN_RANGES).replace("SINCE", &digest)
     )
 }
 
@@ -163,7 +193,7 @@ pub fn serve(listener: TcpListener, source: Box<Source>, mut wake: Box<Wake>, cf
         if shared.clients.fetch_add(1, Ordering::SeqCst) >= shared.cfg.max_clients {
             shared.clients.fetch_sub(1, Ordering::SeqCst);
             let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
-            let _ = respond(&mut c, "503 Service Unavailable", TEXT, "too many connections at once\n");
+            let _ = respond_text(&mut c, "503 Service Unavailable", &Shown::constant("too many connections at once"));
             continue;
         }
         let sh = shared.clone();
@@ -200,6 +230,12 @@ fn look(sh: &Shared) -> String {
     format!("looked at the run list: {what}; next look when the record changes")
 }
 
+/// A text/plain body: one `Shown` line, so an error chain in it cannot carry a hidden character or a second line.
+fn respond_text(c: &mut TcpStream, status: &str, body: &Shown) -> std::io::Result<()> {
+    respond(c, status, TEXT, &format!("{body}\n"))
+}
+
+/// A body of praxis's own making: the page (`html`, its text through `Shown`) or JSON (`runs_json`, through `out::json`).
 fn respond(c: &mut TcpStream, status: &str, ctype: &str, body: &str) -> std::io::Result<()> {
     write!(c, "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len())?;
     c.flush()
@@ -212,7 +248,7 @@ fn handle(sh: &Shared, mut c: TcpStream) -> std::io::Result<()> {
     let mut chunk = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
         if buf.len() > 16 * 1024 {
-            return respond(&mut c, "431 Request Header Fields Too Large", TEXT, "the request head is too large\n");
+            return respond_text(&mut c, "431 Request Header Fields Too Large", &Shown::constant("the request head is too large"));
         }
         let n = c.read(&mut chunk)?;
         if n == 0 {
@@ -226,28 +262,28 @@ fn handle(sh: &Shared, mut c: TcpStream) -> std::io::Result<()> {
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let header = |name: &str| head.split("\r\n").skip(1).find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()));
     if method != "GET" {
-        return respond(&mut c, "405 Method Not Allowed", TEXT, "GET only\n");
+        return respond_text(&mut c, "405 Method Not Allowed", &Shown::constant("GET only"));
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let param = |k: &str| query.split('&').find_map(|kv| kv.split_once('=').filter(|(a, _)| *a == k).map(|(_, v)| v.to_string()));
     match path {
         "/" => match (sh.source)(Page::first()) {
             Ok((rows, total)) => respond(&mut c, "200 OK", "text/html; charset=utf-8", &html(&rows, total, PAGE_RUNS, &list_digest(&runs_json(&rows)))),
-            Err(e) => respond(&mut c, "500 Internal Server Error", TEXT, &format!("could not read the run list: {e:#}\n")),
+            Err(e) => respond_text(&mut c, "500 Internal Server Error", &Shown::new(&format!("could not read the run list: {e:#}"))),
         },
         "/runs.json" => {
             let skip = match param("skip").map(|s| s.parse::<usize>()) {
                 None => 0,
                 Some(Ok(n)) => n,
-                Some(Err(_)) => return respond(&mut c, "400 Bad Request", TEXT, "skip is a whole number\n"),
+                Some(Err(_)) => return respond_text(&mut c, "400 Bad Request", &Shown::constant("skip is a whole number")),
             };
             match (sh.source)(Page { skip, limit: MAX_PAGE }) {
                 Ok((rows, _)) => respond(&mut c, "200 OK", "application/json", &runs_json(&rows)),
-                Err(e) => respond(&mut c, "500 Internal Server Error", TEXT, &format!("could not read the run list: {e:#}\n")),
+                Err(e) => respond_text(&mut c, "500 Internal Server Error", &Shown::new(&format!("could not read the run list: {e:#}"))),
             }
         }
         "/events" => events(sh, c, header("Last-Event-ID").or_else(|| param("since"))),
-        _ => respond(&mut c, "404 Not Found", TEXT, "not here: the run list is at /, /runs.json and /events\n"),
+        _ => respond_text(&mut c, "404 Not Found", &Shown::constant("not here: the run list is at /, /runs.json and /events")),
     }
 }
 
@@ -453,5 +489,41 @@ mod tests {
         let (mut c2, mut got2) = open_events(srv.addr, &format!("/events?since={}", "0".repeat(64)));
         read_events(&mut c2, &mut got2, 1);
         assert_eq!(got2.split_once("\r\n\r\n").unwrap().1, event(&second));
+    }
+
+    /// The page's `HIDDEN` table is chitin's `hidden`, code point for code point, so the page's `shown()` and `Shown`
+    /// cannot drift: a change to one table without the other fails here.
+    #[test]
+    fn the_page_hides_what_shown_hides() {
+        let ranges: Vec<(u32, u32)> = HIDDEN_RANGES
+            .trim_start_matches("[[")
+            .trim_end_matches("]]")
+            .split("],[")
+            .map(|r| {
+                let (lo, hi) = r.split_once(',').expect("lo,hi");
+                let hex = |x: &str| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).expect("hex");
+                (hex(lo), hex(hi))
+            })
+            .collect();
+        assert!(ranges.windows(2).all(|w| w[0].1 + 1 < w[1].0), "sorted, disjoint and coalesced: {ranges:?}");
+        for u in 0..=0x10FFFFu32 {
+            let Some(c) = char::from_u32(u) else { continue };
+            let in_js = ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&u));
+            assert_eq!(in_js, crate::out::hidden(c), "U+{u:04X}: the page's table and chitin's hidden disagree");
+        }
+        let page = html(&[row(0)], 1, 10, "");
+        assert!(page.contains(&format!("var HIDDEN = {HIDDEN_RANGES};")) && page.contains("showAll(fresh)"), "the page carries the table and renders fetched text through shown()");
+    }
+
+    #[test]
+    fn hidden_characters_in_a_run_are_escaped_on_the_page_and_in_its_json() {
+        let mut r = row(0);
+        r.name = "tidy/\u{202E}evil\u{2028}x".into();
+        let json = runs_json(std::slice::from_ref(&r));
+        assert!(!json.contains('\u{202E}') && !json.contains('\u{2028}') && json.contains("\\u202E") && json.contains("\\u2028"), "{json}");
+        let back: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back[0]["name"].as_str(), Some(r.name.as_str()), "lossless");
+        let page = html(std::slice::from_ref(&r), 1, 10, "");
+        assert!(!page.contains('\u{202E}') && !page.contains('\u{2028}') && page.contains("tidy/\\u{202E}evil\\u{2028}x"), "{page}");
     }
 }
