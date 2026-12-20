@@ -34,7 +34,7 @@ fn show_prints_every_signed_field_and_makes_control_characters_visible() {
     name_spec(t.path());
     let q = praxis(t.path(), &[
         "queue", "--json", "--name", "tidy/repo", "--title", "tidy the repo", "--why", "because", "--asker", "seat-a", "--kind", "build", "--boundary", "sandbox", "--effect", "prints a line", "--undo-script", undo.to_str().unwrap(),
-        "--path", "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin", "--mount", "rw:/Users/bobby", "--mount", "ro:/etc/ssl", "--var", "GIT_SSH_COMMAND=ssh -i /tmp/key", "--runs-on", "orthrus", "--timeout", "7200",
+        "--path", "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-t/bin", "--mount", "rw:/Users/example", "--mount", "ro:/etc/ssl", "--var", "GIT_SSH_COMMAND=ssh -i /tmp/key", "--runs-on", "orthrus", "--timeout", "7200",
         "--input", "WHO:word", "--require-capability", "signing", "--flake", "github:x/y", "--no-chitin", script.to_str().unwrap(),
     ]);
     assert!(q.status.success(), "{}", text(&q));
@@ -42,7 +42,7 @@ fn show_prints_every_signed_field_and_makes_control_characters_visible() {
     let shown = praxis(t.path(), &["show", &id]);
     assert!(shown.status.success(), "{}", text(&shown));
     let out = String::from_utf8_lossy(&shown.stdout).to_string();
-    for signed in ["tidy/repo", "rw:/Users/bobby", "ro:/etc/ssl", "GIT_SSH_COMMAND=ssh -i /tmp/key", "orthrus", "7200", "WHO:word", "signing", "github:x/y", "echo put-it-back"] {
+    for signed in ["tidy/repo", "rw:/Users/example", "ro:/etc/ssl", "GIT_SSH_COMMAND=ssh -i /tmp/key", "orthrus", "7200", "WHO:word", "signing", "github:x/y", "echo put-it-back"] {
         assert!(out.contains(signed), "the review does not show {signed:?}, which the signature binds:\n{out}");
     }
     assert!(!out.contains('\x1b') && !out.contains('\r'), "the review passes control characters to the terminal: {out:?}");
