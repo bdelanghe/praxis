@@ -623,9 +623,12 @@ pub fn follow(j: &Journal, key: &str, node: &str, runs_dir: &std::path::Path, ou
     loop {
         // Look for the end before reading, so every line written before it is read.
         let ended = Snapshot::from_events(&j.load()?).run_end(&s.id).is_some();
-        if let Ok(mut f) = std::fs::File::open(&s.log) {
-            let mut b = vec![];
-            if f.seek(SeekFrom::Start(at)).is_ok() && f.read_to_end(&mut b).is_ok() {
+        // As in follow_legacy: a log not written yet (or none, a terminal run) is waited for; a log that is there and
+        // cannot be read ends the follow with why, never a quiet follow that reads as "no output".
+        match std::fs::File::open(&s.log) {
+            Ok(mut f) => {
+                let mut b = vec![];
+                f.seek(SeekFrom::Start(at)).and_then(|_| f.read_to_end(&mut b)).map_err(|e| anyhow!("run {}'s log {} could not be read: {e}", s.id, s.log))?;
                 at += b.len() as u64;
                 partial.push_str(&String::from_utf8_lossy(&b));
                 while let Some(i) = partial.find('\n') {
@@ -633,6 +636,8 @@ pub fn follow(j: &Journal, key: &str, node: &str, runs_dir: &std::path::Path, ou
                     out(line.trim_end_matches(['\n', '\r']));
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => bail!("run {}'s log {} could not be read: {e}", s.id, s.log),
         }
         if ended {
             if !partial.is_empty() {

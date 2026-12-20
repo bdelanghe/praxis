@@ -311,6 +311,26 @@ fn follow_prints_a_runs_log_as_it_grows_and_ends_with_its_line() {
 }
 
 #[test]
+fn follow_refuses_a_log_that_is_there_and_cannot_be_read() {
+    let t = tempfile::tempdir().unwrap();
+    name_spec(t.path());
+    queue_signed(t.path(), "tidy/unreadable", "echo one\n", &[]);
+    let started = praxis(t.path(), &["run", "tidy/unreadable", "--apply", "--no-report"]);
+    assert!(started.status.success(), "{}", text(&started));
+    let rid = String::from_utf8_lossy(&started.stdout).split("run ").nth(1).unwrap().split(',').next().unwrap().to_string();
+    assert!(praxis(t.path(), &["follow", &rid]).status.success(), "the run ends and its log reads first");
+    let json = praxis(t.path(), &["runs", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let log = std::path::PathBuf::from(v[0]["log"].as_str().filter(|l| !l.is_empty()).unwrap_or_else(|| panic!("{v}")));
+    // The log is still there but cannot be read (a symlink to itself: ELOOP, not NotFound).
+    std::fs::remove_file(&log).unwrap();
+    std::os::unix::fs::symlink(&log, &log).unwrap();
+    let followed = praxis(t.path(), &["follow", &rid]);
+    let all = text(&followed);
+    assert!(!followed.status.success() && all.contains("could not be read") && !all.lines().any(|l| l == "one"), "{all}");
+}
+
+#[test]
 fn serve_runs_serves_the_same_json_as_praxis_runs_json_and_the_page() {
     use std::io::{BufRead, BufReader, Read, Write};
     let t = tempfile::tempdir().unwrap();
