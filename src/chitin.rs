@@ -580,27 +580,35 @@ mod tests {
     fn hostile_words_never_reach_the_signing_request_argv_raw() {
         const BAD: [char; 6] = ['\u{202E}', '\u{2067}', '\u{00AD}', '\u{2028}', '\u{2029}', '\n'];
         let hostile = |w: &str| format!("{w}\u{202E}a\u{2067}b\u{00AD}c\u{2028}d\u{2029}e\nf");
-        let mk = |id: &str| {
+        let plain = |w: &str| format!("{w} plain");
+        let mk = |id: &str, f: &dyn Fn(&str) -> String| {
             let mut j = job(id, "t", None, false);
             j.manifest.boundary = Boundary::Sandbox;
-            j.title = hostile("title");
-            j.why = hostile("why");
-            j.manifest.effect = hostile("effect");
-            j.manifest.undo = Some(hostile("undo"));
+            j.title = f("title");
+            j.why = f("why");
+            j.manifest.effect = f("effect");
+            j.manifest.undo = Some(f("undo"));
             j
         };
-        let one = queue_argv(&mk("0123456789ab"), Mode::Apply);
-        let b = Batch::of(&[mk("0123456789ab"), mk("ba9876543210")]).unwrap();
+        let one = queue_argv(&mk("0123456789ab", &hostile), Mode::Apply);
+        let b = Batch::of(&[mk("0123456789ab", &hostile), mk("ba9876543210", &hostile)]).unwrap();
         let many = queue_batch_argv(&b);
-        for q in [&one, &many] {
-            // The last element is the text Bobby signs, which is lines by design: its own newlines are structure, and
-            // no line of it may carry a raw hidden char. Every other element is one line.
+        // The same requests from plain words: the line structure the text has by design.
+        let one_plain = queue_argv(&mk("0123456789ab", &plain), Mode::Apply);
+        let many_plain = queue_batch_argv(&Batch::of(&[mk("0123456789ab", &plain), mk("ba9876543210", &plain)]).unwrap());
+        for (q, p) in [(&one, &one_plain), (&many, &many_plain)] {
+            // The last element is the text Bobby signs, which is lines by design (`approval::intent_text_with` and
+            // `approval::batch_text_with` join their `praxis-*` key lines with '\n'): those newlines are structure.
+            // A field's own newline never adds one: the hostile text has exactly the plain text's lines, no line of it
+            // carries a raw hidden char, and the title's newline arrives escaped. Every other element is one line.
             let (text, flags) = q.split_last().unwrap();
+            assert_eq!(text.lines().count(), p.last().unwrap().lines().count(), "a field added a line: {text:?}");
+            assert_eq!(flags.len(), p.len() - 1);
             for a in flags {
                 assert!(!a.chars().any(|c| BAD.contains(&c)), "a raw hidden char reached argv: {a:?}");
             }
             assert!(!text.chars().any(|c| c != '\n' && BAD.contains(&c)), "a raw hidden char reached the signed text: {text:?}");
-            assert!(text.lines().any(|l| l.ends_with("title\\u{202E}a\\u{2067}b\\u{00AD}c\\u{2028}d\\u{2029}e\\u{000A}f")), "{text:?}");
+            assert!(text.contains("title\\u{202E}a\\u{2067}b\\u{00AD}c\\u{2028}d\\u{2029}e\\u{000A}f"), "{text:?}");
             let at = |flag: &str| q[q.iter().position(|a| a == flag).unwrap() + 1].clone();
             for (flag, word) in [("--ask", "title"), ("--why", "why"), ("--effect", "effect"), ("--undo-how", "undo")] {
                 let v = at(flag);
