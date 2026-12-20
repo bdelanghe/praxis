@@ -166,16 +166,16 @@ mod tests {
         assert_eq!(with_base(&base, |j| j.manifest.network = true), vec![Widening::Network]);
         assert_eq!(with_base(&base, |j| j.manifest.boundary = Boundary::Session), vec![Widening::Uncontained]);
         assert_eq!(with_base(&base, |j| j.kind = "untrusted".into()), vec![Widening::LooserThanKind { kind: "untrusted".into(), boundary: Boundary::Sandbox, default: Boundary::Vm }]);
-        for p in ["/Users/me/.claude/hooks", "/Users/me/.claude", "/x/repo/.git/hooks", "/x/repo/.githooks", "/etc/sudoers.d", "/", "/etc", "/Users/me", "/home/bobby", "/root"] {
+        for p in ["/Users/me/.claude/hooks", "/Users/me/.claude", "/x/repo/.git/hooks", "/x/repo/.githooks", "/etc/sudoers.d", "/", "/etc", "/Users/me", "/home/me", "/root"] {
             assert_eq!(with_base(&base, |j| j.manifest.mounts = vec![Mount { path: p.into(), rw: true }]), vec![Widening::Hooks(p.into())], "{p}");
             assert_eq!(with_base(&base, |j| j.manifest.mounts = vec![Mount { path: p.into(), rw: false }]), Vec::<Widening>::new(), "reading {p} changes nothing");
         }
         // the record and the enforcement Praxis is checked against: chitin's approvals, Praxis's own state, seats'
         // settings, launch agents and daemons, /etc behind its macOS name; and any path that cannot be judged
-        for p in ["/Users/me/.local/state/chitin/jobs", "/Users/me/.local/state/praxis", "/Users/me/.config/claude-x", "/home/bobby/.config", "/Users/me/Library/LaunchAgents", "/Users/me/Library", "/private/etc", "/private/etc/pam.d", "/Library/LaunchDaemons", "/Library/LaunchAgents", "/var/root/x", "/private/var/root", "relative/dir", "/Users/me/src/../.config", "/x/./y"] {
+        for p in ["/Users/me/.local/state/chitin/jobs", "/Users/me/.local/state/praxis", "/Users/me/.config/claude-x", "/home/me/.config", "/Users/me/Library/LaunchAgents", "/Users/me/Library", "/private/etc", "/private/etc/pam.d", "/Library/LaunchDaemons", "/Library/LaunchAgents", "/var/root/x", "/private/var/root", "relative/dir", "/Users/me/src/../.config", "/x/./y"] {
             assert_eq!(with_base(&base, |j| j.manifest.mounts = vec![Mount { path: p.into(), rw: true }]), vec![Widening::Hooks(p.into())], "{p}");
         }
-        for p in ["/Users/me/src/praxis", "/home/bobby/work/repo", "/tmp/build", "/Users/me/src/.hidden-is-fine-below-a-repo"] {
+        for p in ["/Users/me/src/praxis", "/home/me/work/repo", "/tmp/build", "/Users/me/src/.hidden-is-fine-below-a-repo"] {
             assert_eq!(with_base(&base, |j| j.manifest.mounts = vec![Mount { path: p.into(), rw: true }]), Vec::<Widening>::new(), "a repo or scratch mount is not a widening: {p}");
         }
         // every reason reads as plain words, and several are all named

@@ -141,7 +141,7 @@ mod tests {
     #[test]
     fn secrets_and_script_go_on_stdin_never_in_argv_or_the_launcher_env() {
         let secrets: BTreeMap<String, String> = [("op-item".to_string(), "pa'ss word".to_string())].into();
-        let l = plan(Boundary::Remote, "bobby@exe-host", "/bin/bash", &env(), &secrets, b"echo hi\n", &caller(), &fake).unwrap();
+        let l = plan(Boundary::Remote, "me@exe-host", "/bin/bash", &env(), &secrets, b"echo hi\n", &caller(), &fake).unwrap();
         let argv = l.args.join(" ");
         assert!(!argv.contains("pa'ss") && !argv.contains("ss word"), "no secret in argv: {argv}");
         assert!(l.env.values().all(|v| !v.contains("pa'ss word")), "no secret in the launcher env");
@@ -151,11 +151,11 @@ mod tests {
 
     #[test]
     fn the_launcher_env_is_fixed_and_the_target_is_one_argument() {
-        let l = plan(Boundary::Remote, "bobby@exe-host", "/bin/bash", &env(), &BTreeMap::new(), b"", &caller(), &fake).unwrap();
+        let l = plan(Boundary::Remote, "me@exe-host", "/bin/bash", &env(), &BTreeMap::new(), b"", &caller(), &fake).unwrap();
         assert_eq!(l.env.keys().cloned().collect::<Vec<_>>(), vec!["HOME", "PATH", "SSH_AUTH_SOCK", "USER"]);
         assert!(l.env["PATH"].starts_with("/h/.local/bin:"), "fixed PATH, not the caller's /evil: {}", l.env["PATH"]);
         assert!(l.args.contains(&"BatchMode=yes".to_string()) && l.args.contains(&"StrictHostKeyChecking=yes".to_string()));
-        let i = l.args.iter().position(|a| a == "bobby@exe-host").unwrap();
+        let i = l.args.iter().position(|a| a == "me@exe-host").unwrap();
         assert_eq!(l.args.len(), i + 2, "target then exactly one command string");
         let cmd = &l.args[i + 1];
         assert!(cmd.starts_with("'/usr/bin/env' '-i' "), "{cmd}");
