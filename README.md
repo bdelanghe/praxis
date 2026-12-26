@@ -32,6 +32,13 @@ an approval for; the push never grants execution. Example authorized_keys line o
 `command="env PRAXIS_NODE=orthrus PRAXIS_NO_SECRETS=1 /path/to/praxis node-serve",restrict ssh-ed25519 AAAA...`
 The cypher in `queries/` has not been run against a live facto.
 
+Planar boxes: a session's Bash runs in a box as a `remote` job, `--target <user>@<box>`.
+The praxis that dials out checks the signature and records the log and exit; for this the box holds no
+praxis, no chitin key and no token. Its PATH is the box's, signed with `--path` (a `remote` job may list `/usr/local/bin`, `/usr/bin`, `/bin` and
+their sbin dirs besides store paths: the box has no Nix, its golden image is its pin),
+and HOME, USER and LOGNAME are the box login's own: a `remote` job inherits none of the caller's login variables (the
+Mac's HOME and TMPDIR do not exist there), unless a signed `--var` sets one.
+
 Signing from the phone: set `PRAXIS_SIGN_URL_BASE` to the https address of the sign page (there is no default
 host). Then the signing request, `praxis queue` and `praxis show` carry `<base>?job=<id>&digest=sha256:<hex>`,
 only ids, no secrets. A job queued with `--start-on-sign NODE` is signed with the start line

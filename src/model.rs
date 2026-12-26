@@ -141,7 +141,8 @@ pub struct Manifest {
     /// The pinned flake the PATH dirs were resolved from (recorded, shown in review).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flake: Option<String>,
-    /// PATH, in order. Absolute `/nix/store/...` dirs unless the boundary is `session`.
+    /// PATH, in order. Absolute `/nix/store/...` dirs unless the boundary is `session`; a `remote` job may also list
+    /// the target's own system dirs (`REMOTE_SYSTEM_DIRS`), with or without a store dir.
     #[serde(default)]
     pub path: Vec<String>,
     #[serde(default)]
@@ -225,6 +226,10 @@ impl Mode {
     }
 }
 
+/// The system dirs a `remote` job may list on its PATH besides store paths. A box with no Nix (a Planar one, made from
+/// a golden image: the image is its pin) has its tools here; they are the target's, named in the signed manifest.
+pub const REMOTE_SYSTEM_DIRS: [&str; 6] = ["/usr/local/bin", "/usr/local/sbin", "/usr/bin", "/usr/sbin", "/bin", "/sbin"];
+
 /// A plain instance, host or node name: no leading dash, no shell or option syntax.
 pub fn target_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= 100 && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
@@ -303,12 +308,13 @@ impl Manifest {
             if !abs_clean(d) {
                 return Err(format!("path dir {d:?} is not an absolute clean path"));
             }
-            if self.boundary != Boundary::Session && !d.starts_with("/nix/store/") {
+            let system_dir = self.boundary == Boundary::Remote && REMOTE_SYSTEM_DIRS.contains(&d.as_str());
+            if self.boundary != Boundary::Session && !d.starts_with("/nix/store/") && !system_dir {
                 return Err(format!("path dir {d} is not in /nix/store: a pinned environment lists store paths only (boundary {})", self.boundary.as_str()));
             }
         }
         if self.boundary != Boundary::Session && self.path.is_empty() {
-            return Err("a pinned environment needs at least one /nix/store PATH dir".into());
+            return Err("a pinned environment needs at least one PATH dir: a /nix/store dir or, for a remote job, a system dir of the target".into());
         }
         if let Some(n) = &self.start_on_sign {
             if !node_ok(n) {
@@ -795,6 +801,17 @@ mod tests {
         m.boundary = Boundary::Remote;
         m.target = Some("me@exe-host.example".into());
         assert!(m.validate("untrusted").is_ok());
+        // A Planar box has no Nix: a remote job may name the box's own system dirs, and only those.
+        m.target = Some("me@box.example".into());
+        m.path = vec!["/usr/local/bin".into(), "/usr/bin".into(), "/bin".into()];
+        assert!(m.validate("build").is_ok(), "{:?}", m.validate("build"));
+        for bad in ["/home/bobby/bin", "/usr/local/bin/../../tmp", "/opt/bin", "/tmp"] {
+            m.path = vec![bad.into()];
+            assert!(m.validate("build").is_err(), "{bad:?}");
+        }
+        m.boundary = Boundary::Vm;
+        m.path = vec!["/usr/bin".into()];
+        assert!(m.validate("build").unwrap_err().contains("not in /nix/store"), "vm keeps store paths only");
         let mut local = manifest();
         local.target = Some("somewhere".into());
         assert!(local.validate("claim").unwrap_err().contains("only for boundary vm or remote"));
