@@ -1155,6 +1155,10 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     // longer hold: the job may have been retired, started elsewhere, or the signature may have expired. Look again
     // at the journal as it is now, and use the approval that passes now.
     let snap = Snapshot::from_events(&j.load()?);
+    // A sync may have given an `anywhere` job to another node meanwhile; the gate does not read the placement.
+    if let Err(e) = crate::place::check_here(&snap, &job, &ctx.node_id) {
+        return refuse(e);
+    }
     let (job, intent) = match gate(j, &snap, id, ctx, false, mode) {
         Ok(x) => x,
         Err(e) => return refuse(e),
@@ -1959,7 +1963,7 @@ mod tests {
         let job = queue(&w.j, s).unwrap();
         sign(&w, &job, "aabbccddee01");
         assert_eq!(state(&job).as_str(), "signed-not-started", "{}", state(&job).line(&job.id));
-        w.j.append(&Event::JobPlaced { at: clock::now_iso(), job: job.id.clone(), node: "planar-1".into(), why: "chosen".into() }).unwrap();
+        w.j.append(&Event::JobPlaced { at: clock::now_iso(), job: job.id.clone(), node: "planar-1".into(), why: "chosen".into(), uses_checked: true }).unwrap();
         let line = state(&job).line(&job.id);
         assert!(state(&job).as_str() == "elsewhere" && line.contains("belongs to machine planar-1"), "{line}");
 
@@ -2102,6 +2106,39 @@ mod tests {
         assert!(!w.j.used("aabbccddeeff"), "the signature is not used up by a run that did not start");
         let snap = Snapshot::from_events(&w.j.load().unwrap());
         assert_eq!(snap.state_of(&job.id), State::Retired);
+        assert!(snap.q_job_runs(&job.id, crate::fold::Page::first()).iter().all(|r| r.is_refusal()), "only the refusal is on the record");
+    }
+
+    /// A secret source that stands for a 1Password prompt left open: while it waits, a sync gives the job to another
+    /// node (the real `dispatch`, which takes the start lock, so it also shows that no start holds it here).
+    struct DispatchedWhileWaiting(Journal, String);
+    impl SecretSource for DispatchedWhileWaiting {
+        fn get(&self, _item: &str) -> Result<String> {
+            crate::nodesync::push_request(&self.0, &self.1).unwrap();
+            Ok("s3cret-value".into())
+        }
+    }
+
+    #[test]
+    fn a_job_given_to_another_node_while_its_secrets_were_being_fetched_does_not_run_here() {
+        let mut w = world();
+        // Both nodes can run it; the chooser takes a planar node before an exe one.
+        announce_node(&w.j, "test-node", Some(crate::place::NodeKind::Exe), vec![], vec![], false).unwrap();
+        announce_node(&w.j, "planar-1", Some(crate::place::NodeKind::Planar), vec![], vec![], false).unwrap();
+        let mut s = spec(&w, "needs a token", "echo ran");
+        s.secrets = vec!["op-item".into()];
+        s.runs_on = Some("anywhere".into());
+        let job = queue(&w.j, s).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        w.ctx.secret_source = Box::new(DispatchedWhileWaiting(Journal::open(w.j.dir()).unwrap(), "planar-1".into()));
+        let mut lines = vec![];
+        let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).map(|r| r.run.summary).unwrap_err().to_string();
+        assert!(e.contains("placed by the chooser on planar-1 and this node is test-node"), "{e}");
+        assert!(lines.is_empty(), "the job ran here: {lines:?}");
+        assert!(!w.j.used("aabbccddeeff"), "the sign is left for the node the job was given to");
+        let snap = Snapshot::from_events(&w.j.load().unwrap());
+        assert_eq!(snap.placement(&job.id).map(|(n, _)| n), Some("planar-1"));
+        assert!(snap.consumed.is_empty() && snap.starts.is_empty() && snap.state_of(&job.id) == State::Waiting);
         assert!(snap.q_job_runs(&job.id, crate::fold::Page::first()).iter().all(|r| r.is_refusal()), "only the refusal is on the record");
     }
 

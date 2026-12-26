@@ -78,19 +78,33 @@ fn keep_blob(j: &Journal, blobs: &BTreeMap<String, Vec<u8>>, sha: &str) -> Resul
 /// The dispatch half of placement: every waiting job signed `runs_on: anywhere` that has no placement yet and that
 /// the chooser, over this journal's node facts, places on `node` gets its placement recorded here (`JobPlaced`).
 /// That record is the claim: from now on the job goes to `node` only, even if the chooser would later pick another.
-/// Returns the ids placed by this call.
-pub fn dispatch(j: &Journal, node: &str) -> Result<Vec<String>> {
+/// Returns the ids placed by this call, and a line for each job the chooser picks `node` for that is left here.
+///
+/// It holds the start lock (`ops::start_lock`) from reading the record to writing the placements, so no start on
+/// this node can use a job's sign between the two: a run consumes and sets Running under the same lock. A job a sign
+/// was ever used for here (`ApprovalConsumed`), or with a run still open, is not placed: it was this node's to run.
+/// Each placement says so (`uses_checked`), and that is the word the receiving node needs before it takes the job.
+pub fn dispatch(j: &Journal, node: &str) -> Result<(Vec<String>, Vec<String>)> {
+    let _hold = crate::ops::start_lock(j)?;
     let snap = Snapshot::from_events(&j.load()?);
-    let mut placed = vec![];
+    let open: BTreeSet<&str> = snap.open_starts().into_iter().map(|s| s.job.as_str()).collect();
+    let (mut placed, mut kept) = (vec![], vec![]);
     for job in snap.jobs.iter().filter(|x| x.manifest.runs_on.as_deref() == Some("anywhere") && snap.placement(&x.id).is_none() && snap.state_of(&x.id) == State::Waiting) {
         if let Ok((id, why)) = crate::place::choose(&snap.nodes, job) {
-            if id == node {
-                j.append(&Event::JobPlaced { at: crate::clock::now_iso(), job: job.id.clone(), node: node.into(), why })?;
+            if id != node {
+                continue;
+            }
+            if snap.consumed.iter().any(|u| u.job == job.id) {
+                kept.push(format!("job {} is not sent to {node}: a sign for it was already used", job.id));
+            } else if open.contains(job.id.as_str()) {
+                kept.push(format!("job {} is not sent to {node}: a run of it is still open", job.id));
+            } else {
+                j.append(&Event::JobPlaced { at: crate::clock::now_iso(), job: job.id.clone(), node: node.into(), why, uses_checked: true })?;
                 placed.push(job.id.clone());
             }
         }
     }
-    Ok(placed)
+    Ok((placed, kept))
 }
 
 /// Everything the node needs for the jobs placed on it: their `JobQueued`, the placement of an `anywhere` job, the
@@ -111,6 +125,8 @@ pub fn push_lines(j: &Journal, node: &str) -> Result<Vec<Line>> {
             Event::JobPlaced { job, node: n, .. } => placed.contains(job) && n == node && !out.iter().any(|l| matches!(l, Line::Event { event: Event::JobPlaced { job: o, .. } } if o == job)),
             Event::SittingQueued { sitting, .. } => sittings.contains(&sitting.id),
             Event::StateSet { target, state, .. } => (placed.contains(target) || sittings.contains(target)) && matches!(state, State::Waiting | State::Retired),
+            // A use of a sign for the job, wherever it was made: the node counts it as used (`ops::sign_use`).
+            Event::ApprovalConsumed { job, .. } => placed.contains(job),
             _ => false,
         };
         if keep {
@@ -214,6 +230,10 @@ pub fn accept_push(j: &Journal, lines: &[Line], node: &str, allow_secrets: bool)
             }
             Event::StateSet { target, state, .. } if matches!(state, State::Waiting | State::Retired) => {
                 if placed.contains(target) || sittings.contains(target) { None } else { Some(format!("state for {target}, which is not placed on {node}")) }
+            }
+            // A use made elsewhere is only ever a narrowing here: the gate then refuses that sign (`ops::sign_use`).
+            Event::ApprovalConsumed { job, .. } => {
+                if placed.contains(job) { None } else { Some(format!("a use of a sign for job {job}, which is not placed on {node}")) }
             }
             other => Some(format!("{} events do not travel to a node", kind_of(other))),
         };
@@ -464,6 +484,8 @@ pub struct SyncReport {
     pub push_rejected: Vec<String>,
     /// `anywhere` jobs this pass placed on the node (the chooser's pick, now its claim) and sent there.
     pub dispatched: Vec<String>,
+    /// `anywhere` jobs the chooser picks the node for that were not placed, each with why (`dispatch`).
+    pub kept: Vec<String>,
     pub pulled: PullOutcome,
 }
 
@@ -477,6 +499,7 @@ pub fn sync_node(local: &Journal, node: &str, t: &dyn Transport) -> Result<SyncR
     let mut rep = SyncReport::default();
     let push = push_request(local, node)?;
     rep.dispatched = push.dispatched;
+    rep.kept = push.kept;
     rep.pushed_events = push.events;
     let (accepted, rejected) = take_push_answer(node, &t.call(&push.body)?)?;
     rep.push_accepted = accepted;
@@ -492,6 +515,7 @@ pub struct PushRequest {
     pub body: Vec<u8>,
     pub events: usize,
     pub dispatched: Vec<String>,
+    pub kept: Vec<String>,
 }
 
 /// `sync_node`'s halves, apart, for a carrier that cannot answer in the same call (a message, not a pipe): build a
@@ -502,7 +526,7 @@ pub fn push_request(local: &Journal, node: &str) -> Result<PushRequest> {
     if !target_ok(node) {
         bail!("node id {node:?} is not a plain name");
     }
-    let dispatched = dispatch(local, node)?;
+    let (dispatched, kept) = dispatch(local, node)?;
     let lines = push_lines(local, node)?;
     let events = lines.iter().filter(|l| matches!(l, Line::Event { .. })).count();
     // Through the one JSON writer (out::json): lossless, so the node's journal stores the same event.
@@ -512,7 +536,7 @@ pub fn push_request(local: &Journal, node: &str) -> Result<PushRequest> {
         body.extend_from_slice(&crate::out::json_bytes(l)?);
         body.push(b'\n');
     }
-    Ok(PushRequest { body, events, dispatched })
+    Ok(PushRequest { body, events, dispatched, kept })
 }
 
 /// Reads the node's answer to a push: how many events it took, and what it turned away and why.
@@ -697,7 +721,7 @@ mod tests {
         // a bundle that smuggles a job for another node, or a result-type event, is refused by the node
         let other = queue(&w.phobos, spec("other", "echo c", Some("elsewhere"))).unwrap();
         let ev = w.phobos.load().unwrap();
-        let sneaky: Vec<Line> = ev.iter().filter(|e| matches!(e, Event::JobQueued { job, .. } if job.id == other.id)).map(|e| Line::Event { event: e.clone() }).chain(std::iter::once(Line::Event { event: Event::ApprovalConsumed { at: "t".into(), approval: "x".into(), job: ok.id.clone(), intent: None } })).collect();
+        let sneaky: Vec<Line> = ev.iter().filter(|e| matches!(e, Event::JobQueued { job, .. } if job.id == other.id)).map(|e| Line::Event { event: e.clone() }).chain(std::iter::once(Line::Event { event: Event::StateSet { at: "t".into(), target: ok.id.clone(), state: State::Done, by: "x".into(), reason: "done".into() } })).collect();
         let o = accept_push(&w.orthrus, &sneaky, "orthrus", true).unwrap();
         assert_eq!(o.accepted, 0);
         assert!(o.rejected.iter().any(|r| r.contains("not placed on orthrus")) && o.rejected.iter().any(|r| r.contains("do not travel")), "{:?}", o.rejected);
@@ -928,7 +952,7 @@ mod tests {
             node.online = false;
         }
         f.home.append(&off).unwrap();
-        f.home.append(&Event::JobPlaced { at: "t".into(), job: job.id.clone(), node: "exe-1".into(), why: "a second pick".into() }).unwrap();
+        f.home.append(&Event::JobPlaced { at: "t".into(), job: job.id.clone(), node: "exe-1".into(), why: "a second pick".into(), uses_checked: true }).unwrap();
         assert_eq!(Snapshot::from_events(&f.home.load().unwrap()).placement(&job.id).map(|p| p.0), Some("planar-1"), "the first placement is the claim");
         let rep = sync_node(&f.home, "exe-1", &f.to("exe-1")).unwrap();
         assert!(rep.dispatched.is_empty() && rep.pushed_events == 0 && !holds(&f.node("exe-1"), &job.id), "{rep:?}");
@@ -966,7 +990,7 @@ mod tests {
         // a placement naming exe-1 that exe-1's own chooser disagrees with: exe-1 knows planar-1, which comes first
         exe.append(&seen("planar-1", NodeKind::Planar)).unwrap();
         let forged: Vec<Line> = bundle.iter().cloned().map(|l| match l {
-            Line::Event { event: Event::JobPlaced { at, job, why, .. } } => Line::Event { event: Event::JobPlaced { at, job, node: "exe-1".into(), why } },
+            Line::Event { event: Event::JobPlaced { at, job, why, uses_checked, .. } } => Line::Event { event: Event::JobPlaced { at, job, node: "exe-1".into(), why, uses_checked } },
             other => other,
         }).collect();
         let o = accept_push(&exe, &forged, "exe-1", true).unwrap();
@@ -974,7 +998,7 @@ mod tests {
         assert!(!holds(&exe, &job.id));
         // and a node holding a job the chooser placed elsewhere does not run it, and uses no signature
         exe.append(&Event::JobQueued { at: "t".into(), job: job.clone() }).unwrap();
-        exe.append(&Event::JobPlaced { at: "t".into(), job: job.id.clone(), node: "planar-1".into(), why: "w".into() }).unwrap();
+        exe.append(&Event::JobPlaced { at: "t".into(), job: job.id.clone(), node: "planar-1".into(), why: "w".into(), uses_checked: true }).unwrap();
         f.sign_on("exe-1", &job, "a00000000002");
         let e = f.run_on("exe-1", &exe, &job.id).unwrap_err().to_string();
         assert!(e.contains("placed by the chooser on planar-1 and this node is exe-1"), "{e}");
@@ -990,7 +1014,7 @@ mod tests {
         let f = fleet();
         let job = anywhere(&f, "a-build", &["build"]);
         // a control plane that wrongly placed it on phobos (the chooser would pick planar-1) and sends it there
-        f.home.append(&Event::JobPlaced { at: "t".into(), job: job.id.clone(), node: "phobos".into(), why: "forced".into() }).unwrap();
+        f.home.append(&Event::JobPlaced { at: "t".into(), job: job.id.clone(), node: "phobos".into(), why: "forced".into(), uses_checked: true }).unwrap();
         let rep = sync_node(&f.home, "phobos", &f.to("phobos")).unwrap();
         assert!(rep.dispatched.is_empty(), "already placed: {rep:?}");
         assert!(rep.push_rejected.iter().any(|r| r.contains(&format!("job {} was sent to phobos, which refuses it: the chooser on phobos does not pick it: no known node takes it: phobos (a phobos node takes no build work)", job.id))), "{:?}", rep.push_rejected);
@@ -998,7 +1022,7 @@ mod tests {
         assert!(!holds(&phobos, &job.id));
         // and if it is on phobos's record anyway, phobos does not run it and uses no signature
         phobos.append(&Event::JobQueued { at: "t".into(), job: job.clone() }).unwrap();
-        phobos.append(&Event::JobPlaced { at: "t".into(), job: job.id.clone(), node: "phobos".into(), why: "forced".into() }).unwrap();
+        phobos.append(&Event::JobPlaced { at: "t".into(), job: job.id.clone(), node: "phobos".into(), why: "forced".into(), uses_checked: true }).unwrap();
         phobos.put_blob(b"echo a-build").unwrap();
         f.sign_on("phobos", &job, "a00000000003");
         let e = f.run_on("phobos", &phobos, &job.id).unwrap_err().to_string();
@@ -1008,6 +1032,111 @@ mod tests {
         let light = anywhere(&f, "light", &[]);
         assert!(sync_node(&f.home, "planar-1", &f.to("planar-1")).unwrap().dispatched.is_empty());
         assert!(!holds(&f.node("planar-1"), &light.id));
+    }
+
+    // ---- one use per sign across nodes: the node that held a job is the only one that used its sign -------------
+
+    /// The race itself: a start on the control plane is between using the sign and setting the job Running when a
+    /// sync-node pass to planar-1 loads the record. Dispatch waits on the start lock, then sees the use and the open
+    /// start, and places nothing; so across both nodes the sign is used once and the job is admitted once.
+    #[test]
+    fn a_start_inside_dispatchs_window_uses_the_sign_once_across_both_nodes() {
+        let f = fleet();
+        // The control plane announced itself, so it may run this work too; the chooser still picks planar-1 first.
+        f.home.append(&seen("home", NodeKind::Exe)).unwrap();
+        let job = anywhere(&f, "nix-work", &["nix"]);
+        f.sign_on("home", &job, "a00000000004");
+        f.sign_on("planar-1", &job, "a00000000004");
+        // The start, as run_job makes it: lock, use the sign, record the use, register, set Running, unlock.
+        let hold = crate::ops::start_lock(&f.home).unwrap();
+        assert!(f.home.consume("a00000000004").unwrap());
+        f.home.append(&Event::ApprovalConsumed { at: "t".into(), approval: "a00000000004".into(), job: job.id.clone(), intent: Some("a00000000004".into()) }).unwrap();
+        // The sync-node pass starts inside the window, on its own handle to the record, as another process would.
+        let (home_dir, planar_dir) = (f.t.path().join("home"), f.t.path().join("planar-1"));
+        let pass = std::thread::spawn(move || {
+            let home = Journal::open(&home_dir).unwrap();
+            let to = Local { far: Journal::open(&planar_dir).unwrap(), cfg: ServeCfg { node: "planar-1".into(), allow_secrets: true }, tamper: false };
+            sync_node(&home, "planar-1", &to).map(|r| r.dispatched)
+        });
+        // Long enough for a dispatch that does not wait to have loaded the record and placed the job.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let start = crate::model::RunStart { id: "r00000000004".into(), job: job.id.clone(), name: job.name.clone(), command: String::new(), owner: "u".into(), dry: false, node: "home".into(), boundary: job.manifest.boundary, pid: std::process::id(), log: String::new(), started_at: "t".into() };
+        f.home.append(&Event::RunStarted { at: "t".into(), start }).unwrap();
+        f.home.append(&Event::StateSet { at: "t".into(), target: job.id.clone(), state: State::Running, by: "praxis".into(), reason: "run started".into() }).unwrap();
+        drop(hold);
+        let dispatched = pass.join().unwrap().unwrap();
+        assert!(dispatched.is_empty(), "nothing placed after a use: {dispatched:?}");
+        assert!(Snapshot::from_events(&f.home.load().unwrap()).placement(&job.id).is_none());
+        let planar = f.node("planar-1");
+        assert!(!holds(&planar, &job.id), "the job never reached planar-1");
+        // One use, one admit: planar-1 cannot admit it, and the control plane does not admit it again.
+        assert!(f.run_on("planar-1", &planar, &job.id).is_err());
+        assert!(!planar.used("a00000000004"));
+        let e = f.run_on("home", &f.home, &job.id).unwrap_err().to_string();
+        assert!(e.contains("already running"), "{e}");
+        let uses = Snapshot::from_events(&f.home.load().unwrap()).consumed.iter().filter(|u| u.job == job.id).count();
+        assert_eq!(uses, 1);
+    }
+
+    /// A job left here is named in the report of the pass to the node it would have gone to, with why, and in no other.
+    #[test]
+    fn a_job_dispatch_leaves_here_is_in_the_sync_report_with_why() {
+        let f = fleet();
+        let used = anywhere(&f, "used", &["nix"]);
+        let open = anywhere(&f, "open", &["nix"]);
+        let sent = anywhere(&f, "sent", &["nix"]);
+        f.home.append(&Event::ApprovalConsumed { at: "t".into(), approval: "a00000000008".into(), job: used.id.clone(), intent: Some("a00000000008".into()) }).unwrap();
+        let start = crate::model::RunStart { id: "r00000000008".into(), job: open.id.clone(), name: open.name.clone(), command: String::new(), owner: "u".into(), dry: true, node: "home".into(), boundary: open.manifest.boundary, pid: std::process::id(), log: String::new(), started_at: "t".into() };
+        f.home.append(&Event::RunStarted { at: "t".into(), start }).unwrap();
+        assert!(sync_node(&f.home, "exe-1", &f.to("exe-1")).unwrap().kept.is_empty());
+        let rep = sync_node(&f.home, "planar-1", &f.to("planar-1")).unwrap();
+        assert_eq!(rep.dispatched, vec![sent.id.clone()]);
+        assert_eq!(rep.kept, vec![format!("job {} is not sent to planar-1: a sign for it was already used", used.id), format!("job {} is not sent to planar-1: a run of it is still open", open.id)]);
+    }
+
+    /// A placement that does not carry the placing node's word that no sign was used where the job was held (one
+    /// written before that word existed) leaves the use unknown on the node it names, and an unknown use is refused.
+    #[test]
+    fn a_placement_without_the_placing_nodes_word_leaves_the_use_unknown_and_is_refused() {
+        let f = fleet();
+        let job = anywhere(&f, "nix-work", &["nix"]);
+        let planar = f.node("planar-1");
+        planar.append(&Event::JobQueued { at: "t".into(), job: job.clone() }).unwrap();
+        planar.append(&Event::JobPlaced { at: "t".into(), job: job.id.clone(), node: "planar-1".into(), why: "an old dispatch".into(), uses_checked: false }).unwrap();
+        planar.put_blob(b"echo nix-work").unwrap();
+        f.sign_on("planar-1", &job, "a00000000005");
+        let e = f.run_on("planar-1", &planar, &job.id).unwrap_err().to_string();
+        assert!(e.contains("use unknown") && e.contains(&job.id) && e.ends_with("Retire this job, queue it again and sign the new one"), "{e}");
+        assert!(!planar.used("a00000000005"),"a refusal uses nothing up");
+        // The word is written only when true, so an old placement's line, and its hash, are unchanged.
+        let old = Event::JobPlaced { at: "t".into(), job: "j".into(), node: "n".into(), why: "w".into(), uses_checked: false };
+        assert!(!serde_json::to_string(&old).unwrap().contains("uses_checked"));
+    }
+
+    /// A sign used where the job was held, before a placement that should not have happened: the use travels with
+    /// the job, and the node it was placed on refuses that sign as a replay; a fresh sign still runs it, once.
+    #[test]
+    fn a_use_made_where_the_job_was_held_travels_with_it_and_that_sign_is_refused_there() {
+        let f = fleet();
+        let job = anywhere(&f, "nix-work", &["nix"]);
+        f.home.append(&Event::ApprovalConsumed { at: "t".into(), approval: "a00000000006".into(), job: job.id.clone(), intent: Some("a00000000006".into()) }).unwrap();
+        f.home.append(&Event::JobPlaced { at: "t".into(), job: job.id.clone(), node: "planar-1".into(), why: "placed in the window".into(), uses_checked: true }).unwrap();
+        let rep = sync_node(&f.home, "planar-1", &f.to("planar-1")).unwrap();
+        assert!(rep.push_rejected.is_empty(), "{:?}", rep.push_rejected);
+        let planar = f.node("planar-1");
+        assert!(Snapshot::from_events(&planar.load().unwrap()).consumed.iter().any(|u| u.approval == "a00000000006" && u.job == job.id),"the use came with the job");
+        f.sign_on("planar-1", &job, "a00000000006");
+        let e = f.run_on("planar-1", &planar, &job.id).unwrap_err().to_string();
+        assert!(e.contains("REPLAY"), "{e}");
+        assert!(!planar.used("a00000000006"));
+        std::fs::remove_file(f.chitin("planar-1").join("a00000000006.json")).unwrap();
+        f.sign_on("planar-1", &job, "a00000000007");
+        assert!(f.run_on("planar-1", &planar, &job.id).unwrap().run.succeeded());
+        assert!(planar.used("a00000000007"));
+        // A use for a job not placed on the node does not travel to it.
+        let other = anywhere(&f, "other", &["nix"]);
+        let o = accept_push(&planar, &[Line::Event { event: Event::ApprovalConsumed { at: "t".into(), approval: "x".into(), job: other.id.clone(), intent: None } }], "planar-1", true).unwrap();
+        assert!(o.accepted == 0 && o.rejected.iter().any(|r| r.contains("not placed on planar-1")), "{o:?}");
     }
 
     #[test]

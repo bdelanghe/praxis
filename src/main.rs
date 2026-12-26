@@ -965,11 +965,14 @@ fn real_main() -> Result<()> {
                 }
             }
             if json {
-                return print_json(&serde_json::json!({ "dispatched": rep.dispatched, "pushed_events": rep.pushed_events, "push_accepted": rep.push_accepted, "push_rejected": rep.push_rejected, "pulled": rep.pulled.added.len(), "pull_duplicate": rep.pulled.duplicate, "pull_rejected": rep.pulled.rejected }));
+                return print_json(&serde_json::json!({ "dispatched": rep.dispatched, "kept": rep.kept, "pushed_events": rep.pushed_events, "push_accepted": rep.push_accepted, "push_rejected": rep.push_rejected, "pulled": rep.pulled.added.len(), "pull_duplicate": rep.pulled.duplicate, "pull_rejected": rep.pulled.rejected }));
             }
             let node = chitin::Shown::new(&node).to_string();
             for id in &rep.dispatched {
                 say_out(&format!("{node}: dispatched {} (signed anywhere; the chooser picked {node})", chitin::Shown::new(id)));
+            }
+            for line in &rep.kept {
+                say_out(&format!("{node}: {}", chitin::Shown::new(line)));
             }
             say_out(&format!("{node}: pushed {} events ({} accepted, {} rejected); pulled {} new ({} already had, {} rejected)", rep.pushed_events, rep.push_accepted, rep.push_rejected.len(), rep.pulled.added.len(), rep.pulled.duplicate, rep.pulled.rejected.len()));
             for r in rep.push_rejected.iter().chain(rep.pulled.rejected.iter()) {
