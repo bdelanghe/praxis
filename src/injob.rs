@@ -30,12 +30,14 @@
 //! A check is any command: exit 0 yes, 1 no, anything else cannot tell. Everything logged goes to stderr with the
 //! prefix `praxis: `, so `$(praxis github prs ...)` captures only GitHub's answer. `PRAXIS_WAIT_SCALE` (for tests)
 //! multiplies every sleep; the log still says the real interval.
+use crate::chitin::Shown;
 use crate::clock;
+use crate::out::{self, Stream};
 use serde_json::Value;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// Retries after a rate-limit refusal, one a minute: half an hour in all.
@@ -117,11 +119,12 @@ pub trait World {
     fn run(&mut self, argv: &[String]) -> Answer;
     fn sleep(&mut self, secs: u64);
     fn now_secs(&self) -> u64;
-    /// Bytes for the job's stdout.
+    /// Bytes for the job's stdout (the real one writes them as data: each JSON line re-escaped losslessly, any
+    /// other line a `Shown`).
     fn out(&mut self, bytes: &[u8]);
-    /// Bytes for the job's stderr (its log).
+    /// Bytes for the job's stderr (its log; the real one writes each line as a `Shown`).
     fn err(&mut self, bytes: &[u8]);
-    /// Runs argv to its end on the job's own stdout and stderr; its status.
+    /// Runs argv to its end, its stdout and stderr passed on line by line as `out` and `err` would; its status.
     fn exec(&mut self, argv: &[String]) -> i32;
     /// The cake program GitHub calls go through.
     fn cake(&self) -> String;
@@ -129,9 +132,23 @@ pub trait World {
     fn count_call(&mut self) -> Result<(), String>;
 }
 
-/// One log line.
+/// One log line: `line` through `Shown`, so a newline or a bidi control in a reason, a work description or an
+/// option cannot add a line or reorder it.
 pub fn say(w: &mut dyn World, line: &str) {
-    w.err(format!("praxis: {line}\n").as_bytes());
+    w.err(format!("praxis: {}\n", Shown::new(line)).as_bytes());
+}
+
+/// What a child wrote (a check's output, cake's or GitHub's error text), copied to the log line by line, each a
+/// `Shown`. Not through `say`: these are the child's words, not praxis's, so they do not get the `praxis: ` prefix.
+fn relay(w: &mut dyn World, bytes: &[u8]) {
+    let mut t = String::new();
+    for l in String::from_utf8_lossy(bytes).lines() {
+        t.push_str(Shown::new(l).as_str());
+        t.push('\n');
+    }
+    if !t.is_empty() {
+        w.err(t.as_bytes());
+    }
 }
 
 /// True when gh's error text says GitHub refused the call for a rate limit: primary, secondary, GraphQL's
@@ -154,7 +171,7 @@ fn cake_verb(cake_args: &[String]) -> String {
 }
 
 fn first_line(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).lines().next().unwrap_or("").chars().take(160).collect()
+    Shown::line(String::from_utf8_lossy(b).lines().next().unwrap_or(""), 160).into_string()
 }
 
 /// The one point every GitHub call of a job leaves Praxis: `<cake> <cake_args>` (`call` names it in the log),
@@ -198,7 +215,7 @@ fn send(w: &mut dyn World, cake_args: &[String], call: &str, retry_limited: bool
             return None;
         }
         if spent {
-            w.err(&a.stderr);
+            relay(w, &a.stderr);
             say(w, &format!("{call} refused by cake for the shared hourly GitHub budget; nothing was sent to GitHub"));
             return None;
         }
@@ -236,7 +253,7 @@ pub fn read(w: &mut dyn World, repo: &str, prs: &[&str], heads: &[&str]) -> Resu
     args.push("--json".into());
     let a = through_cake(w, &args, "cake gh read").ok_or(Verdict::Unknown(GAVE_UP))?;
     if a.code != 0 {
-        w.err(&a.stderr);
+        relay(w, &a.stderr);
         return Err(Verdict::Unknown(2));
     }
     serde_json::from_slice(&a.stdout).map_err(|e| {
@@ -266,8 +283,8 @@ pub fn admit_call(text: &str, job: &str, now: u64, per_minute: usize) -> Result<
 /// Runs a check with everything it prints sent to the log, and reads its verdict.
 pub fn check(w: &mut dyn World, argv: &[String]) -> Verdict {
     let a = w.run(argv);
-    w.err(&a.stdout);
-    w.err(&a.stderr);
+    relay(w, &a.stdout);
+    relay(w, &a.stderr);
     Verdict::of(a.code)
 }
 
@@ -284,7 +301,7 @@ pub fn gh_write(w: &mut dyn World, what: &str, read_back: &[String], cake_args: 
         return GAVE_UP;
     };
     w.out(&a.stdout);
-    w.err(&a.stderr);
+    relay(w, &a.stderr);
     if a.code == 0 {
         return 0;
     }
@@ -397,7 +414,10 @@ pub fn prs(w: &mut dyn World, repo: &str, numbers: &[&str]) -> i32 {
         return 2;
     };
     for p in prs {
-        w.out(format!("{p}\n").as_bytes());
+        // Through the one JSON writer: a hidden character in a title or a login is a \uXXXX escape, read back the same.
+        let mut l = out::json_bytes(p).expect("a JSON value serializes");
+        l.push(b'\n');
+        w.out(&l);
     }
     0
 }
@@ -539,7 +559,8 @@ pub fn command(cmd: &str, args: &[String], w: &mut dyn World) -> Option<i32> {
         _ => return None,
     };
     Some(r.unwrap_or_else(|e| {
-        say(w, &format!("{e}; nothing was run\n{USAGE}"));
+        // One line: the usage is one `praxis help` away, not appended as a second block.
+        say(w, &format!("{e}; nothing was run; usage: praxis help"));
         BAD_USAGE
     }))
 }
@@ -604,21 +625,50 @@ impl World for System {
         clock::now_secs()
     }
     fn out(&mut self, bytes: &[u8]) {
-        let mut o = std::io::stdout().lock();
-        let _ = o.write_all(bytes).and_then(|_| o.flush());
+        out::data(Stream::Out, bytes);
     }
     fn err(&mut self, bytes: &[u8]) {
-        let mut e = std::io::stderr().lock();
-        let _ = e.write_all(bytes).and_then(|_| e.flush());
+        out::text(Stream::Err, bytes);
     }
+    /// The child does not inherit praxis's stdout or stderr: both are piped and passed on line by line as they come,
+    /// stderr as `Shown` lines (boundary 1), stdout as data (boundary 2: a JSON line re-escaped losslessly, any other
+    /// line a `Shown`). Its stdin is still the job's. Its status is returned as before.
     fn exec(&mut self, argv: &[String]) -> i32 {
         let Some((program, rest)) = argv.split_first() else {
             return BAD_USAGE;
         };
-        match Command::new(program).args(rest).status() {
-            Ok(s) => s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0)),
+        let mut child = match Command::new(program).args(rest).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            Ok(c) => c,
             Err(e) => {
                 say(self, &format!("could not start {program}: {e}"));
+                return 127;
+            }
+        };
+        let err = child.stderr.take().map(|e| {
+            std::thread::spawn(move || {
+                for l in std::io::BufReader::new(e).split(b'\n') {
+                    match l {
+                        Ok(l) => out::text_line(Stream::Err, &l),
+                        Err(_) => break,
+                    }
+                }
+            })
+        });
+        if let Some(o) = child.stdout.take() {
+            for l in std::io::BufReader::new(o).split(b'\n') {
+                match l {
+                    Ok(l) => out::data_line(Stream::Out, &l),
+                    Err(_) => break,
+                }
+            }
+        }
+        if let Some(t) = err {
+            let _ = t.join();
+        }
+        match child.wait() {
+            Ok(s) => s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0)),
+            Err(e) => {
+                say(self, &format!("could not wait for {program}: {e}"));
                 127
             }
         }
@@ -1029,5 +1079,29 @@ mod tests {
             assert_eq!(command("wait", &args, &mut w), Some(BAD_USAGE), "{bad}");
             assert!(w.calls.is_empty() && w.sleeps.is_empty(), "{bad}");
         }
+    }
+
+    #[test]
+    fn every_log_line_is_one_shown_line() {
+        // A reason, a work description or an option with a newline or a bidi control stays one visible line.
+        let mut w = Fake::default();
+        say(&mut w, "merge\u{202E} o/r#7\nforged: done");
+        assert_eq!(w.log(), "praxis: merge\\u{202E} o/r#7\\u{000A}forged: done\n");
+        // A child's output is copied line by line, each escaped, without praxis's prefix.
+        let mut w = Fake::with(vec![ans(1, "a\u{2028}b\n", "c\u{1b}[2Jd\r\n")]);
+        assert_eq!(check(&mut w, &argv("is-merged o/r 7")), Verdict::No);
+        assert_eq!(w.log(), "a\\u{2028}b\nc\\u{001B}[2Jd\n");
+        // The usage error is one line naming where the usage is, not the usage block.
+        let mut w = Fake::default();
+        assert_eq!(command("once", &argv("--bogus\u{202E}"), &mut w), Some(BAD_USAGE));
+        assert_eq!(w.log().matches('\n').count(), 1, "{}", w.log());
+        assert!(w.log().contains("unknown option --bogus\\u{202E}") && w.log().ends_with("; nothing was run; usage: praxis help\n"), "{}", w.log());
+    }
+
+    #[test]
+    fn a_rate_limit_reason_is_cut_whole_and_escaped() {
+        let long = format!("HTTP 403: rate limit \u{202E}{}\n", "x".repeat(400));
+        let l = first_line(long.as_bytes());
+        assert!(l.contains("\\u{202E}") && !l.contains('\u{202E}') && l.ends_with('…') && l.chars().count() <= 160, "{l}");
     }
 }

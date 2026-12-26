@@ -75,7 +75,9 @@ pub enum InputKind {
     /// letters, digits, `-` and `_`
     Word,
     Digits,
-    /// printable, no control characters, at most 500 chars
+    /// no control characters (Cc), at most 500 chars. Other characters a reader cannot see (Cf such as U+202E, a
+    /// variation selector such as U+FE0F) are data and kept as they are: they are escaped where text is shown
+    /// (`chitin::Shown`), and the apply hint prints them as `\xHH` bytes in `$'…'` (`ops::paste_word`), never rewritten.
     Text,
 }
 

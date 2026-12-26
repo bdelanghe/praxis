@@ -146,7 +146,7 @@ pub fn payload(events: &[Event]) -> Value {
                 b.edge(&rid, "report_of", &format!("run:{}", report.run), at);
                 b.edge(&rid, "on_node", &format!("node:{}", report.node), at);
             }
-            Event::ApprovalConsumed { at, approval, job } => {
+            Event::ApprovalConsumed { at, approval, job, .. } => {
                 let aid = format!("approval:{approval}");
                 b.vertex(&aid, "Approval", obj(vec![("approval_id", json!(approval)), ("consumed_at", json!(at))]));
                 b.edge(&aid, "approved_job", &format!("job:{job}"), at);
@@ -215,12 +215,12 @@ pub fn request(base: &str, method: &str, path: &str, body: Option<&str>) -> Resu
 pub fn sync(base: &str, events: &[Event]) -> Result<(usize, usize)> {
     let (st, _) = request(base, "GET", &format!("/v1/graphs/{GRAPH}"), None)?;
     if st == 404 {
-        let (st, t) = request(base, "POST", "/v1/graphs", Some(&json!({ "id": GRAPH, "name": GRAPH, "metadata": { "source": "praxis", "what": "jobs agents prepare for Bobby, their approvals and runs" } }).to_string()))?;
+        let (st, t) = request(base, "POST", "/v1/graphs", Some(&crate::out::json(&json!({ "id": GRAPH, "name": GRAPH, "metadata": { "source": "praxis", "what": "jobs agents prepare for Bobby, their approvals and runs" } }))?))?;
         if st >= 300 {
             bail!("create graph {GRAPH}: {st} {t}");
         }
         for (label, inverse_label) in EDGE_TYPES {
-            let (st, t) = request(base, "POST", &format!("/v1/graphs/{GRAPH}/edge-types"), Some(&json!({ "label": label, "inverse_label": inverse_label }).to_string()))?;
+            let (st, t) = request(base, "POST", &format!("/v1/graphs/{GRAPH}/edge-types"), Some(&crate::out::json(&json!({ "label": label, "inverse_label": inverse_label }))?))?;
             if st >= 300 {
                 bail!("edge type {label}: {st} {t}");
             }
@@ -230,9 +230,10 @@ pub fn sync(base: &str, events: &[Event]) -> Result<(usize, usize)> {
     }
     let p = payload(events);
     let counts = (p["vertices"].as_array().map_or(0, Vec::len), p["edges"].as_array().map_or(0, Vec::len));
-    let (st, t) = request(base, "POST", &format!("/v1/graphs/{GRAPH}/bulk/upsert"), Some(&p.to_string()))?;
+    // Every request body goes through the one JSON writer (out::json): lossless, no raw hidden character on the wire.
+    let (st, t) = request(base, "POST", &format!("/v1/graphs/{GRAPH}/bulk/upsert"), Some(&crate::out::json(&p)?))?;
     if st >= 300 {
-        bail!("bulk upsert: {st} {}", t.chars().take(300).collect::<String>());
+        bail!("bulk upsert: {st} {}", crate::chitin::Shown::cut(&t, 300));
     }
     Ok(counts)
 }
@@ -253,7 +254,7 @@ mod tests {
             Event::SittingQueued { at: "2026-11-07T10:00:00Z".into(), sitting: Sitting { id: "s00000000001".into(), title: "claim".into(), asker: "seat-a".into(), created_at: "2026-11-07T10:00:00Z".into() } },
             Event::JobQueued { at: a.created_at.clone(), job: a },
             Event::JobQueued { at: b.created_at.clone(), job: b },
-            Event::ApprovalConsumed { at: "2026-11-07T10:00:59Z".into(), approval: "ap1".into(), job: "a00000000001".into() },
+            Event::ApprovalConsumed { at: "2026-11-07T10:00:59Z".into(), approval: "ap1".into(), job: "a00000000001".into(), intent: None },
             Event::StateSet { at: "2026-11-07T10:01:00Z".into(), target: "a00000000001".into(), state: State::Running, by: "praxis".into(), reason: "run".into() },
             Event::RunRecorded { at: "2026-11-07T10:01:05Z".into(), run },
             Event::StateSet { at: "2026-11-07T10:01:05Z".into(), target: "a00000000001".into(), state: State::Done, by: "praxis".into(), reason: "exit 0".into() },
