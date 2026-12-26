@@ -25,6 +25,8 @@
 //!   for Bobby.
 //! - `ops`: the verbs (queue, run, retire, resume) over the journal.
 //! - `nodesync`: moving jobs to a node and results back over one forced ssh command.
+//! - `out`: the two output boundaries: display text only as `Shown` (the only code that touches stdout/stderr), and
+//!   the one JSON writer that escapes every hidden character (lossless).
 //! - `page`: the run list as a tailnet page (`praxis serve-runs`): the page, its JSON, WebMCP and change events.
 
 pub mod approval;
@@ -42,6 +44,7 @@ pub mod model;
 pub mod name;
 pub mod nodesync;
 pub mod ops;
+pub mod out;
 pub mod page;
 pub mod place;
 pub mod policy;
