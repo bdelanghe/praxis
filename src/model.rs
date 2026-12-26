@@ -380,6 +380,10 @@ fn id_ok(s: &str) -> bool {
 pub fn valid_id(s: &str) -> bool {
     id_ok(s)
 }
+/// May `c` stand in a seat name? The one rule for an asker and for any seat that acts (`chitin::acting_seat`).
+pub fn seat_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+}
 
 impl Job {
     pub fn validate(&self) -> Result<(), String> {
@@ -389,7 +393,7 @@ impl Job {
         if self.title.trim().is_empty() || self.why.trim().is_empty() || self.asker.trim().is_empty() {
             return Err("a job has a title, a why and an asker".into());
         }
-        if self.asker.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
+        if !self.asker.chars().all(seat_char) {
             return Err("asker is a seat name (letters, digits, - and _)".into());
         }
         // The spec's pattern is checked at queue, against the shared file; a node without that file still

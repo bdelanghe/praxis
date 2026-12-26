@@ -393,12 +393,52 @@ pub fn node_answer(home: &str, msg_id: &str) -> Result<Vec<u8>> {
     Ok(run_chitin(home, &["blob".into(), "show".into(), r], &[])?.into_bytes())
 }
 
+/// Queue the job's sign for Bobby; Ok is the waiting intent's id, and only that (`queued_intent`).
 pub fn queue_intent(home: &str, job: &Job, mode: Mode) -> Result<String> {
-    run_chitin(home, &queue_argv(job, mode), &queue_env(job))
+    queued_intent(&run_chitin(home, &queue_argv(job, mode), &queue_env(job))?)
 }
 
 pub fn queue_batch_intent(home: &str, b: &Batch) -> Result<String> {
-    run_chitin(home, &queue_batch_argv(b), &asker_env(&b.asker))
+    queued_intent(&run_chitin(home, &queue_batch_argv(b), &asker_env(&b.asker))?)
+}
+
+/// The id of the intent chitin queued for Bobby's signature, from `chitin say --queue`'s output
+/// (`queued <12 hex>: waits for bobby's signature ...`). Anything else is an error, never a success: chitin also prints
+/// `queued <msg_id>` when it spools a plain say, and a plain say is not a sign request.
+pub fn queued_intent(out: &str) -> Result<String> {
+    out.lines()
+        .find_map(|l| {
+            let (id, rest) = l.strip_prefix("queued ")?.split_once(": ")?;
+            let hex = id.len() == 12 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+            (hex && rest.starts_with("waits for bobby's signature")).then(|| id.to_string())
+        })
+        .ok_or_else(|| anyhow!("chitin queued no waiting intent for bobby (it said: {})", if out.is_empty() { "nothing" } else { out }))
+}
+
+/// The seat that asks: the flag, else CHITIN_TITLE. There is no default: "bobby" signs through an
+/// external signer and never asks, so an unnamed asker refuses before anything is written.
+pub fn resolve_seat(flag: Option<String>, env_title: Option<String>, flag_name: &str) -> Result<String> {
+    let named = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+    let seat = named(flag).or_else(|| named(env_title)).ok_or_else(|| anyhow!("no asking seat: pass {flag_name} SEAT or set CHITIN_TITLE to the seat that asks (praxis never falls back to bobby, who signs)"))?;
+    acting_seat(&seat, flag_name)
+}
+
+/// Every name a caller supplies for who asks or acts (--asker, --by, --as, CHITIN_TITLE, a script's `# from:`) passes
+/// here. "bobby", in any letter case, never does: that name signs, by passkey, and nothing a seat types can stand for
+/// it. The rest is held to the asker's rule (`model::seat_char`), so no hidden character makes a look-alike and no
+/// seat name reads as `user:<login>`.
+pub fn acting_seat(name: &str, what: &str) -> Result<String> {
+    let n = name.trim();
+    if n.is_empty() {
+        bail!("{what} is empty: name the seat that asks or acts");
+    }
+    if n.eq_ignore_ascii_case(crate::approval::APPROVER) {
+        bail!("refused: {what} {n}: bobby is the signer, never a seat that asks or acts; name the seat that does (its CHITIN_TITLE)");
+    }
+    if !n.chars().all(crate::model::seat_char) {
+        bail!("refused: {what} {}: a seat name has only letters, digits, - and _", Shown::line(n, 80));
+    }
+    Ok(n.to_string())
 }
 
 pub fn report(home: &str, job: &Job, run: &Run) -> Result<String> {
@@ -484,6 +524,40 @@ mod tests {
         assert_eq!(names, ["HOME", "PATH", "CHITIN_TITLE"], "{e:?}");
         assert_eq!(e[1].1, session_path("/h"), "PATH is praxis's own, never the caller's");
         assert_eq!(e[2].1, "seat-a", "the title the call gives reaches chitin, not the caller's");
+    }
+
+    #[test]
+    fn only_a_waiting_intent_for_bobby_counts_as_queued() {
+        let ok = "queued 0123456789ab: waits for bobby's signature (Touch ID); see: chitin pending --as bobby";
+        assert_eq!(queued_intent(ok).unwrap(), "0123456789ab");
+        for bad in ["queued 0123456789ab", "queued msg-abc: spooled", "written 0123456789ab", "queued 0123456789AB: waits for bobby's signature", "queued 0123456789ab: waits for seat-a's signature", ""] {
+            assert!(queued_intent(bad).is_err(), "{bad:?} is not a waiting intent");
+        }
+    }
+
+    #[test]
+    fn an_asker_is_named_or_refused_never_bobby_by_default() {
+        assert_eq!(resolve_seat(Some("seat-a".into()), Some("seat-b".into()), "--asker").unwrap(), "seat-a");
+        assert_eq!(resolve_seat(None, Some("seat-b".into()), "--asker").unwrap(), "seat-b");
+        for env in [None, Some(String::new()), Some("  ".into())] {
+            let e = resolve_seat(None, env, "--asker").unwrap_err().to_string();
+            assert!(e.contains("--asker SEAT") && e.contains("never falls back to bobby"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_seat_that_acts_is_never_bobby_in_any_case_nor_a_look_alike() {
+        for ok in ["seat-a", "seat_b", "Seat3", "bobby-helper", " seat-a "] {
+            assert_eq!(acting_seat(ok, "--as").unwrap(), ok.trim());
+        }
+        for signer in ["bobby", "Bobby", "BOBBY", " bObby "] {
+            let e = acting_seat(signer, "--as").unwrap_err().to_string();
+            assert!(e.contains("bobby is the signer"), "{signer:?}: {e}");
+        }
+        for bad in ["bobby\u{200b}", "\u{200b}bobby", "user:bobby", "user:u", "seat a", "b\u{43e}bby"] {
+            let e = acting_seat(bad, "--as").unwrap_err().to_string();
+            assert!(e.contains("only letters, digits, - and _") && !e.contains('\u{200b}'), "{bad:?}: {e}");
+        }
     }
 
     #[test]

@@ -25,8 +25,10 @@ fn header<'a>(script: &'a str, key: &str) -> Option<&'a str> {
 
 /// A seat name from the front of a `# from:` value, which may carry free text like "(from x)".
 pub fn asker_of(from: Option<&str>) -> String {
-    let word: String = from.unwrap_or("").trim().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
-    if word.is_empty() { FALLBACK_ASKER.into() } else { word }
+    let word: String = from.unwrap_or("").trim().chars().take_while(|c| crate::model::seat_char(*c)).collect();
+    // "bobby", in any letter case, signs and never asks (`chitin::acting_seat`): a `# from: bobby` line is no seat,
+    // like an empty one.
+    if word.is_empty() || word.eq_ignore_ascii_case(crate::approval::APPROVER) { FALLBACK_ASKER.into() } else { word }
 }
 
 pub fn spec_of(names: &crate::name::Spec, name: &str, script: &str) -> QueueSpec {
@@ -427,6 +429,11 @@ mod tests {
         assert_eq!((s.title.as_str(), s.asker.as_str()), ("fleet-node-start", FALLBACK_ASKER));
         assert!(s.undo.unwrap().contains("not declared"));
         assert_eq!(asker_of(Some("$(rm -rf ~)")), FALLBACK_ASKER);
+        assert_eq!(asker_of(Some("bobby (by hand)")), FALLBACK_ASKER, "a script's `# from: bobby` never makes bobby the asker");
+        for signer in ["Bobby", "BOBBY (by hand)", "bobby\u{200b}"] {
+            assert_eq!(asker_of(Some(signer)), FALLBACK_ASKER, "{signer:?}");
+        }
+        assert_eq!(asker_of(Some("user:bobby")), "user", "a login form never names the signer");
         assert_eq!(asker_of(Some("seat_a b")), "seat_a");
     }
 
