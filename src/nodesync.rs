@@ -899,13 +899,13 @@ mod tests {
         f.sign_on("home", &job, "a00000000001");
         let e = f.run_on("home", &f.home, &job.id).unwrap_err().to_string();
         assert!(e.contains("placed by the chooser on planar-1 and this node is home; it runs there, once"), "{e}");
-        assert!(!f.home.is_consumed("a00000000001"));
+        assert!(!f.home.used("a00000000001"));
 
         // it runs on planar-1, once
         let planar = f.node("planar-1");
         let r = f.run_on("planar-1", &planar, &job.id).unwrap();
         assert!(r.run.succeeded(), "{}", r.run.summary);
-        assert!(planar.is_consumed("a00000000001"), "the single-use approval is used up where it ran");
+        assert!(planar.used("a00000000001"), "the single-use approval is used up where it ran");
         assert!(f.run_on("planar-1", &planar, &job.id).unwrap_err().to_string().contains("already done"));
         let reps = Snapshot::from_events(&planar.load().unwrap()).q_job_reports(&job.id, crate::fold::Page::first());
         assert_eq!(reps.len(), 1);
@@ -973,7 +973,7 @@ mod tests {
         f.sign_on("exe-1", &job, "a00000000002");
         let e = f.run_on("exe-1", &exe, &job.id).unwrap_err().to_string();
         assert!(e.contains("placed by the chooser on planar-1 and this node is exe-1"), "{e}");
-        assert!(!exe.is_consumed("a00000000002"));
+        assert!(!exe.used("a00000000002"));
         // the node it was sent to takes the same bundle once; a re-send changes nothing
         let planar = f.node("planar-1");
         assert_eq!(accept_push(&planar, &bundle, "planar-1", true).unwrap().accepted, 0, "already taken by the sync above");
@@ -998,7 +998,7 @@ mod tests {
         f.sign_on("phobos", &job, "a00000000003");
         let e = f.run_on("phobos", &phobos, &job.id).unwrap_err().to_string();
         assert!(e.contains("cannot run on phobos: a phobos node takes no build work"), "{e}");
-        assert!(!phobos.is_consumed("a00000000003"));
+        assert!(!phobos.used("a00000000003"));
         // light work, by contrast, the chooser keeps at home on phobos: a pass to planar-1 sends it nowhere
         let light = anywhere(&f, "light", &[]);
         assert!(sync_node(&f.home, "planar-1", &f.to("planar-1")).unwrap().dispatched.is_empty());
