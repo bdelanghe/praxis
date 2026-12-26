@@ -116,3 +116,38 @@ fn a_job_placed_on_orthrus_runs_there_under_its_own_approval_and_the_result_come
     let list = praxis(&home, &phobos, "phobos", &[], &["list", "--json"]);
     assert_eq!(String::from_utf8_lossy(&list.stdout).trim(), "[]");
 }
+
+/// Both push halves say, on stderr, which job was left here and why; stdout stays the request, or chitin's own line.
+#[test]
+fn the_push_halves_name_a_job_left_here_on_stderr() {
+    let t = tempfile::tempdir().unwrap();
+    let (home, phobos) = (t.path().join("home"), t.path().join("phobos"));
+    fs::create_dir_all(&home).unwrap();
+    name_spec(&home);
+    let script = t.path().join("job.sh");
+    fs::write(&script, "echo hi\n").unwrap();
+    let n = praxis(&home, &phobos, "phobos", &[], &["node", "announce", "--id", "planar-1", "--kind", "planar"]);
+    assert!(n.status.success(), "{}", text(&n));
+    let q = praxis(&home, &phobos, "phobos", &[], &["queue", "--json", "--name", "left/here", "--title", "left here", "--why", "because", "--asker", "seat-a", "--kind", "legacy-script", "--boundary", "session", "--reason", "test", "--effect", "prints a line", "--undo", "nothing to undo", "--runs-on", "anywhere", "--no-chitin", script.to_str().unwrap()]);
+    assert!(q.status.success(), "{}", text(&q));
+    let id = serde_json::from_slice::<serde_json::Value>(&q.stdout).unwrap()["id"].as_str().unwrap().to_string();
+    // A sign for it was used here, so the pass leaves it here.
+    let j = praxis::journal::Journal::open(&phobos).unwrap();
+    j.append(&praxis::journal::Event::ApprovalConsumed { at: "2026-12-26T00:00:00Z".into(), approval: "aabbccddeeff".into(), job: id.clone(), intent: Some("aabbccddeeff".into()) }).unwrap();
+    let left = format!("planar-1: job {id} is not sent to planar-1: a sign for it was already used");
+
+    let r = praxis(&home, &phobos, "phobos", &[], &["sync-node", "planar-1", "--request", "push"]);
+    assert!(r.status.success(), "{}", text(&r));
+    assert_eq!(String::from_utf8_lossy(&r.stderr).trim(), left);
+    for l in String::from_utf8_lossy(&r.stdout).lines() {
+        assert!(serde_json::from_str::<serde_json::Value>(l).is_ok(), "stdout is the request alone: {l}");
+    }
+
+    let chitin = t.path().join("chitin");
+    fs::write(&chitin, "#!/bin/sh\necho said\n").unwrap();
+    fs::set_permissions(&chitin, fs::Permissions::from_mode(0o755)).unwrap();
+    let s = praxis(&home, &phobos, "phobos", &[("PRAXIS_CHITIN", chitin.to_str().unwrap())], &["sync-node", "planar-1", "--say", "push", "--to", "runner"]);
+    assert!(s.status.success(), "{}", text(&s));
+    assert_eq!(String::from_utf8_lossy(&s.stderr).trim(), left);
+    assert_eq!(String::from_utf8_lossy(&s.stdout).trim(), "said");
+}
