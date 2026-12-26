@@ -237,8 +237,13 @@ fn await_started(j: &Journal, rid: &str, child: &mut std::process::Child, log: &
             if let Some(r) = snap.run_end(rid) {
                 bail!("run {rid} did not start: {}", r.summary);
             }
-            let last = std::fs::read_to_string(log).ok().and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()).map(|l| ops::visible(l)));
-            bail!("run {rid} did not start: it exited ({status}) before it registered; {}; log {}", last.unwrap_or_else(|| "it wrote nothing".into()), log.display());
+            // A log that cannot be read is not "it wrote nothing".
+            let last = match std::fs::read_to_string(log) {
+                Ok(t) => t.lines().rev().find(|l| !l.trim().is_empty()).map(|l| ops::visible(l)).unwrap_or_else(|| "it wrote nothing".into()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "it wrote nothing".into(),
+                Err(e) => format!("its log could not be read ({e})"),
+            };
+            bail!("run {rid} did not start: it exited ({status}) before it registered; {last}; log {}", log.display());
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -379,6 +384,8 @@ fn start_script(a: Vec<String>) -> Result<Vec<String>> {
         Ok(_) => "signed: an apply starts it".to_string(),
         Err(Refusal::NoApproval) if !s.queued => "awaiting Bobby's signature (asked for when it was queued); once signed, start it again with --apply".into(),
         Err(Refusal::NoApproval) => ask_signature(job, "it needs Bobby's signature", no_chitin),
+        // A signing record that could not be read is not a missing signature: say so, and ask for none.
+        Err(e @ Refusal::Unreadable(_)) => format!("{e}; not asked for a new signature"),
         Err(e) => ask_signature(job, &format!("its signature does not hold ({e})"), no_chitin),
     };
     eprintln!("{signing}");
@@ -394,7 +401,13 @@ fn start_script(a: Vec<String>) -> Result<Vec<String>> {
 fn fleet_run(a: Vec<String>) -> Result<(String, Vec<String>)> {
     let dir = std::env::var("FLEET_RUN_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(home().unwrap_or_default()).join(".local/state/fleet-run")).join("pending");
     let j = journal()?;
-    if dir.is_dir() {
+    // No pending folder is the one way to have nothing to import; one that cannot be checked is an error, not "nothing waiting".
+    let pending = match std::fs::metadata(&dir) {
+        Ok(m) => m.is_dir(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => bail!("the fleet-run pending folder {} could not be read: {e}", dir.display()),
+    };
+    if pending {
         let names = praxis::name::load(&praxis::name::spec_path(&home()?)).map_err(|e| anyhow!(e))?;
         match import::import_dir(&j, &dir, &names) {
             Ok((jobs, _)) => {
@@ -418,6 +431,7 @@ fn fleet_run(a: Vec<String>) -> Result<(String, Vec<String>)> {
                     match ops::signature(&j, &job, &c.chitin_jobs_dir, &c.starter, Mode::Apply) {
                         Ok(_) => format!("signed: fleet-run {id} --yes starts it"),
                         Err(Refusal::NoApproval) => ask_signature(&job, "it needs Bobby's signature", false),
+                        Err(e @ Refusal::Unreadable(_)) => format!("{e}; not asked for a new signature"),
                         Err(e) => ask_signature(&job, &format!("its signature does not hold ({e})"), false),
                     }
                 );
@@ -600,7 +614,7 @@ fn real_main() -> Result<()> {
             let answer = (|| -> Result<Option<String>> {
                 let name = a.first().ok_or_else(|| anyhow!("live <name>"))?;
                 let snap = Snapshot::from_events(&journal()?.load()?);
-                Ok(praxis::live::check(&snap, &praxis::live::runs_dir(&home()?), name, ""))
+                praxis::live::check(&snap, &praxis::live::runs_dir(&home()?), name, "")
             })();
             match answer {
                 Ok(Some(line)) => println!("{line}"),
@@ -896,8 +910,17 @@ fn real_main() -> Result<()> {
             for run in rep.pulled.finished_runs() {
                 let key = format!("report-{}", run.id);
                 // No seat yet: nothing to send, and no per-pass line for every run (each run is reported once a seat exists).
-                if no_report || chitin::REPORT_SEAT.is_none() || j.is_consumed(&key) {
+                if no_report || chitin::REPORT_SEAT.is_none() {
                     continue;
+                }
+                // A report ledger that cannot be read is not "not reported yet": sending again could report twice.
+                match j.is_consumed(&key) {
+                    Ok(false) => {}
+                    Ok(true) => continue,
+                    Err(e) => {
+                        eprintln!("praxis: run {}: not reported, the report ledger could not be read: {e:#}", run.id);
+                        continue;
+                    }
                 }
                 if let Some(job) = snap.job(&run.job) {
                     match chitin::report(&home, job, run) {

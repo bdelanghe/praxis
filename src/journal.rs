@@ -107,13 +107,17 @@ impl Journal {
         UnixListener::bind(&p).with_context(|| format!("listen on {}", p.display()))
     }
 
+    /// Every event in the record. No events file yet is the one way to read an empty record: any other error opening
+    /// or reading it is an error, never an empty record that would hide what was recorded.
     pub fn load(&self) -> Result<Vec<Event>> {
         let p = self.events_path();
-        if !p.exists() {
-            return Ok(vec![]);
-        }
+        let f = match File::open(&p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => bail!("the record {} could not be read: {e}", p.display()),
+        };
         let mut out = vec![];
-        for (n, line) in BufReader::new(File::open(&p)?).lines().enumerate() {
+        for (n, line) in BufReader::new(f).lines().enumerate() {
             let line = line?;
             if line.trim().is_empty() {
                 continue;
@@ -164,8 +168,22 @@ impl Journal {
         }
     }
 
-    pub fn is_consumed(&self, approval: &str) -> bool {
-        self.dir.join("consumed").join(approval).exists()
+    /// Was `approval` used up? Ok(true) when its entry is there, Ok(false) only when the OS says it is not (NotFound).
+    /// Any other answer (unreadable dir, a path part that is not a dir) is an Err, never "unused": a caller refuses on
+    /// it (`path.exists()` said false on every error, which read as unused and let a used sign or ticket count again).
+    pub fn is_consumed(&self, approval: &str) -> Result<bool> {
+        let p = self.dir.join("consumed").join(approval);
+        match fs::symlink_metadata(&p) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow!("cannot tell whether approval {approval} was used: {e}")),
+        }
+    }
+
+    /// Tests read the ledger often; an error there fails the test, never reads as unused.
+    #[cfg(test)]
+    pub fn used(&self, approval: &str) -> bool {
+        self.is_consumed(approval).expect("the consumed ledger is readable")
     }
 }
 
@@ -248,13 +266,39 @@ mod tests {
         assert!(a.accept().is_err(), "and nothing is left over");
     }
 
+    /// Codex on praxis#59 66c9557 (journal.rs:120–126): `exists()` said false on any error, so a record that could not
+    /// be read loaded as an empty one. Only a missing events file is an empty record now.
+    #[test]
+    fn an_unreadable_record_is_an_error_not_an_empty_record() {
+        let t = tempfile::tempdir().unwrap();
+        let j = Journal::open(t.path()).unwrap();
+        assert!(j.load().unwrap().is_empty(), "no events file yet: an empty record");
+        // A symlink to itself cannot be opened by anyone, root included (ELOOP).
+        std::os::unix::fs::symlink("events.jsonl", t.path().join("events.jsonl")).unwrap();
+        let e = j.load().unwrap_err().to_string();
+        assert!(e.contains("the record") && e.contains("could not be read"), "{e}");
+    }
+
+    /// The single-use ledger: only "no such entry" is unused; any other error is an Err that callers refuse on.
+    #[test]
+    fn an_unreadable_consumed_entry_is_an_error_not_unused() {
+        let t = tempfile::tempdir().unwrap();
+        let j = Journal::open(t.path()).unwrap();
+        assert!(j.consume("abc123").unwrap());
+        fs::remove_dir_all(t.path().join("consumed")).unwrap();
+        fs::write(t.path().join("consumed"), b"not a dir").unwrap();
+        let e = j.is_consumed("abc123").unwrap_err().to_string();
+        assert!(e.contains("cannot tell whether approval abc123 was used"), "{e}");
+        assert!(j.is_consumed("other").is_err());
+    }
+
     #[test]
     fn consume_is_single_use() {
         let t = tempfile::tempdir().unwrap();
         let j = Journal::open(t.path()).unwrap();
         assert!(j.consume("abc123").unwrap());
         assert!(!j.consume("abc123").unwrap());
-        assert!(j.is_consumed("abc123"));
+        assert!(j.used("abc123"));
         assert!(j.consume("../x").is_err());
     }
 }

@@ -407,6 +407,9 @@ pub enum Refusal {
     Widening { reasons: String },
     /// A detached run's start ticket does not hold (`starter_for_detached_run`).
     Ticket(String),
+    /// A record the decision needs (the signed intents, the used-sign ledger) could not be read. A read error is never
+    /// read as "nothing signed" or "not used": the start is refused and says which record and why.
+    Unreadable(String),
 }
 
 impl fmt::Display for Refusal {
@@ -426,6 +429,7 @@ impl fmt::Display for Refusal {
             Refusal::WrongStarter { named, got } => write!(f, "START: the approval is for a start by {named}; this start is {got}, so it is not used"),
             Refusal::Widening { reasons } => write!(f, "WIDENING: this job widens what it may do ({reasons}); a batch signature never covers it, it is signed alone"),
             Refusal::Ticket(why) => write!(f, "START: {why}; a detached run starts only on the ticket its foreground start, at a terminal, issued"),
+            Refusal::Unreadable(why) => write!(f, "UNREADABLE: {why}; nothing was used or started"),
         }
     }
 }
@@ -492,14 +496,32 @@ pub fn verify_start(intent: &Intent, starter: &Starter) -> Result<(), Refusal> {
 }
 
 /// Reads chitin's signed intents (`$STATE/chitin/jobs/<id>.json`, src/pending.ts `JobRecord`) that name this job,
-/// newest first. A file that does not parse is skipped, never trusted.
-pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
-    let Ok(rd) = std::fs::read_dir(chitin_jobs_dir) else { return vec![] };
-    let mut v: Vec<Intent> = rd
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".json") && e.file_type().map_or(false, |t| t.is_file()))
-        .filter_map(|e| {
-            let j: Value = serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
+/// newest first. A file that does not parse is skipped, never trusted. No intents folder yet reads as nothing signed;
+/// any other error reading the folder, an entry or a file is a refusal (`Refusal::Unreadable`), never "nothing signed",
+/// so a signing record that could not be read is never reported as absent.
+pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Result<Vec<Intent>, Refusal> {
+    let unreadable = |what: String, e: std::io::Error| Refusal::Unreadable(format!("chitin's signed intents ({what}) could not be read: {e}"));
+    let rd = match std::fs::read_dir(chitin_jobs_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(unreadable(chitin_jobs_dir.display().to_string(), e)),
+    };
+    let mut files = vec![];
+    for e in rd {
+        let e = e.map_err(|err| unreadable(chitin_jobs_dir.display().to_string(), err))?;
+        if !e.file_name().to_string_lossy().ends_with(".json") {
+            continue;
+        }
+        let t = e.file_type().map_err(|err| unreadable(e.path().display().to_string(), err))?;
+        if t.is_file() {
+            let bytes = std::fs::read(e.path()).map_err(|err| unreadable(e.path().display().to_string(), err))?;
+            files.push(bytes);
+        }
+    }
+    let mut v: Vec<Intent> = files
+        .into_iter()
+        .filter_map(|bytes| {
+            let j: Value = serde_json::from_slice(&bytes).ok()?;
             let text = j.get("text")?.as_str()?.to_string();
             names_job(&text, job_id).then_some(())?;
             let signed = j.get("signed")?;
@@ -514,7 +536,7 @@ pub fn find_intents(chitin_jobs_dir: &Path, job_id: &str) -> Vec<Intent> {
         })
         .collect();
     v.sort_by(|a, b| b.signed_at.cmp(&a.signed_at).then(a.id.cmp(&b.id)));
-    v
+    Ok(v)
 }
 
 /// The approval a run would use, without using it up, as a bobby-class job. `pick_as(..., None)` at its own
@@ -527,7 +549,8 @@ pub fn pick(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter,
 pub fn pick_as(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode, seats: Option<&[String]>) -> Result<Intent, Refusal> {
     let mut first_err = None;
     for i in intents {
-        match verify_as(job, i, now, journal.is_consumed(&i.use_key(&job.id)), seats).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
+        let used = journal.is_consumed(&i.use_key(&job.id)).map_err(|e| Refusal::Unreadable(format!("{e:#}")))?;
+        match verify_as(job, i, now, used, seats).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
             Ok(()) => return Ok(i.clone()),
             Err(e) => {
                 first_err.get_or_insert(e);
@@ -542,12 +565,15 @@ pub fn pick_as(job: &Job, intents: &[Intent], journal: &Journal, starter: &Start
 pub fn authorize(job: &Job, intents: &[Intent], journal: &Journal, starter: &Starter, now: u64, mode: Mode) -> Result<Intent, Refusal> {
     let mut first_err = None;
     for i in intents {
-        match verify(job, i, now, journal.is_consumed(&i.use_key(&job.id))).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
+        let used = journal.is_consumed(&i.use_key(&job.id)).map_err(|e| Refusal::Unreadable(format!("{e:#}")))?;
+        match verify(job, i, now, used).and_then(|_| mode_ok(i, mode)).and_then(|()| verify_start(i, starter)) {
             Ok(()) => match journal.consume(&i.use_key(&job.id)) {
                 Ok(true) => return Ok(i.clone()),
-                _ => {
+                Ok(false) => {
                     first_err.get_or_insert(Refusal::Replay);
                 }
+                // Not a replay: the ledger could not be written, so the sign was not used and the start is refused.
+                Err(e) => return Err(Refusal::Unreadable(format!("the used-sign ledger could not record approval {}: {e:#}", i.id))),
             },
             Err(e) => {
                 first_err.get_or_insert(e);
@@ -603,7 +629,8 @@ pub fn foreground_start_ticket_as(job: &Job, inputs: &std::collections::BTreeMap
     let t = StartTicket { run: run_id.into(), job: job.id.clone(), digest: job.digest(), boundary: job.manifest.boundary.as_str().into(), inputs: inputs_digest(inputs), intent: i.id, starter: starter.clone() };
     match journal.consume(&t.issued_key()) {
         Ok(true) => Ok(t),
-        _ => Err(Refusal::Ticket(format!("run {run_id} already has a start ticket"))),
+        Ok(false) => Err(Refusal::Ticket(format!("run {run_id} already has a start ticket"))),
+        Err(e) => Err(Refusal::Ticket(format!("run {run_id}: the start-ticket ledger could not record its ticket ({e:#})"))),
     }
 }
 
@@ -625,12 +652,15 @@ pub fn starter_for_detached_run(ticket: &StartTicket, job: &Job, inputs: &std::c
     if ticket.starter.uid != own_uid() || ticket.starter.serve.is_some() {
         return bad("the start ticket is for another account or start");
     }
-    if !journal.is_consumed(&ticket.issued_key()) {
-        return bad("no terminal start issued this start ticket");
+    match journal.is_consumed(&ticket.issued_key()) {
+        Ok(true) => {}
+        Ok(false) => return bad("no terminal start issued this start ticket"),
+        Err(e) => return bad(&format!("the start-ticket ledger could not be read ({e:#})")),
     }
     match journal.consume(&ticket.redeemed_key()) {
         Ok(true) => Ok(ticket.starter.clone()),
-        _ => bad("this run's start ticket was already used"),
+        Ok(false) => bad("this run's start ticket was already used"),
+        Err(e) => bad(&format!("the start-ticket ledger could not record its use ({e:#})")),
     }
 }
 
@@ -790,7 +820,7 @@ mod tests {
         let e = pick(&j, &dry, &jr, &me, 1100, Mode::Apply).unwrap_err();
         assert!(matches!(e, Refusal::WrongMode { .. }) && e.to_string().starts_with("MODE"), "{e}");
         assert_eq!(authorize(&j, &dry, &jr, &me, 1100, Mode::Apply).unwrap_err(), e, "and nothing is used up trying");
-        assert!(!jr.is_consumed("i1"));
+        assert!(!jr.used("i1"));
         assert_eq!(pick(&j, &dry, &jr, &me, 1100, Mode::Dry).unwrap().id, "i1", "a dry signature covers a dry run");
         let apply = vec![at(intent_text(&j))];
         assert_eq!(field(&apply[0].text, "praxis-mode"), Some("apply"));
@@ -820,7 +850,7 @@ mod tests {
         // at the terminal: the ticket is issued, nothing is used up yet
         let t = foreground_start_ticket(&j, &inputs, "aaaaaaaaaaaa", &intents, &jr, &at_terminal(), 1100).unwrap();
         assert_eq!((t.intent.as_str(), t.boundary.as_str(), t.digest.clone()), ("i1", "none", j.digest()));
-        assert!(!jr.is_consumed(&intents[0].use_key(&j.id)));
+        assert!(!jr.used(&intents[0].use_key(&j.id)));
         assert!(foreground_start_ticket(&j, &inputs, "aaaaaaaaaaaa", &intents, &jr, &at_terminal(), 1100).is_err(), "one ticket per run");
         // what the detached run may not start on: another run, a changed job or boundary, other inputs, a made-up ticket
         let refused = |t: &StartTicket, job: &Job, inputs: &std::collections::BTreeMap<String, String>, run: &str| matches!(starter_for_detached_run(t, job, inputs, run, &jr), Err(Refusal::Ticket(_)));
@@ -869,7 +899,7 @@ mod tests {
         let headless = Starter { uid: own_uid(), terminal: None, serve: None };
         let e = authorize(&j, &[i.clone()], &jr, &headless, 1100, Mode::Apply).unwrap_err();
         assert!(matches!(e, Refusal::WrongStarter { .. }) && e.to_string().starts_with("START"), "{e}");
-        assert!(!jr.is_consumed("i1"), "a refused start uses nothing up");
+        assert!(!jr.used("i1"), "a refused start uses nothing up");
         // another account, even at a terminal, does not either
         let other = Starter { uid: own_uid().wrapping_add(1), terminal: Some("/dev/pts/3".into()), serve: None };
         assert!(matches!(authorize(&j, &[i.clone()], &jr, &other, 1100, Mode::Apply), Err(Refusal::WrongStarter { .. })));
@@ -983,7 +1013,7 @@ mod tests {
         let dir = d.path().join("chitin");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("i1.json"), serde_json::json!({"id":"aabbccddeeff","text":t,"signed":{"at":"2026-11-07T18:08:07Z","verifier":"webauthn"},"closed":null}).to_string()).unwrap();
-        assert_eq!((find_intents(&dir, &a.id).len(), find_intents(&dir, &b.id).len(), find_intents(&dir, &c.id).len()), (1, 1, 0));
+        assert_eq!((find_intents(&dir, &a.id).unwrap().len(), find_intents(&dir, &b.id).unwrap().len(), find_intents(&dir, &c.id).unwrap().len()), (1, 1, 0));
         // the sign link names the batch and the digest of its job lines, nothing else
         let url = batch_sign_url("https://h/sign", &batch).unwrap();
         assert_eq!(url, format!("https://h/sign?batch={}&digest=sha256:{}", batch.id, batch.digest));
@@ -1029,7 +1059,7 @@ mod tests {
         let mut widened = b.clone();
         widened.manifest.network = true;
         assert!(matches!(authorize(&widened, &[i.clone()], &jr, &me, 1100, Mode::Apply), Err(Refusal::Mismatch { .. })), "widened after signing: a new signature, alone");
-        assert!(!jr.is_consumed(&i.use_key(&b.id)), "a refused job uses nothing up");
+        assert!(!jr.used(&i.use_key(&b.id)), "a refused job uses nothing up");
         assert_eq!(authorize(&a, &[i.clone()], &jr, &me, 1100, Mode::Apply).unwrap().id, "i1", "the unchanged job still runs");
         assert_eq!(authorize(&b, &[i.clone()], &jr, &me, 1100, Mode::Apply).unwrap().id, "i1", "and so does the one as it was signed");
     }
@@ -1053,7 +1083,7 @@ mod tests {
         forged.text = format!("{}\n{BATCH_JOB}{} sha256:{} {}", i.text, w.id, w.digest(), w.name);
         let e = authorize(&w, &[forged], &jr, &me, 1100, Mode::Apply).unwrap_err();
         assert!(matches!(e, Refusal::Widening { .. }) && e.to_string().starts_with("WIDENING") && e.to_string().contains("ssh agent"), "{e}");
-        assert!(!jr.is_consumed(&format!("i1_{}", w.id)));
+        assert!(!jr.used(&format!("i1_{}", w.id)));
         // its own signature, alone, starts it; the safe job runs on the batch
         assert_eq!(authorize(&w, &[signed(&w, "i2", 1000)], &jr, &me, 1100, Mode::Apply).unwrap().id, "i2");
         assert_eq!(authorize(&a, &[i.clone()], &jr, &me, 1100, Mode::Apply).unwrap().id, "i1");
@@ -1090,9 +1120,49 @@ mod tests {
         fs::write(d.path().join("aabbccddeeff.json"), good.to_string()).unwrap();
         fs::write(d.path().join("junk.json"), "not json").unwrap();
         fs::write(d.path().join("other.json"), serde_json::json!({"id":"112233445566","text":"praxis-job: ffffffffffff","signed":{"at":"2026-11-07T18:08:07Z"}}).to_string()).unwrap();
-        let v = find_intents(d.path(), "0123456789ab");
+        let v = find_intents(d.path(), "0123456789ab").unwrap();
         assert_eq!(v.len(), 1);
         assert_eq!((v[0].id.as_str(), v[0].signed_at, v[0].signer.as_str(), v[0].verifier.as_str(), v[0].closed), ("aabbccddeeff", 1_794_074_887, "bobby", "webauthn", false));
-        assert!(find_intents(&d.path().join("missing"), "0123456789ab").is_empty());
+        assert!(find_intents(&d.path().join("missing"), "0123456789ab").unwrap().is_empty());
+    }
+
+    /// Codex on praxis#59 66c9557 (approval.rs:517–523): a read error in the intents folder was "nothing signed". Now
+    /// only a missing folder reads as nothing signed; a folder that cannot be read, or an intent file that cannot be
+    /// read, is `Refusal::Unreadable`, and `pick` and `authorize` refuse on it and use nothing up.
+    #[test]
+    fn an_unreadable_intents_folder_or_file_is_a_refusal_not_nothing_signed() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let not_a_dir = d.path().join("jobs");
+        fs::write(&not_a_dir, b"a file where the folder should be").unwrap();
+        let e = find_intents(&not_a_dir, "0123456789ab").unwrap_err();
+        assert!(matches!(e, Refusal::Unreadable(_)) && e.to_string().starts_with("UNREADABLE: chitin's signed intents"), "{e}");
+        let dir = d.path().join("jobs2");
+        fs::create_dir(&dir).unwrap();
+        let locked = dir.join("aabbccddeeff.json");
+        fs::write(&locked, b"{}").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads a mode-000 file; CI's build user does not. The folder case above holds either way.
+        if fs::read(&locked).is_err() {
+            let e = find_intents(&dir, "0123456789ab").unwrap_err();
+            assert!(matches!(e, Refusal::Unreadable(_)) && e.to_string().contains("aabbccddeeff.json"), "{e}");
+        }
+    }
+
+    /// The used-sign ledger: a read error is `Refusal::Unreadable`, never "unused", so `pick` and `authorize` refuse
+    /// a sign whose use cannot be read (before, `exists()` said false and the sign read as unused).
+    #[test]
+    fn an_unreadable_used_sign_ledger_refuses_the_start() {
+        let d = tempfile::tempdir().unwrap();
+        let jr = Journal::open(d.path()).unwrap();
+        let j = job("0123456789ab", "t", None, false);
+        let i = vec![Intent { id: "i1".into(), text: intent_text(&j), signed_at: 1000, signer: APPROVER.into(), verifier: "external-signer".into(), closed: false }];
+        let me = at_terminal();
+        assert!(pick(&j, &i, &jr, &me, 1100, Mode::Apply).is_ok(), "readable: the sign holds");
+        fs::remove_dir_all(d.path().join("consumed")).unwrap();
+        fs::write(d.path().join("consumed"), b"not a dir").unwrap();
+        for e in [pick(&j, &i, &jr, &me, 1100, Mode::Apply).unwrap_err(), authorize(&j, &i, &jr, &me, 1100, Mode::Apply).unwrap_err()] {
+            assert!(matches!(e, Refusal::Unreadable(_)) && e.to_string().starts_with("UNREADABLE: cannot tell whether approval") && e.to_string().ends_with("nothing was used or started"), "{e}");
+        }
     }
 }
