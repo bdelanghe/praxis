@@ -198,6 +198,16 @@ fn say_err(l: &str) {
     out::line(Stream::Err, &chitin::Shown::new(l));
 }
 
+/// The push request's bytes, for `sync-node --request push` and `--say push`. Each job left here is said with why, as
+/// a full pass says it, but on stderr: stdout is the request itself, or chitin's own line.
+fn push_half(j: &Journal, node: &str) -> Result<Vec<u8>> {
+    let push = praxis::nodesync::push_request(j, node)?;
+    for line in &push.kept {
+        say_err(&format!("{node}: {line}"));
+    }
+    Ok(push.body)
+}
+
 extern "C" {
     fn setsid() -> i32;
 }
@@ -886,7 +896,7 @@ fn real_main() -> Result<()> {
                 // the message; `--answer <half> --msg <that id>` takes the runner's answer once it has acked done.
                 let j = journal()?;
                 let body = match half {
-                    "push" => praxis::nodesync::push_request(&j, &node)?.body,
+                    "push" => push_half(&j, &node)?,
                     "pull" => praxis::nodesync::pull_request(&j, &node)?,
                     _ => bail!("{usage}"),
                 };
@@ -898,7 +908,7 @@ fn real_main() -> Result<()> {
                 // One half of a pass, for a carrier that is not a pipe: the bytes `node-serve` on <node> reads.
                 let j = journal()?;
                 let body = match half {
-                    "push" => praxis::nodesync::push_request(&j, &node)?.body,
+                    "push" => push_half(&j, &node)?,
                     "pull" => praxis::nodesync::pull_request(&j, &node)?,
                     _ => bail!("{usage}"),
                 };
