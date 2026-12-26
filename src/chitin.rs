@@ -3,7 +3,7 @@
 //! on this path, so a parenthesis, quote or newline in a title is just data (the 2026-11-07 failure:
 //! a parenthetical in the `# from:` header broke the report).
 use crate::approval::{batch_text, intent_text_for, Batch};
-use crate::env::tool_dirs;
+use crate::env::{session_path, tool_dirs, BASE_VARS};
 use crate::model::{Job, Mode, Run};
 use anyhow::{anyhow, bail, Result};
 use std::path::PathBuf;
@@ -326,9 +326,19 @@ pub fn resolve_tool(name: &str, home: &str) -> Option<PathBuf> {
     tool_dirs(home).into_iter().map(|d| PathBuf::from(d).join(name)).find(|p| p.is_file())
 }
 
+/// The whole environment chitin is started with: the base vars by name from the caller, praxis's fixed PATH, then the pairs
+/// the call gives. Nothing else is inherited, so chitin gets the same environment whoever started praxis.
+fn chitin_env(home: &str, caller: impl Fn(&str) -> Option<String>, env: &[(String, String)]) -> Vec<(String, String)> {
+    let mut e: Vec<(String, String)> = BASE_VARS.iter().filter_map(|k| caller(k).map(|v| (k.to_string(), v))).collect();
+    e.push(("PATH".into(), session_path(home)));
+    e.extend(env.iter().cloned());
+    e
+}
+
 fn run_chitin(home: &str, argv: &[String], env: &[(String, String)]) -> Result<String> {
     let bin = resolve_tool("chitin", home).ok_or_else(|| anyhow!("chitin not found in {}; set PRAXIS_CHITIN", Shown::new(&format!("{:?}", tool_dirs(home)))))?;
-    let out = Command::new(&bin).args(argv).envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).output().map_err(|e| anyhow!("could not start {}: {}", Shown::new(&bin.display().to_string()), Shown::new(&e.to_string())))?;
+    let env = chitin_env(home, |k| std::env::var(k).ok(), env);
+    let out = Command::new(&bin).args(argv).env_clear().envs(env).stdin(Stdio::null()).output().map_err(|e| anyhow!("could not start {}: {}", Shown::new(&bin.display().to_string()), Shown::new(&e.to_string())))?;
     let (so, se) = (String::from_utf8_lossy(&out.stdout).trim().to_string(), String::from_utf8_lossy(&out.stderr).trim().to_string());
     if !out.status.success() {
         // chitin's own output is outside text: escaped before it reaches the error.
@@ -459,6 +469,21 @@ mod tests {
 
     fn run(ok: bool) -> Run {
         Run { id: "r".into(), job: "0123456789ab".into(), name: String::new(), started_at: "a".into(), ended_at: "b".into(), exit: Some(if ok { 0 } else { 2 }), signal: None, spawn_error: None, boundary_used: Boundary::None, env_digest: "e".into(), output_digest: "o".into(), output_bytes: 0, approval: None, summary: "exit 0; 3 lines of output".into(), dry: false, started_by: None }
+    }
+
+    #[test]
+    fn chitin_gets_only_the_base_vars_the_fixed_path_and_the_given_pairs() {
+        let caller = |k: &str| match k {
+            "HOME" => Some("/h".to_string()),
+            "CHITIN_TITLE" | "CHITIN_OTHER" => Some("from-the-caller".to_string()),
+            "PATH" => Some("/caller/bin".to_string()),
+            _ => None,
+        };
+        let e = chitin_env("/h", caller, &asker_env("seat-a"));
+        let names: Vec<&str> = e.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["HOME", "PATH", "CHITIN_TITLE"], "{e:?}");
+        assert_eq!(e[1].1, session_path("/h"), "PATH is praxis's own, never the caller's");
+        assert_eq!(e[2].1, "seat-a", "the title the call gives reaches chitin, not the caller's");
     }
 
     #[test]
