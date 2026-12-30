@@ -1,7 +1,7 @@
 # praxis
 
 Runs the jobs agents prepare for Bobby. Replaces fleet-run, FleetRun.app, `fleet-run://` and the
-claim-on-basis start/finish wrappers. Plan: `~/.lobby/ops/decisions/PLAN-2026-11-07-praxis.md`.
+claim-on-basis start/finish wrappers.
 
 - A job is a script plus a manifest (boundary, pinned PATH, network, mounts, secret *names*, typed inputs,
   effect, undo). Its digest is what Bobby signs through chitin; `praxis run` refuses any change since.
