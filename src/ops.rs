@@ -61,13 +61,15 @@ pub fn new_sitting(j: &Journal, title: &str, asker: &str) -> Result<Sitting> {
     if title.trim().is_empty() || asker.trim().is_empty() {
         bail!("a sitting has a title and an asker");
     }
-    let s = Sitting { id: new_id(&format!("sitting|{title}")), title: title.into(), asker: asker.into(), created_at: clock::now_iso() };
+    let asker = chitin::acting_seat(asker, "--asker")?;
+    let s = Sitting { id: new_id(&format!("sitting|{title}")), title: title.into(), asker, created_at: clock::now_iso() };
     j.append(&Event::SittingQueued { at: clock::now_iso(), sitting: s.clone() })?;
     Ok(s)
 }
 
 /// Validates, stores the script, and records the job as waiting. Nothing is signed or run.
 pub fn queue(j: &Journal, spec: QueueSpec, names: &crate::name::Spec) -> Result<Job> {
+    chitin::acting_seat(&spec.asker, "--asker")?;
     let boundary = match spec.boundary {
         Some(b) => b,
         None => default_boundary(&spec.kind).ok_or_else(|| anyhow!("unknown kind \"{}\"", Shown::line(&spec.kind, 80)))?,
@@ -185,6 +187,7 @@ pub fn retire(j: &Journal, id: &str, by: &str, reason: &str) -> Result<()> {
     if reason.trim().is_empty() {
         bail!("retiring says why");
     }
+    chitin::acting_seat(by, "--by")?;
     let snap = Snapshot::from_events(&j.load()?);
     if snap.job(id).is_none() && snap.sitting(id).is_none() {
         bail!("no job or sitting {}", Shown::line(id, 80));
@@ -363,9 +366,20 @@ fn run_line<'a>(snap: &Snapshot, job: &Job, apply: bool, inputs: impl Iterator<I
     line
 }
 
-/// Who started a run: the seat (CHITIN_TITLE), else the login user.
-pub fn owner_of(env: &BTreeMap<String, String>) -> String {
-    ["CHITIN_TITLE", "USER", "LOGNAME"].iter().find_map(|k| env.get(*k).filter(|v| !v.is_empty()).cloned()).unwrap_or_else(|| "unknown".into())
+/// Who started a run: the seat (CHITIN_TITLE), else `user:<login>`. A login name is never taken for a seat.
+/// CHITIN_TITLE=bobby is refused like any caller-supplied "bobby" (`chitin::acting_seat`).
+pub fn owner_of(env: &BTreeMap<String, String>) -> Result<String> {
+    let get = |k: &str| env.get(k).filter(|v| !v.trim().is_empty()).cloned();
+    if let Some(seat) = get("CHITIN_TITLE") {
+        return chitin::acting_seat(&seat, "CHITIN_TITLE");
+    }
+    Ok(get("USER").or_else(|| get("LOGNAME")).map(|u| format!("user:{u}")).unwrap_or_else(|| "unknown".into()))
+}
+
+/// May `me` (`owner_of` the caller) stop a run that `owner` started? Its owner may, and so may the login a record names
+/// without `user:`, as start-run.sh writes it and praxis once did. No seat name matches that way: none has a colon.
+fn may_stop(me: &str, owner: &str) -> bool {
+    me == owner || me == format!("user:{owner}")
 }
 
 /// The start lock, `<state>/start.lock`: an exclusive flock held from a run's last gate until it is registered
@@ -529,8 +543,8 @@ pub fn stop(j: &Journal, key: &str, node: &str, caller_env: &BTreeMap<String, St
             None => return stop_legacy(key, caller_env, runs_dir),
         },
     };
-    let me = owner_of(caller_env);
-    if me != s.owner {
+    let me = owner_of(caller_env)?;
+    if !may_stop(&me, &s.owner) {
         bail!("only its owner may stop run {}: {} started it, and you are {}", Shown::line(&s.id, 80), Shown::line(&s.owner, 80), Shown::line(&me, 80));
     }
     if s.node != node {
@@ -616,8 +630,8 @@ fn stop_legacy(key: &str, caller_env: &BTreeMap<String, String>, runs_dir: &std:
     if row.state != crate::model::RunState::Running {
         bail!("run {} has already ended: {}", Shown::line(&row.id, 80), run_list_line(row));
     }
-    let me = owner_of(caller_env);
-    if !row.owner.is_empty() && me != row.owner {
+    let me = owner_of(caller_env)?;
+    if !row.owner.is_empty() && !may_stop(&me, &row.owner) {
         bail!("only its owner may stop run {}: {} started it, and you are {}", Shown::line(&row.id, 80), Shown::line(&row.owner, 80), Shown::line(&me, 80));
     }
     let pid = row.pid.ok_or_else(|| anyhow!("run {} has no recorded pid to stop", Shown::line(&row.id, 80)))?;
@@ -1096,6 +1110,7 @@ fn record_refusal(j: &Journal, job: &Job, ctx: &RunCtx, e: anyhow::Error) -> any
 /// (`gate`, whose refusal is recorded). `praxis run` asks this before it starts the detached run, so a refusal
 /// is answered at once; the run itself checks again (`run_job`).
 pub fn check_start(j: &Journal, id: &str, ctx: &RunCtx) -> Result<()> {
+    owner_of(&ctx.caller_env)?;
     check(j, id, ctx).map(|_| ())
 }
 
@@ -1134,6 +1149,8 @@ fn check(j: &Journal, id: &str, ctx: &RunCtx) -> Result<(Job, Vec<u8>, PathBuf)>
 pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str, &str)) -> Result<RunResult> {
     let mode = ctx.mode();
     let dry = mode == Mode::Dry;
+    // Who starts it comes first: a refused name uses nothing up and records nothing.
+    let owner = owner_of(&ctx.caller_env)?;
     // 1. signed? (not used up yet) 2. only then fetch the secrets 3. still signed and runnable? 4. use the signature up 5. run.
     let (job, script, work) = check(j, id, ctx)?;
     let refuse = |e: anyhow::Error| -> Result<RunResult> { Err(record_refusal(j, &job, ctx, e)) };
@@ -1178,7 +1195,7 @@ pub fn run_job(j: &Journal, id: &str, ctx: &RunCtx, on_line: &mut dyn FnMut(&str
     // The start records its log only when the log is there; a log path that cannot be checked refuses the start rather
     // than record a run with no log.
     let log = if log.try_exists().map_err(|e| anyhow!("run {rid}'s log {} could not be checked: {e}", log.display()))? { log.to_string_lossy().to_string() } else { String::new() };
-    let start = RunStart { id: rid.clone(), job: job.id.clone(), name: job.name.clone(), command: start_command(&snap, &job, !dry, &ctx.inputs), owner: owner_of(&ctx.caller_env), dry, node: ctx.node_id.clone(), boundary: job.manifest.boundary, pid: std::process::id(), log, started_at: clock::now_iso() };
+    let start = RunStart { id: rid.clone(), job: job.id.clone(), name: job.name.clone(), command: start_command(&snap, &job, !dry, &ctx.inputs), owner, dry, node: ctx.node_id.clone(), boundary: job.manifest.boundary, pid: std::process::id(), log, started_at: clock::now_iso() };
     j.append(&Event::RunStarted { at: clock::now_iso(), start: start.clone() })?;
     if !dry {
         set(j, id, State::Running, "praxis", "run started")?;
@@ -1705,7 +1722,10 @@ mod tests {
         assert!(live.contains("\\u{202E}") && live.contains("\\u{000A}"), "{live}");
         assert!(!live.contains(&raw[..]), "{live:?}");
 
-        retire(&w.j, &job.id, "by\u{202E}", hostile).unwrap();
+        // A seat name holds no hidden character, so `retire` refuses this one; a record that has it is still escaped.
+        let by = retire(&w.j, &job.id, "by\u{202E}", hostile).unwrap_err().to_string();
+        assert!(by.contains("\\u{202E}") && !by.contains(&raw[..]), "{by:?}");
+        w.j.append(&Event::StateSet { at: clock::now_iso(), target: job.id.clone(), state: State::Retired, by: "by\u{202E}".into(), reason: hostile.into() }).unwrap();
         let snap = Snapshot::from_events(&w.j.load().unwrap());
         let d = describe(&snap, &job.id);
         assert!(d.contains("\\u{202E}") && d.contains("\\u{000A}"), "{d}");
@@ -1894,7 +1914,7 @@ mod tests {
         q1.sitting = Some(SittingRef { id: s.id.clone(), ord: 1 });
         let then = queue(&w.j, q1).unwrap();
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&then.id), State::Waiting);
-        retire(&w.j, &first.id, "bobby", "not needed").unwrap();
+        retire(&w.j, &first.id, "seat-a", "not needed").unwrap();
         assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).state_of(&then.id), State::AwaitingHands);
     }
 
@@ -2086,7 +2106,7 @@ mod tests {
     struct RetiredWhileWaiting(Journal, String);
     impl SecretSource for RetiredWhileWaiting {
         fn get(&self, _item: &str) -> Result<String> {
-            retire(&self.0, &self.1, "bobby", "changed my mind").unwrap();
+            retire(&self.0, &self.1, "seat-a", "changed my mind").unwrap();
             Ok("s3cret-value".into())
         }
     }
@@ -2208,7 +2228,7 @@ mod tests {
         let e = run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).unwrap_err().to_string();
         assert!(e.contains("declares no dry mode"), "{e}");
         let want = format!(
-            "job {id} declares no dry mode (queue --dry-mode), so a dry run would not be safe and its script was not run. Read it (praxis show {id}), then apply with: praxis run {} --apply --input $'WHO=it\\'s me'",
+            "job {id} declares no dry mode (queue --dry-mode, or a `# praxis-dry-mode: yes` line near the top of the script for start-script and imports), so a dry run would not be safe and its script was not run. Read it (praxis show {id}), then apply with: praxis run {} --apply --input $'WHO=it\\'s me'",
             job.name,
             id = job.id
         );
@@ -2274,7 +2294,67 @@ mod tests {
         assert!(!st.started_at.is_empty() && st.log.is_empty(), "a foreground run has no log file");
         assert_eq!(snap.run_end(&st.id).map(|x| x.end_state()), Some(crate::model::RunState::Done));
         assert!(snap.open_starts().is_empty());
-        assert_eq!(owner_of(&[("USER".to_string(), "u".to_string())].into()), "u", "without a seat, the login user");
+        assert_eq!(owner_of(&[("USER".to_string(), "u".to_string())].into()).unwrap(), "user:u", "without a seat, the login user, never read as a seat");
+        assert_eq!(owner_of(&[("USER".to_string(), "bobby".to_string())].into()).unwrap(), "user:bobby", "USER=bobby is not the seat bobby");
+        assert!(owner_of(&[("CHITIN_TITLE".to_string(), "bobby".to_string())].into()).is_err(), "CHITIN_TITLE=bobby is refused");
+    }
+
+    #[test]
+    fn a_start_under_a_refused_name_uses_nothing_up_and_records_nothing() {
+        let mut w = world();
+        let job = queue(&w.j, spec(&w, "a", "echo hi")).unwrap();
+        sign(&w, &job, "aabbccddeeff");
+        let before = w.j.load().unwrap().len();
+        w.ctx.caller_env.insert("CHITIN_TITLE".into(), "bobby".into());
+        let mut lines = vec![];
+        for e in [check_start(&w.j, &job.id, &w.ctx).unwrap_err(), run_job(&w.j, &job.id, &w.ctx, &mut |_, l| lines.push(l.to_string())).map(|r| r.run.summary).unwrap_err()] {
+            assert!(e.to_string().contains("bobby is the signer"), "{e}");
+        }
+        assert!(lines.is_empty(), "the script ran: {lines:?}");
+        assert!(!w.j.used("aabbccddeeff"), "the approval is unused");
+        assert_eq!(w.j.load().unwrap().len(), before, "nothing is on the record");
+        // The same approval still starts the job for a seat that may ask.
+        w.ctx.caller_env.insert("CHITIN_TITLE".into(), "seat-b".into());
+        assert!(run_job(&w.j, &job.id, &w.ctx, &mut |_, _| {}).unwrap().run.succeeded());
+        assert_eq!(Snapshot::from_events(&w.j.load().unwrap()).starts[0].owner, "seat-b");
+    }
+
+    /// Asks to stop run `key`, recorded with the bare login "u" as its owner and running as `c`: another login, a seat
+    /// and the refused name may not, and stop nothing; the login "u" may.
+    fn only_the_same_login_stops(w: &World, key: &str, mut c: std::process::Child) {
+        let pid = c.id();
+        // Kept open, so the child waits on it until it is stopped; reaped as it ends, so its pid is then gone.
+        let stdin = c.stdin.take();
+        let reaper = std::thread::spawn(move || c.wait().unwrap());
+        let as_caller = |k: &str, v: &str| stop(&w.j, key, "test-node", &[(k.to_string(), v.to_string())].into(), &w.ctx.runs_dir);
+        for (k, v, why) in [("USER", "v", "only its owner may stop"), ("CHITIN_TITLE", "seat-b", "only its owner may stop"), ("CHITIN_TITLE", "user:u", "a seat name has only"), ("CHITIN_TITLE", "bobby", "bobby is the signer")] {
+            let e = as_caller(k, v).unwrap_err().to_string();
+            assert!(e.contains(why), "{k}={v}: {e}");
+            assert!(pid_alive(pid), "{k}={v} stopped it");
+        }
+        as_caller("USER", "u").unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(reaper.join().unwrap().signal(), Some(15), "stopped by SIGTERM");
+        drop(stdin);
+    }
+
+    #[test]
+    fn a_run_recorded_with_a_bare_login_is_stopped_by_that_login_only() {
+        let w = world();
+        let job = queue(&w.j, spec(&w, "a", "echo hi")).unwrap();
+        let c = crate::live::tests::waiting_child();
+        let start = RunStart { id: "aaaaaaaaaaaa".into(), job: job.id.clone(), name: job.name.clone(), command: "praxis run x --apply".into(), owner: "u".into(), dry: false, node: "test-node".into(), boundary: Boundary::Session, pid: c.id(), log: String::new(), started_at: clock::now_iso() };
+        w.j.append(&Event::RunStarted { at: clock::now_iso(), start }).unwrap();
+        only_the_same_login_stops(&w, "aaaaaaaaaaaa", c);
+        assert!(Snapshot::from_events(&w.j.load().unwrap()).run_end("aaaaaaaaaaaa").is_some(), "its end is on the record");
+    }
+
+    #[test]
+    fn a_start_run_record_with_a_bare_login_is_stopped_by_that_login_only() {
+        let w = world();
+        let c = crate::live::tests::waiting_child();
+        crate::live::tests::record(&w.ctx.runs_dir, "20261210T120000Z-land-home", serde_json::json!({"id": "20261210T120000Z-land-home", "name": "land/home", "kind": "LAND-home", "pid": c.id(), "state": "running", "started": "2026-12-10T12:00:00Z", "owner": "u", "mode": "apply"}));
+        only_the_same_login_stops(&w, "20261210T120000Z-land-home", c);
     }
 
     #[test]
@@ -2624,6 +2704,9 @@ mod tests {
         let mut s = spec(&w, "x", "echo");
         s.asker = "seat a (x)".into();
         assert!(queue(&w.j, s).is_err(), "an asker is a seat name, not free text");
+        let mut s = spec(&w, "as bobby", "echo x");
+        s.asker = "bobby".into();
+        assert!(queue(&w.j, s).unwrap_err().to_string().contains("bobby is the signer"), "no job is queued with bobby as its asker");
         assert!(Snapshot::from_events(&w.j.load().unwrap()).jobs.is_empty());
     }
 

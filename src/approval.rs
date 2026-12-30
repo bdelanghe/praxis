@@ -682,7 +682,7 @@ pub fn verb_takes(job: &Job, verb: &Verb) -> Result<(), String> {
     match (verb, &job.hands) {
         (Verb::Resume, None) => Err(format!("job {} has a script: use run, not resume", job.id)),
         (Verb::RunDry | Verb::RunApply | Verb::Serve(_), Some(_)) => Err(format!("job {} is a hands step: use resume, not run", job.id)),
-        (Verb::RunDry, None) if !job.manifest.dry_mode => Err(format!("job {} declares no dry mode (queue --dry-mode), so a dry run would not be safe and its script was not run", job.id)),
+        (Verb::RunDry, None) if !job.manifest.dry_mode => Err(format!("job {} declares no dry mode (queue --dry-mode, or a `# praxis-dry-mode: yes` line near the top of the script for start-script and imports), so a dry run would not be safe and its script was not run", job.id)),
         (Verb::Serve(n), None) if job.manifest.start_on_sign.as_deref() != Some(n.as_str()) => Err(match &job.manifest.start_on_sign {
             Some(m) => format!("the serve-starts pass on {} never starts job {}: it was queued to start on {}", crate::chitin::Shown::new(n), job.id, crate::chitin::Shown::new(m)),
             None => format!("the serve-starts pass on {} never starts job {}: it was not queued to start on a sign (queue --start-on-sign)", crate::chitin::Shown::new(n), job.id),
